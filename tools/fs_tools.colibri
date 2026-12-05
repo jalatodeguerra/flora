@@ -1,0 +1,548 @@
+/// Workspace-contained filesystem tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`.
+import fs
+import json
+import os
+import path
+import regex
+import core.json_util
+import core.redaction
+import providers.provider
+import tools.tool
+
+const MAX_GREP_MATCHES = 200
+const MAX_GLOB_RESULTS = 500
+
+fn normalize_ws_root(workspace_dir: str) -> Result[str] {
+    let mut ws = path.from_native(workspace_dir.trim())
+    if ws.is_empty() {
+        return err("workspace_dir must not be empty")
+    }
+    if !path.is_absolute(ws) {
+        let cwd = os.cwd()?
+        ws = path.join(path.from_native(cwd), ws)
+    }
+    ws = path.normalize(ws)
+    if ws.len() > 1 && ws.ends_with("/") {
+        ws = ws[0..ws.len() - 1]
+    }
+    return ok(ws)
+}
+
+/// Resolves `user_path` strictly inside `workspace_dir`, rejecting `..` traversal,
+/// absolute escapes, null bytes, and symlinks below `workspace_dir`.
+pub fn resolve_workspace_path(workspace_dir: str, user_path: str) -> Result[str] {
+    if user_path.contains("\0") {
+        return err("access denied: null byte in path")
+    }
+    let ws = normalize_ws_root(workspace_dir)?
+    let cleaned = path.from_native(user_path.trim())
+
+    let resolved = if cleaned.is_empty() || cleaned == "." {
+        ws
+    } else if path.is_absolute(cleaned) {
+        path.normalize(cleaned)
+    } else {
+        path.normalize(path.join(ws, cleaned))
+    }
+
+    let inside = if ws == "/" {
+        resolved.starts_with("/")
+    } else {
+        resolved == ws || resolved.starts_with("{ws}/")
+    }
+    if !inside {
+        return err("access denied: path '{user_path}' escapes workspace '{ws}'")
+    }
+
+    // Reject symlinks inside the workspace to prevent symlink-based escapes.
+    if resolved != ws {
+        let rel = if ws == "/" {
+            resolved[1..resolved.len()]
+        } else {
+            resolved[ws.len() + 1..resolved.len()]
+        }
+        let mut cur = ws
+        for part in path.split(rel) {
+            cur = path.join(cur, part)
+            if let ok(st) = fs.stat(cur) {
+                if st.kind == "symlink" {
+                    return err("access denied: symlink inside workspace '{cur}'")
+                }
+            }
+        }
+    }
+
+    return ok(resolved)
+}
+
+fn glob_to_regex(pattern: str) -> Result[regex.Regex] {
+    let mut p = path.from_native(pattern.trim())
+    if p.starts_with("./") {
+        p = p[2..p.len()]
+    }
+    let chars = p.chars().to_list()
+    let sb = StrBuilder()
+    sb.push("^")
+    let mut i = 0
+    let n = chars.len()
+    while i < n {
+        let c = chars[i]
+        if c == '*' {
+            if i + 1 < n && chars[i + 1] == '*' {
+                if i + 2 < n && chars[i + 2] == '/' {
+                    sb.push("(?:.*/)?")
+                    i += 3
+                    continue
+                }
+                sb.push(".*")
+                i += 2
+                continue
+            }
+            sb.push("[^/]*")
+        } else if c == '?' {
+            sb.push("[^/]")
+        } else if c == '.'
+            || c == '+'
+            || c == '('
+            || c == ')'
+            || c == '['
+            || c == ']'
+            || c == '{'
+            || c == '}'
+            || c == '^'
+            || c == '$'
+            || c == '|'
+            || c == '\\' {
+            sb.push("\\")
+            sb.push_char(c)
+        } else {
+            sb.push_char(c)
+        }
+        i += 1
+    }
+    sb.push("$")
+    return regex.compile(sb.to_str())
+}
+
+fn count_occurrences(haystack: str, needle: str) -> int {
+    if needle.is_empty() {
+        return 0
+    }
+    let mut count = 0
+    let mut pos = 0
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    while pos <= hlen {
+        let rest = haystack[pos..hlen]
+        match rest.find(needle) {
+            some(idx) => {
+                count += 1
+                pos = pos + idx + nlen
+            }
+            none => break
+        }
+    }
+    return count
+}
+
+fn replace_first(haystack: str, needle: str, replacement: str) -> str {
+    match haystack.find(needle) {
+        some(idx) => {
+            return haystack[0..idx] + replacement + haystack[idx + needle.len()..haystack.len()]
+        }
+        none => return haystack
+    }
+}
+
+fn run_read_file(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_path = match json_util.get_str(args, "path") {
+        some(p) => p
+        none    => return ok(tool.err_out("missing required string argument 'path'"))
+    }
+    let resolved = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if !fs.exists(resolved) {
+        return ok(tool.err_out("file not found: {raw_path}"))
+    }
+    if !fs.is_file(resolved) {
+        return ok(tool.err_out("path is not a regular file: {raw_path}"))
+    }
+    let content = fs.read(resolved)?
+
+    let offset_opt = json_util.get_int(args, "offset")
+    let limit_opt = json_util.get_int(args, "limit")
+    let selected = if offset_opt.is_some() || limit_opt.is_some() {
+        let all_lines = content.lines()
+        let start_1 = offset_opt or 1
+        let start_idx = if start_1 <= 1 { 0 } else { start_1 - 1 }
+        if start_idx >= all_lines.len() {
+            ""
+        } else {
+            let max_lines = limit_opt or (all_lines.len() - start_idx)
+            if max_lines <= 0 {
+                ""
+            } else {
+                let end_idx = if start_idx + max_lines > all_lines.len() {
+                    all_lines.len()
+                } else {
+                    start_idx + max_lines
+                }
+                all_lines[start_idx..end_idx].join("\n")
+            }
+        }
+    } else {
+        content
+    }
+
+    let scrubbed = redaction.scrub_text(selected)
+    return ok(tool.ok_out(scrubbed.text))
+}
+
+fn run_write_file(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_path = match json_util.get_str(args, "path") {
+        some(p) => p
+        none    => return ok(tool.err_out("missing required string argument 'path'"))
+    }
+    let content = match json_util.get_str(args, "content") {
+        some(c) => c
+        none    => return ok(tool.err_out("missing required string argument 'content'"))
+    }
+    let resolved = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if let some(parent) = path.parent(resolved) {
+        if !parent.is_empty() && !fs.exists(parent) {
+            fs.create_dir(parent)?
+        }
+    }
+    fs.write(resolved, content)?
+    return ok(tool.ok_out("Wrote {content.len()} bytes to {raw_path}"))
+}
+
+fn run_edit_file(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_path = match json_util.get_str(args, "path") {
+        some(p) => p
+        none    => return ok(tool.err_out("missing required string argument 'path'"))
+    }
+    let old_text = match json_util.get_str(args, "old_text") {
+        some(s) => s
+        none    => return ok(tool.err_out("missing required string argument 'old_text'"))
+    }
+    let new_text = match json_util.get_str(args, "new_text") {
+        some(s) => s
+        none    => return ok(tool.err_out("missing required string argument 'new_text'"))
+    }
+    if old_text.is_empty() {
+        return ok(tool.err_out("old_text must not be empty"))
+    }
+    let replace_all = json_util.get_bool(args, "replace_all") or false
+
+    let resolved = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if !fs.is_file(resolved) {
+        return ok(tool.err_out("file not found: {raw_path}"))
+    }
+    let content = fs.read(resolved)?
+    let matches = count_occurrences(content, old_text)
+    if matches == 0 {
+        return ok(tool.err_out("old_text not found in {raw_path}"))
+    }
+    if matches > 1 && !replace_all {
+        return ok(
+            tool.err_out(
+                "old_text matched {matches} times in {raw_path}; provide more context or set replace_all=true",
+            ),
+        )
+    }
+
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        replace_first(content, old_text, new_text)
+    }
+    fs.write(resolved, updated)?
+    let replaced_count = if replace_all { matches } else { 1 }
+    return ok(tool.ok_out("Edited {raw_path} ({replaced_count} replacement(s))"))
+}
+
+fn run_list_dir(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_path = json_util.get_str(args, "path") or "."
+    let resolved = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if !fs.is_dir(resolved) {
+        return ok(tool.err_out("not a directory: {raw_path}"))
+    }
+    let entries = fs.list(resolved)?
+    if entries.is_empty() {
+        return ok(tool.ok_out("(empty directory)"))
+    }
+    let lines: List[str] = []
+    for name in entries {
+        let full = path.join(resolved, name)
+        if fs.is_dir(full) {
+            lines.push("{name}/")
+        } else {
+            lines.push(name)
+        }
+    }
+    return ok(tool.ok_out(lines.join("\n")))
+}
+
+fn run_glob(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let pattern = match json_util.get_str(args, "pattern") {
+        some(p) => p
+        none    => return ok(tool.err_out("missing required string argument 'pattern'"))
+    }
+    let raw_path = json_util.get_str(args, "path") or "."
+    let base_dir = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if !fs.is_dir(base_dir) {
+        return ok(tool.err_out("not a directory: {raw_path}"))
+    }
+    let re = match glob_to_regex(pattern) {
+        ok(r)  => r
+        err(e) => return ok(tool.err_out("invalid glob pattern '{pattern}': {e.message()}"))
+    }
+
+    let rel_paths = fs.walk(base_dir)?
+    let matched: List[str] = []
+    let mut truncated = false
+    for rel in rel_paths {
+        let full = path.join(base_dir, rel)
+        if !fs.is_file(full) {
+            continue
+        }
+        if re.is_match(rel) {
+            if matched.len() >= MAX_GLOB_RESULTS {
+                truncated = true
+                break
+            }
+            matched.push(rel)
+        }
+    }
+    if matched.is_empty() {
+        return ok(tool.ok_out("(no matches)"))
+    }
+    let mut out = matched.join("\n")
+    if truncated {
+        out = "{out}\n...(truncated at {MAX_GLOB_RESULTS} matches)"
+    }
+    return ok(tool.ok_out(out))
+}
+
+fn run_grep(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let pattern = match json_util.get_str(args, "pattern") {
+        some(p) => p
+        none    => return ok(tool.err_out("missing required string argument 'pattern'"))
+    }
+    let raw_path = json_util.get_str(args, "path") or "."
+    let glob_filter = json_util.get_str(args, "glob")
+    let case_insensitive = json_util.get_bool(args, "case_insensitive") or false
+
+    let resolved = match resolve_workspace_path(ctx.workspace_dir, raw_path) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+    if !fs.exists(resolved) {
+        return ok(tool.err_out("path not found: {raw_path}"))
+    }
+
+    let pat_str = if case_insensitive { "(?i){pattern}" } else { pattern }
+    let re = match regex.compile(pat_str) {
+        ok(r)  => r
+        err(e) => return ok(tool.err_out("invalid regex pattern: {e.message()}"))
+    }
+
+    let glob_re: regex.Regex? = match glob_filter {
+        some(gp) => if gp.trim().is_empty() {
+            none
+        } else {
+            match glob_to_regex(gp) {
+                ok(gr) => some(gr)
+                err(e) => return ok(tool.err_out("invalid glob filter: {e.message()}"))
+            }
+        }
+        none => none
+    }
+
+    let candidates: List[(str, str)] = []
+    if fs.is_file(resolved) {
+        let label = path.file_name(resolved) or raw_path
+        candidates.push((label, resolved))
+    } else if fs.is_dir(resolved) {
+        for rel in fs.walk(resolved)? {
+            let full = path.join(resolved, rel)
+            if !fs.is_file(full) {
+                continue
+            }
+            if let some(gr) = glob_re {
+                if !gr.is_match(rel) {
+                    continue
+                }
+            }
+            candidates.push((rel, full))
+        }
+    }
+
+    let hits: List[str] = []
+    let mut truncated = false
+    for (label, full_path) in candidates {
+        let text = match fs.read(full_path) {
+            ok(t)  => t
+            err(_) => continue
+        }
+        let lines = text.lines()
+        for (i, line) in lines.iter().enumerate() {
+            if re.is_match(line) {
+                hits.push("{label}:{i + 1}:{line}")
+                if hits.len() >= MAX_GREP_MATCHES {
+                    truncated = true
+                    break
+                }
+            }
+        }
+        if truncated {
+            break
+        }
+    }
+
+    if hits.is_empty() {
+        return ok(tool.ok_out("(no matches)"))
+    }
+    let mut joined = hits.join("\n")
+    if truncated {
+        joined = "{joined}\n...(truncated at {MAX_GREP_MATCHES} matches)"
+    }
+    let scrubbed = redaction.scrub_text(joined)
+    return ok(tool.ok_out(scrubbed.text))
+}
+
+/// Returns `ToolSpec` definitions for all workspace filesystem tools.
+pub fn fs_tool_specs() -> List[tool.ToolSpec] {
+    return [
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "read_file",
+                description: "Read a UTF-8 file inside the workspace (secrets and OTPs are automatically redacted).",
+                input_schema: tool.object_schema(
+                    {
+                        "path": tool.str_prop("Relative or workspace-contained file path"),
+                        "offset": tool.int_prop("Optional 1-based starting line number"),
+                        "limit": tool.int_prop("Optional maximum number of lines to read"),
+                    },
+                    ["path"],
+                ),
+            },
+            risk_level: "readonly",
+            target_path_arg: some("path"),
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "write_file",
+                description: "Create or overwrite a file inside the workspace.",
+                input_schema: tool.object_schema(
+                    {
+                        "path": tool.str_prop("Relative or workspace-contained file path"),
+                        "content": tool.str_prop("Full file content to write"),
+                    },
+                    ["path", "content"],
+                ),
+            },
+            risk_level: "write",
+            target_path_arg: some("path"),
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "edit_file",
+                description: "Perform exact search-and-replace on a file inside the workspace.",
+                input_schema: tool.object_schema(
+                    {
+                        "path": tool.str_prop("Relative or workspace-contained file path"),
+                        "old_text": tool.str_prop("Exact substring to locate and replace"),
+                        "new_text": tool.str_prop("Replacement text"),
+                        "replace_all": tool.bool_prop(
+                            "Replace all occurrences instead of requiring a single match",
+                        ),
+                    },
+                    ["path", "old_text", "new_text"],
+                ),
+            },
+            risk_level: "write",
+            target_path_arg: some("path"),
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "list_dir",
+                description: "List files and subdirectories inside a workspace directory.",
+                input_schema: tool.object_schema(
+                    {"path": tool.str_prop("Directory path inside workspace (defaults to '.')")},
+                    [],
+                ),
+            },
+            risk_level: "readonly",
+            target_path_arg: some("path"),
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "glob",
+                description: "Find files matching a glob pattern (*, **, ?) inside the workspace.",
+                input_schema: tool.object_schema(
+                    {
+                        "pattern": tool.str_prop(
+                            "Glob pattern relative to base path, e.g. '**/*.colibri'",
+                        ),
+                        "path": tool.str_prop("Base directory inside workspace (defaults to '.')"),
+                    },
+                    ["pattern"],
+                ),
+            },
+            risk_level: "readonly",
+            target_path_arg: some("path"),
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "grep",
+                description: "Search file contents in the workspace using a regular expression.",
+                input_schema: tool.object_schema(
+                    {
+                        "pattern": tool.str_prop("Regular expression to search for"),
+                        "path": tool.str_prop(
+                            "File or directory inside workspace (defaults to '.')",
+                        ),
+                        "glob": tool.str_prop("Optional glob filter on relative file paths"),
+                        "case_insensitive": tool.bool_prop("Case-insensitive regex matching"),
+                    },
+                    ["pattern"],
+                ),
+            },
+            risk_level: "readonly",
+            target_path_arg: some("path"),
+        },
+    ]
+}
+
+/// Executes one of the built-in filesystem tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`).
+pub fn execute_fs_tool(
+    name: str,
+    args: json.Value,
+    ctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "read_file"  => run_read_file(args, ctx)
+        "write_file" => run_write_file(args, ctx)
+        "edit_file"  => run_edit_file(args, ctx)
+        "list_dir"   => run_list_dir(args, ctx)
+        "glob"       => run_glob(args, ctx)
+        "grep"       => run_grep(args, ctx)
+        _            => err("unknown fs tool: {name}")
+    }
+}

@@ -142,10 +142,11 @@ pub fn init_daemon_context(
     return ok(context.DaemonContext.new(home, cfg, fdb, bus, token, mode, version))
 }
 
-fn shutdown_watcher(sig_ch: Channel[str], bus: events.EventBus, srv: httpd.Server) {
+fn shutdown_watcher(sig_ch: Channel[str], ctx: context.DaemonContext, srv: httpd.Server) {
     if let some(sig) = sig_ch.recv() {
         log.info_with("florad received shutdown signal", {"signal": sig})
-        bus.close_all()
+        ctx.cancel_all_turns()
+        ctx.bus.close_all()
         srv.stop(5.0)
     }
 }
@@ -160,6 +161,7 @@ pub fn run_daemon_blocking(
 ) -> Result[()] {
     let ctx = init_daemon_context(home, explicit_token, is_remote)?
     defer {
+        ctx.cancel_all_turns()
         ctx.bus.close_all()
         let _ = ctx.db.close()
     }
@@ -183,7 +185,7 @@ pub fn run_daemon_blocking(
 
     let sig_ch = os.interrupted()
     let group = CoGroup()
-    group.go(shutdown_watcher(sig_ch, ctx.bus, srv))
+    group.go(shutdown_watcher(sig_ch, ctx, srv))
 
     let serve_res = srv.serve(server.build_handler(ctx))
     sig_ch.close()

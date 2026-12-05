@@ -1,0 +1,255 @@
+/// Workspace-scoped shell execution tool with scrubbed environment, output capping, and secret redaction.
+import flora_native
+import fs
+import json
+import os
+import core.json_util
+import core.redaction
+import providers.provider
+import tools.tool
+
+const MAX_SHELL_OUTPUT_BYTES = 32768
+const DEFAULT_TIMEOUT_SECS = 30.0
+const MAX_TIMEOUT_SECS = 300.0
+
+fn safe_shell_env() -> Map[str, str] {
+    let env = Map[str, str]()
+    let allowlist = ["PATH", "HOME", "LANG", "LC_ALL", "TERM"]
+    for key in allowlist {
+        if let some(val) = os.env(key) {
+            env[key] = val
+        }
+    }
+    if !env.contains_key("PATH") {
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    }
+    return env
+}
+
+fn truncate_utf8_bytes(s: str, max_bytes: int) -> str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s
+    }
+    let sb = StrBuilder()
+    for c in s.chars() {
+        let ch_bytes = c.to_str().len()
+        if sb.len() + ch_bytes > max_bytes {
+            break
+        }
+        sb.push_char(c)
+    }
+    return sb.to_str()
+}
+
+fn drain_stdout_capped(child: flora_native.PipeChild) -> (str, bool) {
+    let sb = StrBuilder()
+    let mut bytes = 0
+    let mut truncated = false
+    while true {
+        match child.read_stdout_line() {
+            ok(some(line)) => {
+                if !truncated {
+                    let add = line.len() + 1
+                    if bytes + add <= MAX_SHELL_OUTPUT_BYTES {
+                        if bytes > 0 {
+                            sb.push("\n")
+                        }
+                        sb.push(line)
+                        bytes += add
+                    } else {
+                        let remain = MAX_SHELL_OUTPUT_BYTES - bytes
+                        if remain > 1 {
+                            if bytes > 0 {
+                                sb.push("\n")
+                            }
+                            sb.push(truncate_utf8_bytes(line, remain - 1))
+                        }
+                        truncated = true
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    return (sb.to_str(), truncated)
+}
+
+fn drain_stderr_capped(child: flora_native.PipeChild) -> (str, bool) {
+    let sb = StrBuilder()
+    let mut bytes = 0
+    let mut truncated = false
+    while true {
+        match child.read_stderr_line() {
+            ok(some(line)) => {
+                if !truncated {
+                    let add = line.len() + 1
+                    if bytes + add <= MAX_SHELL_OUTPUT_BYTES {
+                        if bytes > 0 {
+                            sb.push("\n")
+                        }
+                        sb.push(line)
+                        bytes += add
+                    } else {
+                        let remain = MAX_SHELL_OUTPUT_BYTES - bytes
+                        if remain > 1 {
+                            if bytes > 0 {
+                                sb.push("\n")
+                            }
+                            sb.push(truncate_utf8_bytes(line, remain - 1))
+                        }
+                        truncated = true
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    return (sb.to_str(), truncated)
+}
+
+fn wait_child_into(child: flora_native.PipeChild, ch: Channel[int]) {
+    let code = match child.wait() {
+        ok(c)  => c
+        err(_) => -1
+    }
+    let _ = ch.try_send(code)
+    ch.close()
+}
+
+fn run_shell_impl(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let command = match json_util.get_str(args, "command") {
+        some(c) => c
+        none    => return ok(tool.err_out("missing required string argument 'command'"))
+    }
+    if command.trim().is_empty() {
+        return ok(tool.err_out("command must not be empty"))
+    }
+
+    if !fs.is_dir(ctx.workspace_dir) {
+        return ok(tool.err_out("workspace directory does not exist: {ctx.workspace_dir}"))
+    }
+
+    let raw_timeout = match json_util.get_float(args, "timeout_secs") {
+        some(f) => f
+        none => match json_util.get_int(args, "timeout_secs") {
+            some(i) => float(i)
+            none    => DEFAULT_TIMEOUT_SECS
+        }
+    }
+    let timeout_secs = if raw_timeout < 0.1 {
+        0.1
+    } else if raw_timeout > MAX_TIMEOUT_SECS {
+        MAX_TIMEOUT_SECS
+    } else {
+        raw_timeout
+    }
+
+    let child = flora_native.pipe_spawn(
+        program: "/bin/sh",
+        args: ["-c", command],
+        cwd: some(ctx.workspace_dir),
+        env_overrides: safe_shell_env(),
+        clear_env: true,
+    )?
+
+    let _ = child.close_stdin()
+
+    let out_task = go drain_stdout_capped(child)
+    let err_task = go drain_stderr_capped(child)
+    let done_ch = Channel[int](capacity: 1)
+    let wait_task = go wait_child_into(child, done_ch)
+
+    let mut timed_out = false
+    let exit_code = match task.select([done_ch], timeout: timeout_secs) {
+        some((_, some(code))) => code
+        some((_, none))       => -1
+        none => {
+            timed_out = true
+            let _ = child.kill()
+            done_ch.recv() or -1
+        }
+    }
+    wait_task.join()
+
+    let (stdout_raw, out_trunc) = out_task.join()
+    let (stderr_raw, err_trunc) = err_task.join()
+
+    let sb = StrBuilder()
+    if !stdout_raw.is_empty() {
+        sb.push(stdout_raw)
+    }
+    if !stderr_raw.is_empty() {
+        if !stdout_raw.is_empty() {
+            sb.push("\n")
+        }
+        sb.push("[stderr]\n")
+        sb.push(stderr_raw)
+    }
+
+    let mut combined = sb.to_str()
+    let mut was_truncated = out_trunc || err_trunc
+    if combined.len() > MAX_SHELL_OUTPUT_BYTES {
+        combined = truncate_utf8_bytes(combined, MAX_SHELL_OUTPUT_BYTES)
+        was_truncated = true
+    }
+    if was_truncated {
+        combined = "{combined}\n...[output truncated at {MAX_SHELL_OUTPUT_BYTES} bytes]"
+    }
+
+    if timed_out {
+        if combined.is_empty() {
+            combined = "Command timed out after {timeout_secs}s"
+        } else {
+            combined = "Command timed out after {timeout_secs}s\n{combined}"
+        }
+    } else if exit_code != 0 {
+        if combined.is_empty() {
+            combined = "Command exited with status {exit_code}"
+        } else {
+            combined = "{combined}\n[exit_code: {exit_code}]"
+        }
+    } else if combined.is_empty() {
+        combined = "(command succeeded with no output)"
+    }
+
+    let scrubbed = redaction.scrub_text(combined)
+    return ok(tool.ToolOutput { content: scrubbed.text, is_error: timed_out || exit_code != 0 })
+}
+
+/// Returns `ToolSpec` definitions for shell tools (`run_shell`).
+pub fn shell_tool_specs() -> List[tool.ToolSpec] {
+    return [
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "run_shell",
+                description: "Execute a shell command inside the bot workspace with scrubbed environment variables and automatic secret redaction.",
+                input_schema: tool.object_schema(
+                    {
+                        "command": tool.str_prop("Shell command passed to /bin/sh -c"),
+                        "timeout_secs": tool.float_prop(
+                            "Optional timeout in seconds (default 30.0, max 300.0)",
+                        ),
+                    },
+                    ["command"],
+                ),
+            },
+            risk_level: "shell",
+            command_arg: some("command"),
+        },
+    ]
+}
+
+/// Executes shell tools (`run_shell`).
+pub fn execute_shell_tool(
+    name: str,
+    args: json.Value,
+    ctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "run_shell" => run_shell_impl(args, ctx)
+        _           => err("unknown shell tool: {name}")
+    }
+}

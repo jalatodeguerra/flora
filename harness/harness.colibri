@@ -1,0 +1,46 @@
+/// Cooperative cancellation flag, harness execution context, and turn outcome types.
+import core.approvals
+import core.config
+import core.drafts
+import core.events
+import core.types
+import storage.db
+
+/// Cooperative cancellation signal shared across an active turn and `/v1/threads/:id/cancel`.
+pub class CancelFlag {
+    cancelled: bool
+}
+
+impl CancelFlag {
+    /// Creates a new non-cancelled `CancelFlag`.
+    pub fn new() -> CancelFlag => CancelFlag { cancelled: false }
+
+    /// Marks the turn as cancelled.
+    pub fn cancel(self) {
+        self.cancelled = true
+    }
+
+    /// Returns `true` when cancellation has been requested.
+    pub fn is_cancelled(self) -> bool => self.cancelled
+}
+
+/// Runtime dependencies required by agent harnesses (decoupled from HTTP `DaemonContext`
+/// to respect Colibri's acyclic package graph).
+pub struct LoopContext {
+    pub home: str
+    pub config: config.FloraConfig
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+    pub gatekeeper: approvals.ApprovalGatekeeper
+    pub drafts: drafts.DraftStore
+}
+
+/// Summary outcome returned when a native (or ACP) agent turn finishes or suspends for handoff.
+pub struct TurnOutcome {
+    pub text: str = ""
+    pub reasoning: str = ""
+    pub finish_reason: str = ""
+    pub usage: types.Usage = types.Usage.empty()
+    pub handoff_note: str? = none
+    pub steps: int = 0
+}

@@ -1,0 +1,174 @@
+/// Draft-First action queue (`pending` -> `executed` / `discarded`) with EventBus notifications.
+import core.events
+import core.json_util
+import storage.db
+
+/// Staged draft item awaiting user inspection, edit, execution, or discard.
+pub struct DraftRecord {
+    pub id: str
+    pub bot_id: str? = none
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub kind: str
+    pub title: str
+    pub body: str = ""
+    pub action_payload_json: str = r"{}"
+    pub status: str = "pending"
+    pub created_at: str = ""
+    pub resolved_at: str? = none
+}
+
+fn row_to_record(r: db.DraftRow) -> DraftRecord {
+    return DraftRecord {
+        id: r.id,
+        bot_id: r.bot_id,
+        thread_id: r.thread_id,
+        room_id: r.room_id,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        action_payload_json: r.action_payload_json,
+        status: r.status,
+        created_at: r.created_at,
+        resolved_at: r.resolved_at,
+    }
+}
+
+fn draft_event_payload(d: DraftRecord) -> str {
+    let b = json_util.obj()
+    b.set_str("id", d.id)
+    b.set_str("draft_id", d.id)
+    b.set_str("kind", d.kind)
+    b.set_str("title", d.title)
+    b.set_str("status", d.status)
+    return b.to_stable_json()
+}
+
+/// Manages staged Draft-First items in SQLite and broadcasts lifecycle events on `EventBus`.
+pub class DraftStore {
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+}
+
+impl DraftStore {
+    /// Creates a new `DraftStore`.
+    pub fn new(db: db.FloraDb, bus: events.EventBus) -> DraftStore {
+        return DraftStore { db: db, bus: bus }
+    }
+
+    /// Stages a new `pending` draft and emits `draft_created` on `EventBus`.
+    pub fn stage(
+        self,
+        bot_id: str?,
+        thread_id: str?,
+        room_id: str?,
+        kind: str,
+        title: str,
+        body: str,
+        action_payload_json: str,
+    ) -> Result[DraftRecord] {
+        let row = self.db.create_draft(
+            db.DraftRow {
+                bot_id: bot_id,
+                thread_id: thread_id,
+                room_id: room_id,
+                kind: if kind.trim().is_empty() { "custom" } else { kind.trim() },
+                title: title,
+                body: body,
+                action_payload_json: action_payload_json,
+                status: "pending",
+            },
+        )?
+        let rec = row_to_record(row)
+        let _ = self.bus.publish(
+            "draft_created",
+            rec.bot_id,
+            rec.thread_id,
+            rec.room_id,
+            draft_event_payload(rec),
+        )
+        return ok(rec)
+    }
+
+    /// Lists drafts, optionally filtered by `status_filter` (`pending`, `executed`, `discarded`).
+    pub fn list(self, status_filter: str? = none) -> Result[List[DraftRecord]] {
+        let rows = self.db.list_drafts(status_filter)?
+        let out: List[DraftRecord] = []
+        for r in rows {
+            out.push(row_to_record(r))
+        }
+        return ok(out)
+    }
+
+    /// Fetches a draft by ID.
+    pub fn get(self, id: str) -> Result[DraftRecord?] {
+        let row = self.db.get_draft(id)?
+        return match row {
+            some(r) => ok(some(row_to_record(r)))
+            none    => ok(none)
+        }
+    }
+
+    /// Updates editable fields (`title`, `body`, `action_payload_json`) on an existing draft.
+    pub fn update(
+        self,
+        id: str,
+        title: str? = none,
+        body: str? = none,
+        action_payload_json: str? = none,
+    ) -> Result[DraftRecord] {
+        let cur = match self.db.get_draft(id)? {
+            some(r) => r
+            none    => return err("draft not found: {id}")
+        }
+        let next_title = title or cur.title
+        let next_body = body or cur.body
+        let next_payload = action_payload_json or cur.action_payload_json
+        let _ = self.db.update_draft(id, next_title, next_body, next_payload)?
+        let updated = match self.db.get_draft(id)? {
+            some(r) => row_to_record(r)
+            none    => return err("draft disappeared after update: {id}")
+        }
+        return ok(updated)
+    }
+
+    /// Marks a draft as `executed`, sets `resolved_at`, and emits `draft_executed`.
+    pub fn mark_executed(self, id: str) -> Result[DraftRecord] {
+        if self.db.get_draft(id)?.is_none() {
+            return err("draft not found: {id}")
+        }
+        let _ = self.db.resolve_draft(id, "executed")?
+        let rec = match self.db.get_draft(id)? {
+            some(r) => row_to_record(r)
+            none    => return err("draft disappeared after execute: {id}")
+        }
+        let _ = self.bus.publish(
+            "draft_executed",
+            rec.bot_id,
+            rec.thread_id,
+            rec.room_id,
+            draft_event_payload(rec),
+        )
+        return ok(rec)
+    }
+
+    /// Marks a draft as `discarded`, sets `resolved_at`, and emits `draft_discarded`.
+    pub fn discard(self, id: str) -> Result[DraftRecord] {
+        if self.db.get_draft(id)?.is_none() {
+            return err("draft not found: {id}")
+        }
+        let _ = self.db.resolve_draft(id, "discarded")?
+        let rec = match self.db.get_draft(id)? {
+            some(r) => row_to_record(r)
+            none    => return err("draft disappeared after discard: {id}")
+        }
+        let _ = self.bus.publish(
+            "draft_discarded",
+            rec.bot_id,
+            rec.thread_id,
+            rec.room_id,
+            draft_event_payload(rec),
+        )
+        return ok(rec)
+    }
+}

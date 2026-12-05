@@ -1,0 +1,806 @@
+/// HTTP + SSE client talking to local or remote `florad` `/v1` endpoints.
+import flora_native
+import fs
+import http
+import json
+import os
+import path
+import url
+import core.config
+import core.json_util
+
+/// Resolved `florad` target endpoint URL, bearer token, and remote profile name.
+pub struct EndpointConfig {
+    pub url: str
+    pub token: str
+    pub remote_name: str
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let mut cur = s.trim()
+    while cur.ends_with("/") && cur.len() > 1 {
+        cur = cur[0..(cur.len() - 1)]
+    }
+    return cur
+}
+
+fn format_connect_host(host: str) -> str {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "::" {
+        return "127.0.0.1"
+    }
+    if h.contains(":") && !h.starts_with("[") {
+        return "[{h}]"
+    }
+    return h
+}
+
+/// Resolves the active `florad` endpoint (`url`, `token`, `remote_name`) from `<home>/config.toml`,
+/// `FLORA_API_TOKEN`, and `<home>/daemon.token`.
+pub fn resolve_endpoint(home: str) -> Result[EndpointConfig] {
+    let cfg = config.load_config(home)?
+    let active_raw = cfg.active_remote.trim()
+    let active = if active_raw.is_empty() { "local" } else { active_raw }
+
+    if active == "local" {
+        let host = format_connect_host(cfg.daemon_host)
+        let base_url = "http://{host}:{cfg.daemon_port}"
+        let mut token = ""
+        if let some(env_tok) = os.env("FLORA_API_TOKEN") {
+            let trimmed = env_tok.trim()
+            if !trimmed.is_empty() {
+                token = trimmed
+            }
+        }
+        if token.is_empty() {
+            let token_path = path.join(home, "daemon.token")
+            if fs.is_file(token_path) {
+                token = fs.read(token_path)?.trim()
+            }
+        }
+        return ok(EndpointConfig { url: base_url, token: token, remote_name: "local" })
+    }
+
+    let remote = match cfg.remotes.get(active) {
+        some(r) => r
+        none    => return err(error("active remote '{active}' not found in config.toml"))
+    }
+    let clean_url = trim_trailing_slashes(remote.url)
+    if clean_url.is_empty() {
+        return err(error("remote '{active}' has an empty url"))
+    }
+
+    let mut token = ""
+    if let some(t) = remote.token {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            token = trimmed
+        }
+    }
+    if token.is_empty() {
+        if let some(env_name) = remote.token_env {
+            let clean_env = env_name.trim()
+            if !clean_env.is_empty() {
+                if let some(ev) = os.env(clean_env) {
+                    let trimmed = ev.trim()
+                    if !trimmed.is_empty() {
+                        token = trimmed
+                    }
+                }
+            }
+        }
+    }
+    if token.is_empty() {
+        if let some(ev) = os.env("FLORA_API_TOKEN") {
+            let trimmed = ev.trim()
+            if !trimmed.is_empty() {
+                token = trimmed
+            }
+        }
+    }
+
+    let rname = if remote.name.trim().is_empty() { active } else { remote.name.trim() }
+    return ok(EndpointConfig { url: clean_url, token: token, remote_name: rname })
+}
+
+fn extract_http_error(status: int, body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return "HTTP {status}"
+    }
+    if let ok(parsed) = json.parse(trimmed) {
+        if let some(msg) = json_util.get_str(parsed, "error") {
+            return "HTTP {status}: {msg}"
+        }
+        if let some(msg) = json_util.get_str(parsed, "message") {
+            return "HTTP {status}: {msg}"
+        }
+    }
+    let snippet = if trimmed.len() > 300 { trimmed[0..300] } else { trimmed }
+    return "HTTP {status}: {snippet}"
+}
+
+fn parse_sse_json(raw_data: str) -> json.Value {
+    let trimmed = raw_data.trim()
+    if trimmed.is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return match json.parse(trimmed) {
+        ok(v) => {
+            if v.kind() == "map" && json_util.get_str(v, "event_type").is_some() {
+                if let some(inner) = v.get("payload") {
+                    if inner.kind() == "map" {
+                        return inner
+                    }
+                }
+            }
+            v
+        }
+        err(_) => {
+            let b = json_util.obj()
+            b.set_str("raw", raw_data)
+            b.build()
+        }
+    }
+}
+
+fn extract_list(doc: json.Value, keys: List[str]) -> List[json.Value] {
+    if doc.kind() == "list" {
+        return doc.as_list() or []
+    }
+    for k in keys {
+        if let some(xs) = json_util.get_list(doc, k) {
+            return xs
+        }
+    }
+    return []
+}
+
+fn is_terminal_sse_event(ev_name: str) -> bool {
+    return ev_name == "done" || ev_name == "handoff_required" || ev_name == "error"
+}
+
+fn sse_reader_worker(
+    stream_url: str,
+    hdrs: Map[str, str],
+    timeout_secs: float,
+    ready_ch: Channel[str],
+    ev_ch: Channel[(str, str)],
+) {
+    defer ev_ch.close()
+
+    let stream = match flora_native.http_stream_open("GET", stream_url, hdrs, "", timeout_secs) {
+        ok(s) => s
+        err(e) => {
+            let _ = ready_ch.try_send("ERR:{e.message()}")
+            return
+        }
+    }
+    defer stream.close()
+
+    let status = stream.status()
+    if status < 200 || status >= 300 {
+        let body = stream.read_all() or ""
+        let _ = ready_ch.try_send("ERR:{extract_http_error(status, body)}")
+        return
+    }
+
+    let mut current_event = ""
+    let data_lines: List[str] = []
+    let mut signalled_ready = false
+
+    while true {
+        match stream.read_line() {
+            ok(some(line)) => {
+                if line == "" {
+                    if !data_lines.is_empty() || !current_event.is_empty() {
+                        let ev_name = if current_event.is_empty() {
+                            "message"
+                        } else {
+                            current_event
+                        }
+                        let raw_data = data_lines.join("\n")
+                        current_event = ""
+                        data_lines.clear()
+
+                        if !signalled_ready {
+                            signalled_ready = true
+                            let _ = ready_ch.try_send("")
+                        }
+                        ev_ch.send((ev_name, raw_data))
+                        if is_terminal_sse_event(ev_name) {
+                            break
+                        }
+                    }
+                } else if line.starts_with(":") {
+                    continue
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    let after = line[5..line.len()]
+                    let val = if after.starts_with(" ") {
+                        after[1..after.len()]
+                    } else {
+                        after
+                    }
+                    data_lines.push(val)
+                }
+            }
+            ok(none) => {
+                if !data_lines.is_empty() || !current_event.is_empty() {
+                    let ev_name = if current_event.is_empty() { "message" } else { current_event }
+                    let raw_data = data_lines.join("\n")
+                    if !signalled_ready {
+                        signalled_ready = true
+                        let _ = ready_ch.try_send("")
+                    }
+                    ev_ch.send((ev_name, raw_data))
+                }
+                break
+            }
+            err(e) => {
+                if !signalled_ready {
+                    let _ = ready_ch.try_send("ERR:{e.message()}")
+                } else {
+                    ev_ch.send(("__stream_error__", e.message()))
+                }
+                return
+            }
+        }
+    }
+
+    if !signalled_ready {
+        let _ = ready_ch.try_send("ERR:stream closed before ready")
+    }
+}
+
+/// Thin HTTP + SSE client for `florad`.
+pub class FloraClient {
+    pub url: str
+    pub token: str
+    pub remote_name: str
+    pub stream_timeout_secs: float
+}
+
+impl FloraClient {
+    /// Constructs a `FloraClient` targeting `base_url` with optional bearer `token`.
+    pub fn new(
+        base_url: str,
+        token: str = "",
+        remote_name: str = "local",
+        stream_timeout_secs: float = 60.0,
+    ) -> FloraClient {
+        return FloraClient {
+            url: trim_trailing_slashes(base_url),
+            token: token.trim(),
+            remote_name: remote_name,
+            stream_timeout_secs: stream_timeout_secs,
+        }
+    }
+
+    /// Constructs a `FloraClient` from a resolved `EndpointConfig`.
+    pub fn from_endpoint(
+        ep: EndpointConfig,
+        stream_timeout_secs: float = 60.0,
+    ) -> FloraClient {
+        return FloraClient.new(ep.url, ep.token, ep.remote_name, stream_timeout_secs)
+    }
+
+    /// Resolves `home`'s active endpoint and constructs a `FloraClient`.
+    pub fn from_home(home: str, stream_timeout_secs: float = 60.0) -> Result[FloraClient] {
+        let ep = resolve_endpoint(home)?
+        return ok(FloraClient.from_endpoint(ep, stream_timeout_secs))
+    }
+
+    fn build_headers(self, has_body: bool, accept: str = "application/json") -> Map[str, str] {
+        let hdrs = Map[str, str]()
+        hdrs["accept"] = accept
+        if has_body {
+            hdrs["content-type"] = "application/json"
+        }
+        if !self.token.is_empty() {
+            hdrs["authorization"] = "Bearer {self.token}"
+        }
+        return hdrs
+    }
+
+    fn full_url(self, rel_path: str) -> str {
+        let p = if rel_path.starts_with("/") { rel_path } else { "/{rel_path}" }
+        return "{self.url}{p}"
+    }
+
+    fn request_json(self, method: str, rel_path: str, body: json.Value?) -> Result[json.Value] {
+        let (has_body, body_str) = match body {
+            some(v) => (true, json_util.stable_encode(v))
+            none    => (false, "")
+        }
+        let hdrs = self.build_headers(has_body)
+        let resp = http.request(method, self.full_url(rel_path), hdrs, body_str)?
+        if resp.status < 200 || resp.status >= 300 {
+            return err(error(extract_http_error(resp.status, resp.body)))
+        }
+        let trimmed = resp.body.trim()
+        if trimmed.is_empty() {
+            return ok(json.Value.map(Map[str, json.Value]()))
+        }
+        return json.parse(trimmed)
+    }
+
+    /// Performs `GET` on `rel_path` and parses the JSON response.
+    pub fn get_json(self, rel_path: str) -> Result[json.Value] => self.request_json(
+        "GET",
+        rel_path,
+        none,
+    )
+
+    /// Performs `POST` on `rel_path` with an optional JSON body and parses the response.
+    pub fn post_json(
+        self,
+        rel_path: str,
+        body: json.Value? = none,
+    ) -> Result[json.Value] => self.request_json("POST", rel_path, body)
+
+    /// Performs `PATCH` on `rel_path` with a JSON body and parses the response.
+    pub fn patch_json(
+        self,
+        rel_path: str,
+        body: json.Value,
+    ) -> Result[json.Value] => self.request_json(
+        "PATCH",
+        rel_path,
+        some(body),
+    )
+
+    /// Performs `PUT` on `rel_path` with a JSON body and parses the response.
+    pub fn put_json(
+        self,
+        rel_path: str,
+        body: json.Value,
+    ) -> Result[json.Value] => self.request_json(
+        "PUT",
+        rel_path,
+        some(body),
+    )
+
+    /// Performs `DELETE` on `rel_path` and parses the JSON response.
+    pub fn delete_json(self, rel_path: str) -> Result[json.Value] => self.request_json(
+        "DELETE",
+        rel_path,
+        none,
+    )
+
+    // ---- High-level /v1 API Methods ----
+
+    /// `GET /v1/health`
+    pub fn health(self) -> Result[json.Value] => self.get_json("/v1/health")
+
+    /// `GET /v1/stats` (optionally filtered by `bot_id`)
+    pub fn stats(self, bot_id: str? = none) -> Result[json.Value] {
+        let mut p = "/v1/stats"
+        if let some(bid) = bot_id {
+            let t = bid.trim()
+            if !t.is_empty() {
+                p = "{p}?{url.format_query([("bot_id", t)])}"
+            }
+        }
+        return self.get_json(p)
+    }
+
+    /// `GET /v1/providers`
+    pub fn list_providers(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/providers")?
+        return ok(extract_list(doc, ["providers", "items"]))
+    }
+
+    /// `GET /v1/models` with optional `provider` and `q` filters.
+    pub fn list_models(
+        self,
+        provider: str? = none,
+        query: str? = none,
+    ) -> Result[List[json.Value]] {
+        let pairs: List[(str, str)] = []
+        if let some(p) = provider {
+            let pt = p.trim()
+            if !pt.is_empty() {
+                pairs.push(("provider", pt))
+            }
+        }
+        if let some(q) = query {
+            let qt = q.trim()
+            if !qt.is_empty() {
+                pairs.push(("q", qt))
+            }
+        }
+        let path_q = if pairs.is_empty() {
+            "/v1/models"
+        } else {
+            "/v1/models?{url.format_query(pairs)}"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["models", "items"]))
+    }
+
+    /// `POST /v1/models/refresh`
+    pub fn refresh_models(self, provider_id: str? = none) -> Result[json.Value] {
+        let body_opt: json.Value? = match provider_id {
+            some(pid) => {
+                let pt = pid.trim()
+                if pt.is_empty() {
+                    none
+                } else {
+                    let b = json_util.obj()
+                    b.set_str("provider_id", pt)
+                    some(b.build())
+                }
+            }
+            none => none
+        }
+        return self.post_json("/v1/models/refresh", body_opt)
+    }
+
+    /// `GET /v1/bots`
+    pub fn list_bots(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/bots")?
+        return ok(extract_list(doc, ["bots", "items"]))
+    }
+
+    /// `POST /v1/bots`
+    pub fn create_bot(self, payload: json.Value) -> Result[json.Value] => self.post_json(
+        "/v1/bots",
+        some(payload),
+    )
+
+    /// `GET /v1/bots/:id`
+    pub fn get_bot(self, id_or_name: str) -> Result[json.Value] => self.get_json(
+        "/v1/bots/{url.encode(id_or_name)}",
+    )
+
+    /// `DELETE /v1/bots/:id`
+    pub fn delete_bot(self, id_or_name: str) -> Result[json.Value] => self.delete_json(
+        "/v1/bots/{url.encode(id_or_name)}",
+    )
+
+    /// `PATCH /v1/bots/:id` setting `model`.
+    pub fn set_bot_model(self, id_or_name: str, model: str) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("model", model)
+        return self.patch_json("/v1/bots/{url.encode(id_or_name)}", b.build())
+    }
+
+    /// `POST /v1/bots/bulk-model`
+    pub fn bulk_set_model(
+        self,
+        model: str,
+        role: str? = none,
+        bot_names: List[str]? = none,
+        all: bool = false,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("model", model)
+        if let some(r) = role {
+            let rt = r.trim()
+            if !rt.is_empty() {
+                b.set_str("role", rt)
+            }
+        }
+        if let some(names) = bot_names {
+            let items: List[json.Value] = []
+            for n in names {
+                let nt = n.trim()
+                if !nt.is_empty() {
+                    items.push(json.Value.str(nt))
+                }
+            }
+            if !items.is_empty() {
+                b.set_list("bot_names", items)
+            }
+        }
+        if all {
+            b.set_bool("all", true)
+        }
+        return self.post_json("/v1/bots/bulk-model", some(b.build()))
+    }
+
+    /// `GET /v1/bots/:id/skills`
+    pub fn list_bot_skills(self, id_or_name: str) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/bots/{url.encode(id_or_name)}/skills")?
+        return ok(extract_list(doc, ["skills", "items"]))
+    }
+
+    /// `GET /v1/bots/:id/recall?q=&limit=`
+    pub fn recall_bot(
+        self,
+        id_or_name: str,
+        query: str,
+        limit: int = 10,
+    ) -> Result[List[json.Value]] {
+        let qs = url.format_query([("q", query), ("limit", limit.to_str())])
+        let doc = self.get_json("/v1/bots/{url.encode(id_or_name)}/recall?{qs}")?
+        return ok(extract_list(doc, ["hits", "items"]))
+    }
+
+    /// `GET /v1/bots/:id/threads`
+    pub fn list_threads(self, bot_id_or_name: str) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/bots/{url.encode(bot_id_or_name)}/threads")?
+        return ok(extract_list(doc, ["threads", "items"]))
+    }
+
+    /// `POST /v1/bots/:id/threads`
+    pub fn create_thread(
+        self,
+        bot_id_or_name: str,
+        title: str = "",
+        model_override: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        if !title.trim().is_empty() {
+            b.set_str("title", title.trim())
+        }
+        if let some(mo) = model_override {
+            let mt = mo.trim()
+            if !mt.is_empty() {
+                b.set_str("model_override", mt)
+            }
+        }
+        return self.post_json(
+            "/v1/bots/{url.encode(bot_id_or_name)}/threads",
+            some(b.build()),
+        )
+    }
+
+    /// `PATCH /v1/threads/:id` updating or clearing `model_override`.
+    pub fn set_thread_model(self, thread_id: str, model_override: str?) -> Result[json.Value] {
+        let b = json_util.obj()
+        match model_override {
+            some(m) => {
+                let mt = m.trim()
+                if mt.is_empty() {
+                    b.set_null("model_override")
+                } else {
+                    b.set_str("model_override", mt)
+                }
+            }
+            none => b.set_null("model_override")
+        }
+        return self.patch_json("/v1/threads/{url.encode(thread_id)}", b.build())
+    }
+
+    /// `GET /v1/threads/:id/messages`
+    pub fn list_messages(self, thread_id: str, limit: int = 200) -> Result[List[json.Value]] {
+        let qs = url.format_query([("limit", limit.to_str())])
+        let doc = self.get_json("/v1/threads/{url.encode(thread_id)}/messages?{qs}")?
+        return ok(extract_list(doc, ["messages", "items"]))
+    }
+
+    /// `POST /v1/threads/:id/messages`
+    pub fn send_message(
+        self,
+        thread_id: str,
+        content: str,
+        model_override: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("content", content)
+        if let some(m) = model_override {
+            let mt = m.trim()
+            if !mt.is_empty() {
+                b.set_str("model", mt)
+            }
+        }
+        return self.post_json("/v1/threads/{url.encode(thread_id)}/messages", some(b.build()))
+    }
+
+    /// `POST /v1/threads/:id/cancel`
+    pub fn cancel_thread(self, thread_id: str) -> Result[json.Value] => self.post_json(
+        "/v1/threads/{url.encode(thread_id)}/cancel",
+        none,
+    )
+
+    /// `POST /v1/threads/:id/resume`
+    pub fn resume_thread(self, thread_id: str, note: str? = none) -> Result[json.Value] {
+        let b = json_util.obj()
+        if let some(n) = note {
+            let nt = n.trim()
+            if !nt.is_empty() {
+                b.set_str("note", nt)
+            }
+        }
+        return self.post_json("/v1/threads/{url.encode(thread_id)}/resume", some(b.build()))
+    }
+
+    /// `GET /v1/approvals`
+    pub fn list_approvals(self, status_filter: str? = some("pending")) -> Result[List[json.Value]] {
+        let path_q = match status_filter {
+            some(st) => {
+                let s = st.trim()
+                if s.is_empty() {
+                    "/v1/approvals"
+                } else {
+                    "/v1/approvals?{url.format_query([("status", s)])}"
+                }
+            }
+            none => "/v1/approvals"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["approvals", "items"]))
+    }
+
+    /// `POST /v1/approvals/:id/resolve`
+    pub fn resolve_approval(
+        self,
+        approval_id: str,
+        approved: bool,
+        scope: str = "once",
+        ttl_secs: int? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_bool("approved", approved)
+        b.set_str("scope", scope)
+        b.set_int_opt("ttl_secs", ttl_secs)
+        return self.post_json(
+            "/v1/approvals/{url.encode(approval_id)}/resolve",
+            some(b.build()),
+        )
+    }
+
+    /// `GET /v1/audit?limit=`
+    pub fn list_audit(self, limit: int = 50) -> Result[List[json.Value]] {
+        let qs = url.format_query([("limit", limit.to_str())])
+        let doc = self.get_json("/v1/audit?{qs}")?
+        return ok(extract_list(doc, ["entries", "audit", "items", "logs"]))
+    }
+
+    /// `GET /v1/drafts`
+    pub fn list_drafts(self, status_filter: str? = some("pending")) -> Result[List[json.Value]] {
+        let path_q = match status_filter {
+            some(st) => {
+                let s = st.trim()
+                if s.is_empty() {
+                    "/v1/drafts"
+                } else {
+                    "/v1/drafts?{url.format_query([("status", s)])}"
+                }
+            }
+            none => "/v1/drafts"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["drafts", "items"]))
+    }
+
+    /// `POST /v1/drafts/:id/execute`
+    pub fn execute_draft(self, draft_id: str) -> Result[json.Value] => self.post_json(
+        "/v1/drafts/{url.encode(draft_id)}/execute",
+        none,
+    )
+
+    /// `DELETE /v1/drafts/:id`
+    pub fn discard_draft(self, draft_id: str) -> Result[json.Value] => self.delete_json(
+        "/v1/drafts/{url.encode(draft_id)}",
+    )
+
+    /// `GET /v1/rules`
+    pub fn get_rules(self) -> Result[json.Value] => self.get_json("/v1/rules")
+
+    // ---- SSE Streaming ----
+
+    /// Opens `GET /v1/threads/:id/stream` and invokes `on_sse_event` for each parsed SSE frame
+    /// until `done`, `handoff_required`, `error`, or EOF.
+    pub fn stream_thread(
+        self,
+        thread_id: str,
+        on_sse_event: fn(str, json.Value),
+    ) -> Result[()] {
+        let stream_url = self.full_url("/v1/threads/{url.encode(thread_id)}/stream")
+        let hdrs = self.build_headers(false, "text/event-stream")
+        let stream = flora_native.http_stream_open(
+            "GET",
+            stream_url,
+            hdrs,
+            "",
+            self.stream_timeout_secs,
+        )?
+        defer stream.close()
+
+        let status = stream.status()
+        if status < 200 || status >= 300 {
+            let body = stream.read_all() or ""
+            return err(error(extract_http_error(status, body)))
+        }
+
+        let mut current_event = ""
+        let data_lines: List[str] = []
+
+        while true {
+            match stream.read_line()? {
+                some(line) => {
+                    if line == "" {
+                        if !data_lines.is_empty() || !current_event.is_empty() {
+                            let ev_name = if current_event.is_empty() {
+                                "message"
+                            } else {
+                                current_event
+                            }
+                            let raw_data = data_lines.join("\n")
+                            current_event = ""
+                            data_lines.clear()
+
+                            on_sse_event(ev_name, parse_sse_json(raw_data))
+                            if is_terminal_sse_event(ev_name) {
+                                break
+                            }
+                        }
+                    } else if line.starts_with(":") {
+                        continue
+                    } else if line.starts_with("event:") {
+                        current_event = line[6..line.len()].trim()
+                    } else if line.starts_with("data:") {
+                        let after = line[5..line.len()]
+                        let val = if after.starts_with(" ") {
+                            after[1..after.len()]
+                        } else {
+                            after
+                        }
+                        data_lines.push(val)
+                    }
+                }
+                none => {
+                    if !data_lines.is_empty() || !current_event.is_empty() {
+                        let ev_name = if current_event.is_empty() {
+                            "message"
+                        } else {
+                            current_event
+                        }
+                        let raw_data = data_lines.join("\n")
+                        on_sse_event(ev_name, parse_sse_json(raw_data))
+                    }
+                    break
+                }
+            }
+        }
+        return ok(())
+    }
+
+    /// Opens `/v1/threads/:id/stream` FIRST in a coroutine, waits for `ready`,
+    /// then sends `POST /v1/threads/:id/messages` and streams events until
+    /// `done`, `handoff_required`, or `error`.
+    pub fn send_and_stream(
+        self,
+        thread_id: str,
+        content: str,
+        model_override: str?,
+        on_event: fn(str, json.Value),
+    ) -> Result[()] {
+        let stream_url = self.full_url("/v1/threads/{url.encode(thread_id)}/stream")
+        let hdrs = self.build_headers(false, "text/event-stream")
+        let ready_ch = Channel[str](capacity: 1)
+        let ev_ch = Channel[(str, str)](capacity: 128)
+
+        let group = CoGroup()
+        group.go(sse_reader_worker(stream_url, hdrs, self.stream_timeout_secs, ready_ch, ev_ch))
+
+        let ready_status = ready_ch.recv() or "ERR:stream aborted before ready"
+        if ready_status.starts_with("ERR:") {
+            group.cancel()
+            return err(error(ready_status[4..ready_status.len()]))
+        }
+
+        if let err(e) = self.send_message(thread_id, content, model_override) {
+            group.cancel()
+            return err(e)
+        }
+
+        for (ev_name, raw_data) in ev_ch {
+            if ev_name == "__stream_error__" {
+                group.cancel()
+                return err(error(raw_data))
+            }
+            on_event(ev_name, parse_sse_json(raw_data))
+            if is_terminal_sse_event(ev_name) {
+                break
+            }
+        }
+
+        group.cancel()
+        return ok(())
+    }
+}

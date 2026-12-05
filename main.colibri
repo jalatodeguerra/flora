@@ -1,127 +1,17 @@
-import args
+import io
 import os
-import str
-import core.config
+import cli.app
 import core.json_util
 import core.types
-import daemon.runtime
 
-const VERSION = "0.1.0"
-
-fn print_usage() {
-    print("flora {VERSION} — AI team workspace in Colibri")
-    print("")
-    print("Usage:")
-    print("  flora [command] [options]")
-    print("")
-    print("Commands:")
-    print("  daemon start    Start the florad HTTP + SSE daemon")
-    print("  --version, -V   Show version information")
-    print("  --help, -h      Show this help message")
-}
-
-fn print_daemon_usage() {
-    print("Usage:")
-    print(
-        "  flora daemon start [--host <addr>] [--port <port>] [--token <token>] [--remote] [--home <dir>]",
-    )
-    print("")
-    print("Options:")
-    print("  --host <addr>    Bind address (default: 127.0.0.1 local, 0.0.0.0 remote)")
-    print("  --port <port>    Listen port (default: 7420; 0 for ephemeral)")
-    print(
-        "  --token <token>  Explicit bearer token (required with --remote unless FLORA_API_TOKEN is set)",
-    )
-    print("  --remote         Enable remote bind mode")
-    print("  --home <dir>     Override Flora home directory (default: FLORA_HOME or ~/.flora)")
-}
-
-fn run_daemon_start() {
-    if args.flag("help") || args.flag("h") {
-        print_daemon_usage()
-        return
-    }
-    if let err(e) = args.check(
-        ["version", "V", "help", "h", "remote"],
-        ["host", "port", "token", "home"],
-    ) {
-        print("error: {e.message()}")
-        os.exit(2)
-    }
-
-    let home = match args.value("home") {
-        some(h) => {
-            let ht = h.trim()
-            if ht.is_empty() { config.flora_home() } else { ht }
-        }
-        none => config.flora_home()
-    }
-
-    let host = args.value("host") or ""
-    let mut port = -1
-    if let some(port_str) = args.value("port") {
-        match str.parse_int(port_str.trim()) {
-            ok(p) => {
-                if p < 0 || p > 65535 {
-                    print("error: invalid --port '{port_str}' (expected 0..=65535)")
-                    os.exit(2)
-                }
-                port = p
-            }
-            err(_) => {
-                print("error: invalid --port '{port_str}' (expected integer)")
-                os.exit(2)
-            }
-        }
-    }
-
-    let token = args.value("token")
-    let is_remote = args.flag("remote")
-
-    if let err(e) = runtime.run_daemon_blocking(home, host, port, token, is_remote) {
-        print("error: {e.message()}")
+fn main() {
+    if let err(e) = app.run(os.args()) {
+        io.eprintln("error: {e.message()}")
         os.exit(1)
     }
 }
 
-fn main() {
-    if args.flag("version") || args.flag("V") {
-        print("flora {VERSION} — AI team workspace in Colibri")
-        return
-    }
-
-    let pos = args.positional_with(["host", "port", "token", "home"])
-    if pos.len() >= 1 && pos[0] == "daemon" {
-        if pos.len() == 2 && pos[1] == "start" {
-            run_daemon_start()
-            return
-        }
-        if pos.len() == 1
-            || (pos.len() == 2 && pos[1] == "help")
-            || args.flag("help")
-            || args.flag("h") {
-            print_daemon_usage()
-            return
-        }
-        print("error: unknown daemon subcommand: {pos.join(" ")}")
-        print_daemon_usage()
-        os.exit(2)
-    }
-
-    if args.flag("help")
-        || args.flag("h")
-        || pos.is_empty()
-        || (pos.len() == 1 && pos[0] == "help") {
-        print_usage()
-        return
-    }
-
-    print("error: unknown command: {pos.join(" ")}")
-    print_usage()
-    os.exit(2)
-}
-
-test "main imports core modules cleanly" {
+test "main imports core and cli modules cleanly" {
     let b = json_util.obj()
     b.set_str("engine", types.BotEngine.Native.to_str())
     assert_eq(b.to_stable_json(), r#"{"engine":"native"}"#)

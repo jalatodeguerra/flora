@@ -1,0 +1,319 @@
+/// Memory, skill distillation, FTS5 recall, Draft-First staging, and human handoff tools.
+import fs
+import json
+import path
+import core.json_util
+import core.memory
+import core.redaction
+import providers.provider
+import tools.tool
+
+fn slugify_skill_name(name: str) -> str {
+    let sb = StrBuilder()
+    let mut prev_dash = false
+    for c in name.trim().to_lower().chars() {
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            sb.push_char(c)
+            prev_dash = false
+        } else if !prev_dash {
+            sb.push_char('-')
+            prev_dash = true
+        }
+    }
+    let mut slug = sb.to_str()
+    while slug.starts_with("-") {
+        slug = slug[1..slug.len()]
+    }
+    while slug.ends_with("-") {
+        slug = slug[0..slug.len() - 1]
+    }
+    return slug
+}
+
+fn yaml_quote(s: str) -> str {
+    return json.Value.str(s).to_json() or "\"\""
+}
+
+fn run_memory_read(_args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw = memory.read_bot_memory(ctx.profile_dir)?
+    if raw.trim().is_empty() {
+        return ok(tool.ok_out("(MEMORY.md is empty)"))
+    }
+    let scrubbed = redaction.scrub_text(raw)
+    return ok(tool.ok_out(scrubbed.text))
+}
+
+fn run_memory_update(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let content = match json_util.get_str(args, "content") {
+        some(c) => c
+        none    => return ok(tool.err_out("missing required string argument 'content'"))
+    }
+    if content.trim().is_empty() {
+        return ok(tool.err_out("content must not be empty"))
+    }
+
+    let scan = redaction.scan_memory_write(content)
+    if !scan.safe {
+        let reason = scan.reason or "suspicious content detected"
+        return ok(tool.err_out("Memory write rejected by security scan: {reason}"))
+    }
+
+    let scrubbed = redaction.scrub_text(content)
+    let mode = (json_util.get_str(args, "mode") or "append").trim().to_lower()
+    if mode != "append" && mode != "replace" {
+        return ok(tool.err_out("invalid mode '{mode}': expected 'append' or 'replace'"))
+    }
+
+    let updated = if mode == "replace" {
+        scrubbed.text
+    } else {
+        let existing = memory.read_bot_memory(ctx.profile_dir)?
+        let trimmed_existing = existing.trim_end()
+        let trimmed_new = scrubbed.text.trim()
+        if trimmed_existing.is_empty() {
+            "{trimmed_new}\n"
+        } else {
+            "{trimmed_existing}\n{trimmed_new}\n"
+        }
+    }
+
+    memory.write_bot_memory(ctx.profile_dir, updated)?
+    return ok(tool.ok_out("Updated MEMORY.md ({mode}, {updated.len()} chars)"))
+}
+
+fn run_recall_history(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let query = match json_util.get_str(args, "query") {
+        some(q) => q
+        none    => return ok(tool.err_out("missing required string argument 'query'"))
+    }
+    if query.trim().is_empty() {
+        return ok(tool.err_out("query must not be empty"))
+    }
+    let limit = json_util.get_int(args, "limit") or 10
+
+    let hits = match ctx.db.recall_messages(ctx.bot_id, query, limit) {
+        ok(h)  => h
+        err(e) => return ok(tool.err_out("recall query failed: {e.message()}"))
+    }
+
+    if hits.is_empty() {
+        return ok(tool.ok_out("No matching history found."))
+    }
+
+    let lines: List[str] = []
+    for h in hits {
+        let scrubbed = redaction.scrub_text(h.message.content)
+        let ts = if h.message.created_at.is_empty() { "unknown" } else { h.message.created_at }
+        lines.push("[{ts}] ({h.message.role}) {scrubbed.text}")
+    }
+    return ok(tool.ok_out(lines.join("\n")))
+}
+
+fn run_skill_save(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let name = match json_util.get_str(args, "name") {
+        some(n) => n
+        none    => return ok(tool.err_out("missing required string argument 'name'"))
+    }
+    let description = match json_util.get_str(args, "description") {
+        some(d) => d
+        none    => return ok(tool.err_out("missing required string argument 'description'"))
+    }
+    let body = match json_util.get_str(args, "body") {
+        some(b) => b
+        none => match json_util.get_str(args, "content") {
+            some(c) => c
+            none    => return ok(tool.err_out("missing required string argument 'body'"))
+        }
+    }
+
+    let slug = slugify_skill_name(name)
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return ok(tool.err_out("invalid skill name '{name}': cannot form safe slug"))
+    }
+
+    let combined_scan_input = "{name}\n{description}\n{body}"
+    let scan = redaction.scan_memory_write(combined_scan_input)
+    if !scan.safe {
+        let reason = scan.reason or "suspicious content detected"
+        return ok(tool.err_out("Skill write rejected by security scan: {reason}"))
+    }
+
+    let scrubbed_body = redaction.scrub_text(body)
+    let skill_dir = path.join(path.join(ctx.profile_dir, "skills"), slug)
+    fs.create_dir(skill_dir)?
+    let skill_path = path.join(skill_dir, "SKILL.md")
+
+    let md = """---
+name: {yaml_quote(name.trim())}
+description: {yaml_quote(description.trim())}
+---
+
+{scrubbed_body.text}
+"""
+    fs.write(skill_path, md)?
+    return ok(tool.ok_out("Saved skill '{slug}' to {skill_path}"))
+}
+
+fn run_draft_create(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let title = match json_util.get_str(args, "title") {
+        some(t) => t
+        none    => return ok(tool.err_out("missing required string argument 'title'"))
+    }
+    let body = json_util.get_str(args, "body") or ""
+    let kind = json_util.get_str(args, "kind") or "custom"
+
+    let payload_json = match args.get("action_payload") {
+        some(val) => match val.kind() {
+            "string" => val.as_str() or r"{}"
+            _        => json_util.stable_encode(val)
+        }
+        none => match json_util.get_str(args, "action_payload_json") {
+            some(s) => s
+            none    => r"{}"
+        }
+    }
+
+    let draft = ctx.drafts.stage(
+        some(ctx.bot_id),
+        some(ctx.thread_id),
+        ctx.room_id,
+        kind,
+        title,
+        body,
+        payload_json,
+    )?
+    return ok(tool.ok_out("Staged draft {draft.id} ({draft.kind}): {draft.title}"))
+}
+
+fn run_request_handoff(args: json.Value, _ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let note = match json_util.get_str(args, "note") {
+        some(n) => n
+        none => match json_util.get_str(args, "reason") {
+            some(r) => r
+            none    => return ok(tool.err_out("missing required string argument 'note'"))
+        }
+    }
+    if note.trim().is_empty() {
+        return ok(tool.err_out("handoff note must not be empty"))
+    }
+    return ok(
+        tool.ToolOutput {
+            content: "Human handoff requested: {note}",
+            is_error: false,
+            marks_tainted: false,
+            handoff_requested: some(note),
+        },
+    )
+}
+
+/// Returns `ToolSpec` definitions for memory, skill, recall, draft, and handoff tools.
+pub fn memory_tool_specs() -> List[tool.ToolSpec] {
+    return [
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "memory_read",
+                description: "Read this bot's durable curated MEMORY.md file.",
+                input_schema: tool.object_schema(Map[str, json.Value](), []),
+            },
+            risk_level: "readonly",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "memory_update",
+                description: "Append or replace durable facts in this bot's MEMORY.md (injection-scanned).",
+                input_schema: tool.object_schema(
+                    {
+                        "content": tool.str_prop("Curated durable fact or convention to record"),
+                        "mode": tool.str_prop(
+                            "Optional update mode: 'append' (default) or 'replace'",
+                        ),
+                    },
+                    ["content"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "recall_history",
+                description: "Search past messages accessible to this bot using SQLite FTS5 BM25 ranking.",
+                input_schema: tool.object_schema(
+                    {
+                        "query": tool.str_prop("FTS5 search query"),
+                        "limit": tool.int_prop("Maximum number of hits to return (default 10)"),
+                    },
+                    ["query"],
+                ),
+            },
+            risk_level: "readonly",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "skill_save",
+                description: "Save a reusable procedural SKILL.md under this bot's skills/ directory.",
+                input_schema: tool.object_schema(
+                    {
+                        "name": tool.str_prop(
+                            "Human-readable skill name (converted to directory slug)",
+                        ),
+                        "description": tool.str_prop("Short summary of when to apply this skill"),
+                        "body": tool.str_prop("Markdown instructions and examples for the skill"),
+                    },
+                    ["name", "description", "body"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "draft_create",
+                description: "Stage an action draft (patch, PR, command, message) in the Draft-First review queue.",
+                input_schema: tool.object_schema(
+                    {
+                        "kind": tool.str_prop("Draft kind: patch, pr, command, message, or custom"),
+                        "title": tool.str_prop("Short title for the staged draft"),
+                        "body": tool.str_prop("Detailed description, patch, or message body"),
+                        "action_payload": tool.obj_prop(
+                            "Optional structured JSON payload for executing the draft",
+                        ),
+                    },
+                    ["title", "body"],
+                ),
+            },
+            risk_level: "readonly",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "request_handoff",
+                description: "Pause the thread in handoff_required state when human action (2FA, login, CAPTCHA) is needed.",
+                input_schema: tool.object_schema(
+                    {
+                        "note": tool.str_prop(
+                            "Clear instructions explaining what the human needs to do",
+                        ),
+                    },
+                    ["note"],
+                ),
+            },
+            risk_level: "readonly",
+        },
+    ]
+}
+
+/// Executes one of the memory/skill/recall/draft/handoff tools.
+pub fn execute_memory_tool(
+    name: str,
+    args: json.Value,
+    ctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "memory_read"     => run_memory_read(args, ctx)
+        "memory_update"   => run_memory_update(args, ctx)
+        "recall_history"  => run_recall_history(args, ctx)
+        "skill_save"      => run_skill_save(args, ctx)
+        "draft_create"    => run_draft_create(args, ctx)
+        "request_handoff" => run_request_handoff(args, ctx)
+        _                 => err("unknown memory tool: {name}")
+    }
+}

@@ -1,0 +1,188 @@
+/// Named toolset filtering, MCP allowlist matching, and unified built-in tool registry & dispatch.
+import json
+import providers.provider
+import tools.fs_tools
+import tools.memory_tools
+import tools.shell_tool
+import tools.tool
+
+const READONLY_TOOLS = [
+    "read_file",
+    "list_dir",
+    "glob",
+    "grep",
+    "memory_read",
+    "recall_history",
+]
+
+const CODING_TOOLS = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "glob",
+    "grep",
+    "run_shell",
+    "memory_read",
+    "memory_update",
+    "recall_history",
+    "skill_save",
+    "draft_create",
+    "request_handoff",
+]
+
+const RESEARCH_TOOLS = [
+    "read_file",
+    "list_dir",
+    "glob",
+    "grep",
+    "memory_read",
+    "memory_update",
+    "recall_history",
+    "skill_save",
+    "draft_create",
+    "request_handoff",
+]
+
+const COORDINATOR_EXTRA_TOOLS = [
+    "manage_bot",
+    "manage_group",
+    "manage_room",
+    "manage_task",
+    "post_to_room",
+    "summarize_group",
+]
+
+/// Returns the allowed tool names for a named toolset (`readonly`, `coding`, `research`,
+/// `coordinator`, `ops`). Unknown toolsets safely fall back to `readonly`.
+pub fn toolset_tool_names(toolset: str) -> List[str] {
+    let key = toolset.trim().to_lower()
+    if key == "coding" || key == "ops" {
+        return CODING_TOOLS.clone()
+    }
+    if key == "research" {
+        return RESEARCH_TOOLS.clone()
+    }
+    if key == "coordinator" {
+        let out = CODING_TOOLS.clone()
+        for extra in COORDINATOR_EXTRA_TOOLS {
+            out.push(extra)
+        }
+        return out
+    }
+    return READONLY_TOOLS.clone()
+}
+
+fn is_mcp_allowed(tool_name: str, mcp_allowlist: List[str]) -> bool {
+    let is_mcp_name = tool_name.starts_with("mcp__") || tool_name.starts_with("mcp_")
+    for entry in mcp_allowlist {
+        let pat = entry.trim()
+        if pat.is_empty() {
+            continue
+        }
+        if pat == tool_name {
+            return true
+        }
+        if pat == "*" && is_mcp_name {
+            return true
+        }
+        if pat.ends_with("/*") {
+            let server = pat[0..pat.len() - 2]
+            if tool_name.starts_with("mcp__{server}__") || tool_name.starts_with("{server}:") {
+                return true
+            }
+        } else if pat.ends_with("__*") {
+            let prefix = pat[0..pat.len() - 1]
+            if tool_name.starts_with(prefix) {
+                return true
+            }
+        } else if tool_name.starts_with("mcp__{pat}__") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Sorts `specs` deterministically by tool name (and description as tie-breaker) without
+/// mutating the caller's list.
+pub fn sort_tool_specs(specs: List[tool.ToolSpec]) -> List[tool.ToolSpec] {
+    let out = specs.clone()
+    out.sort_by(
+        fn(a, b) {
+            let c = a.def.name.cmp(b.def.name)
+            if c != 0 {
+                return c
+            }
+            return a.def.description.cmp(b.def.description)
+        },
+    )
+    return out
+}
+
+/// Filters `all_tools` by `toolset` and `mcp_allowlist`, returning deterministically sorted `ToolSpec`s.
+pub fn filter_tools_for_bot(
+    all_tools: List[tool.ToolSpec],
+    toolset: str,
+    mcp_allowlist: List[str],
+) -> List[tool.ToolSpec] {
+    let allowed = Set[str]()
+    for name in toolset_tool_names(toolset) {
+        allowed.add(name)
+    }
+
+    let selected: List[tool.ToolSpec] = []
+    let seen = Set[str]()
+    for spec in all_tools {
+        let name = spec.def.name
+        if seen.contains(name) {
+            continue
+        }
+        if allowed.contains(name) || is_mcp_allowed(name, mcp_allowlist) {
+            seen.add(name)
+            selected.push(spec)
+        }
+    }
+    return sort_tool_specs(selected)
+}
+
+/// Extracts provider `ToolDef` entries from a list of `ToolSpec`s in order.
+pub fn to_provider_defs(specs: List[tool.ToolSpec]) -> List[provider.ToolDef] {
+    let defs: List[provider.ToolDef] = []
+    for s in specs {
+        defs.push(s.def)
+    }
+    return defs
+}
+
+/// Returns all built-in tool specifications sorted deterministically by name.
+pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
+    let all: List[tool.ToolSpec] = []
+    for s in fs_tools.fs_tool_specs() {
+        all.push(s)
+    }
+    for s in shell_tool.shell_tool_specs() {
+        all.push(s)
+    }
+    for s in memory_tools.memory_tool_specs() {
+        all.push(s)
+    }
+    return sort_tool_specs(all)
+}
+
+/// Dispatches execution of any built-in tool by `name`.
+pub fn execute_builtin_tool(
+    name: str,
+    args: json.Value,
+    ctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => {
+            fs_tools.execute_fs_tool(name, args, ctx)
+        }
+        "run_shell" => shell_tool.execute_shell_tool(name, args, ctx)
+        "memory_read" | "memory_update" | "recall_history" | "skill_save" | "draft_create" | "request_handoff" => {
+            memory_tools.execute_memory_tool(name, args, ctx)
+        }
+        _ => err("unknown built-in tool: {name}")
+    }
+}

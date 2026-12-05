@@ -1,0 +1,252 @@
+/// ANSI color helpers (respecting `NO_COLOR`), aligned text tables, and usage telemetry formatting.
+import json
+import os
+import core.json_util
+
+const ESC = "\u{001b}"
+
+/// Returns `true` when ANSI color escapes should be emitted (`NO_COLOR` unset/empty and `TERM != "dumb"`).
+pub fn colors_enabled() -> bool {
+    if let some(nc) = os.env("NO_COLOR") {
+        if !nc.trim().is_empty() {
+            return false
+        }
+    }
+    if let some(term) = os.env("TERM") {
+        if term.trim() == "dumb" {
+            return false
+        }
+    }
+    return true
+}
+
+fn wrap_ansi(code: str, s: str) -> str {
+    if !colors_enabled() || s.is_empty() {
+        return s
+    }
+    return "{ESC}[{code}m{s}{ESC}[0m"
+}
+
+/// Applies ANSI bold styling when color output is enabled.
+pub fn bold(s: str) -> str => wrap_ansi("1", s)
+
+/// Applies ANSI dim styling when color output is enabled.
+pub fn dim(s: str) -> str => wrap_ansi("2", s)
+
+/// Applies ANSI cyan foreground styling when color output is enabled.
+pub fn cyan(s: str) -> str => wrap_ansi("36", s)
+
+/// Applies ANSI green foreground styling when color output is enabled.
+pub fn green(s: str) -> str => wrap_ansi("32", s)
+
+/// Applies ANSI yellow foreground styling when color output is enabled.
+pub fn yellow(s: str) -> str => wrap_ansi("33", s)
+
+/// Applies ANSI red foreground styling when color output is enabled.
+pub fn red(s: str) -> str => wrap_ansi("31", s)
+
+/// Strips ANSI CSI escape sequences from `s` for display-width calculation.
+pub fn strip_ansi(s: str) -> str {
+    let sb = StrBuilder()
+    // state: 0 = normal, 1 = saw ESC, 2 = inside CSI (ESC [ ...)
+    let mut state = 0
+    for c in s.chars() {
+        if state == 1 {
+            if c == '[' {
+                state = 2
+            } else {
+                state = 0
+            }
+            continue
+        }
+        if state == 2 {
+            if c >= '@' && c <= '~' {
+                state = 0
+            }
+            continue
+        }
+        if c == '\u{001b}' {
+            state = 1
+            continue
+        }
+        sb.push_char(c)
+    }
+    return sb.to_str()
+}
+
+fn char_count(s: str) -> int {
+    let mut n = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    return n
+}
+
+fn visible_width(s: str) -> int => char_count(strip_ansi(s))
+
+fn pad_cell_right(s: str, width: int) -> str {
+    let vis = visible_width(s)
+    if vis >= width {
+        return s
+    }
+    return s + " ".repeat(width - vis)
+}
+
+/// Formats `val` with a fixed number of decimal places.
+pub fn format_fixed(val: float, decimals: int) -> str {
+    if val.is_nan() {
+        return "0.0"
+    }
+    let neg = val < 0.0
+    let abs_v = if neg { -val } else { val }
+    let prefix = if neg { "-" } else { "" }
+
+    if decimals <= 0 {
+        return "{prefix}{int(abs_v.round())}"
+    }
+    if abs_v > 1000000000.0 {
+        return val.to_str()
+    }
+
+    let mut scale = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled = int((abs_v * float(scale)).round())
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_str = frac.to_str().pad_left_with(decimals, '0')
+    return "{prefix}{whole}.{frac_str}"
+}
+
+/// Truncates `s` to `max_chars` characters, appending `...` when shortened.
+pub fn truncate(s: str, max_chars: int) -> str {
+    if max_chars <= 0 {
+        return ""
+    }
+    let total = char_count(s)
+    if total <= max_chars {
+        return s
+    }
+    let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
+    let sb = StrBuilder()
+    let mut i = 0
+    for c in s.chars() {
+        if i >= keep {
+            break
+        }
+        sb.push_char(c)
+        i += 1
+    }
+    if max_chars > 3 {
+        sb.push("...")
+    }
+    return sb.to_str()
+}
+
+/// Renders an aligned plain/ANSI table from `headers` and `rows`.
+pub fn render_table(headers: List[str], rows: List[List[str]]) -> str {
+    let mut cols = headers.len()
+    for row in rows {
+        if row.len() > cols {
+            cols = row.len()
+        }
+    }
+    if cols == 0 {
+        return ""
+    }
+
+    let widths: List[int] = []
+    for c in 0..cols {
+        let mut w = if c < headers.len() { visible_width(headers[c]) } else { 0 }
+        for row in rows {
+            if c < row.len() {
+                let rw = visible_width(row[c])
+                if rw > w {
+                    w = rw
+                }
+            }
+        }
+        widths.push(w)
+    }
+
+    let sb = StrBuilder()
+    if !headers.is_empty() {
+        for c in 0..cols {
+            if c > 0 {
+                sb.push("  ")
+            }
+            let cell = if c < headers.len() { headers[c] } else { "" }
+            let styled = bold(cell)
+            if c + 1 < cols {
+                sb.push(pad_cell_right(styled, widths[c]))
+            } else {
+                sb.push(styled)
+            }
+        }
+        sb.push_char('\n')
+
+        for c in 0..cols {
+            if c > 0 {
+                sb.push("  ")
+            }
+            let dash_w = if widths[c] > 0 { widths[c] } else { 1 }
+            sb.push(dim("-".repeat(dash_w)))
+        }
+        if !rows.is_empty() {
+            sb.push_char('\n')
+        }
+    }
+
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            sb.push_char('\n')
+        }
+        for c in 0..cols {
+            if c > 0 {
+                sb.push("  ")
+            }
+            let cell = if c < row.len() { row[c] } else { "" }
+            if c + 1 < cols {
+                sb.push(pad_cell_right(cell, widths[c]))
+            } else {
+                sb.push(cell)
+            }
+        }
+    }
+    return sb.to_str()
+}
+
+/// Formats token counts, prompt-cache hit percentage, and estimated USD cost from a usage JSON object.
+pub fn format_usage_line(u_val: json.Value) -> str {
+    let target = match u_val.get("usage") {
+        some(inner) => if inner.kind() == "map"
+            && json_util.get_int(u_val, "input_tokens").is_none() {
+            inner
+        } else {
+            u_val
+        }
+        none => u_val
+    }
+
+    let input_tok = json_util.get_int(target, "input_tokens") or 0
+    let cache_read = json_util.get_int(target, "cache_read_tokens") or 0
+    let cache_write = json_util.get_int(target, "cache_write_tokens") or 0
+    let output_tok = json_util.get_int(target, "output_tokens") or 0
+    let est_usd = json_util.get_float(target, "estimated_usd") or 0.0
+
+    let total_in = input_tok + cache_read + cache_write
+    let hit_pct = match json_util.get_float(target, "cache_hit_pct") {
+        some(p) => p
+        none => if total_in > 0 {
+            (float(cache_read) * 100.0) / float(total_in)
+        } else {
+            0.0
+        }
+    }
+
+    let hit_str = format_fixed(hit_pct, 1)
+    let usd_str = format_fixed(est_usd, 4)
+    let summary = "tokens in={total_in} (uncached={input_tok}, cache_read={cache_read}, cache_write={cache_write}) out={output_tok} | cache hit={hit_str}% | est=${usd_str}"
+    return dim(summary)
+}

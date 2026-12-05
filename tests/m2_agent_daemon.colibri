@@ -1,0 +1,1105 @@
+/// Milestone 2 — Wave 2B-1 end-to-end tests for native agent loop, Auto-Review,
+/// 3-tier guardrails, scoped approvals, Draft-First queue, human handoffs, and daemon chat/SSE routes.
+import flora_native
+import fs
+import http
+import httpd
+import json
+import path
+import core.approvals
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.harness
+import harness.native_loop
+import storage.db
+import tools.tool
+import tools.toolsets
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    cfg: config.FloraConfig,
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+fn make_deepseek_mock_config(mock_addr: str) -> config.FloraConfig {
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{mock_addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-deepseek-key"),
+        enabled: true,
+    }
+    return cfg
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+// ---- Unit Tests: Provider/Model Resolution & Deterministic Frozen Prompt ----
+
+test "M2 harness: resolve_provider_spec, resolve_effective_model, and deterministic build_frozen_system_prompt" {
+    let tmp = fs.make_temp_dir("flora_m2_unit_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    memory.write_user_md(tmp, "# User\nUse strict type checking.\n").expect("write USER.md")
+    let pdir = memory.ensure_bot_profile(tmp, "coder", "implementer", false).expect("profile")
+    memory.write_bot_soul(pdir, "# Coder\nWrite clean Colibri.\n").expect("write SOUL.md")
+    memory.write_bot_memory(pdir, "- Remember to sort keys.\n").expect("write MEMORY.md")
+
+    let sk_b = path.join(pdir, "skills/z-skill")
+    let sk_a = path.join(pdir, "skills/a-skill")
+    fs.create_dir(sk_b).expect("mkdir z-skill")
+    fs.create_dir(sk_a).expect("mkdir a-skill")
+    fs
+        .write(
+            path.join(sk_b, "SKILL.md"),
+            "---\nname: \"zeta-skill\"\ndescription: \"Last alphabetically\"\n---\n",
+        )
+        .expect("write z")
+    fs
+        .write(
+            path.join(sk_a, "SKILL.md"),
+            "---\nname: \"alpha-skill\"\ndescription: \"First alphabetically\"\n---\n",
+        )
+        .expect("write a")
+
+    let cfg = make_deepseek_mock_config("127.0.0.1:19999")
+    let (spec, key) = native_loop.resolve_provider_spec(cfg, "deepseek")
+    assert_eq(spec.id, "deepseek")
+    assert_eq(spec.openai_base_url, "http://127.0.0.1:19999/v1")
+    assert_eq(key, some("mock-deepseek-key"))
+
+    let bot = db.BotRecord {
+        id: "bot_1",
+        name: "coder",
+        display_name: "Coder",
+        role: "implementer",
+        profile_dir: pdir,
+        provider_id: "deepseek",
+        model: "deepseek/deepseek-chat",
+    }
+    let thr_override = db.ThreadRecord {
+        id: "thr_1",
+        bot_id: some("bot_1"),
+        model_override: some("@reasoning"),
+    }
+    let thr_plain = db.ThreadRecord { id: "thr_2", bot_id: some("bot_1") }
+
+    assert_eq(
+        native_loop.resolve_effective_model(cfg, bot, thr_override, some("@fast")),
+        "deepseek/deepseek-chat",
+    )
+    assert_eq(
+        native_loop.resolve_effective_model(cfg, bot, thr_override, none),
+        "deepseek/deepseek-reasoner",
+    )
+    assert_eq(
+        native_loop.resolve_effective_model(cfg, bot, thr_plain, none),
+        "deepseek/deepseek-chat",
+    )
+
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+    let sys1 = native_loop.build_frozen_system_prompt(tmp, bot, rules)
+    let sys2 = native_loop.build_frozen_system_prompt(tmp, bot, rules)
+    assert_eq(sys1, sys2)
+    assert(sys1.contains("Use strict type checking."))
+    assert(sys1.contains("Write clean Colibri."))
+    assert(sys1.contains("Remember to sort keys."))
+    assert(sys1.contains("~/.ssh"))
+    let idx_a = sys1.find("alpha-skill").expect("alpha-skill present")
+    let idx_z = sys1.find("zeta-skill").expect("zeta-skill present")
+    assert(idx_a < idx_z, "skills must be sorted deterministically")
+}
+
+// ---- Test 1: End-to-End Tool Loop + Strict Approval + Prompt Cache Stats + Audit ----
+
+class MockTurn1State {
+    step: int
+    bodies: List[str]
+}
+
+fn client_test1_approval_and_cache(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+    mock_state: MockTurn1State,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // Create a strict-policy bot using deepseek mock provider
+    let create_b = json_util.obj()
+    create_b.set_str("name", "strict-dev")
+    create_b.set_str("role", "implementer")
+    create_b.set_str("model", "deepseek/deepseek-chat")
+    create_b.set_str("approval_policy", "strict")
+    let bot_resp = http
+        .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
+        .expect("POST /v1/bots")
+    assert_eq(bot_resp.status, 201)
+    let bot_json = json.parse(bot_resp.body).expect("parse bot")
+    let bot_id = json_util.get_str(bot_json, "id").expect("bot id")
+    let ws_dir = path.join(
+        json_util.get_str(bot_json, "profile_dir").expect("profile_dir"),
+        "workspace",
+    )
+
+    // Create a thread for strict-dev
+    let thr_b = json_util.obj()
+    thr_b.set_str("title", "Strict Approval Test")
+    let thr_resp = http
+        .request("POST", "{base}/v1/bots/{bot_id}/threads", hdrs, thr_b.to_stable_json())
+        .expect("POST thread")
+    assert_eq(thr_resp.status, 201)
+    let tid = json_util
+        .get_str(json.parse(thr_resp.body).expect("parse thread"), "id")
+        .expect("tid")
+
+    // Open SSE stream GET /v1/threads/:id/stream BEFORE posting message
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/threads/{tid}/stream",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 10.0,
+        )
+        .expect("open thread SSE stream")
+    defer stream.close()
+    assert_eq(stream.status(), 200)
+
+    let seen_events: List[str] = []
+    let mut seen_text = ""
+    let mut done_payload: json.Value? = none
+    let mut resolved_approval_id = ""
+    let mut current_event = ""
+    let mut current_data = ""
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        seen_events.push(current_event)
+                        if current_event == "ready" {
+                            let rj = json.parse(current_data).expect("parse ready")
+                            assert_eq(json_util.get_str(rj, "status"), some("connected"))
+                            assert_eq(json_util.get_str(rj, "thread_id"), some(tid))
+
+                            // Trigger async turn via POST /v1/threads/:id/messages
+                            let msg_b = json_util.obj()
+                            msg_b.set_str("content", "Please create hello.txt")
+                            let msg_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/threads/{tid}/messages",
+                                    hdrs,
+                                    msg_b.to_stable_json(),
+                                )
+                                .expect("POST message")
+                            assert_eq(msg_resp.status, 202)
+                            let msg_j = json.parse(msg_resp.body).expect("parse 202")
+                            assert_eq(json_util.get_str(msg_j, "thread_id"), some(tid))
+                            assert_eq(json_util.get_str(msg_j, "status"), some("running"))
+                        } else if current_event == "approval_required" {
+                            let payload = json.parse(current_data).expect("parse approval_required")
+                            let aid = json_util
+                                .get_str(payload, "approval_id")
+                                .expect("approval_id")
+                            assert_eq(json_util.get_str(payload, "tool_name"), some("write_file"))
+                            resolved_approval_id = aid
+
+                            // Confirm GET /v1/approvals?status=pending lists it
+                            let pend_resp = http
+                                .request("GET", "{base}/v1/approvals?status=pending", hdrs, "")
+                                .expect("GET pending approvals")
+                            assert_eq(pend_resp.status, 200)
+                            let pend_list = json_util
+                                .get_list(json.parse(pend_resp.body).expect("parse"), "approvals")
+                                .expect("approvals list")
+                            assert(pend_list.any(fn(a) => json_util.get_str(a, "id") == some(aid)))
+
+                            // Approve with thread scope via POST /v1/approvals/:id/resolve
+                            let res_b = json_util.obj()
+                            res_b.set_bool("approved", true)
+                            res_b.set_str("scope", "thread")
+                            let res_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/approvals/{aid}/resolve",
+                                    hdrs,
+                                    res_b.to_stable_json(),
+                                )
+                                .expect("POST resolve")
+                            assert_eq(res_resp.status, 200)
+                            let res_j = json.parse(res_resp.body).expect("parse resolve")
+                            assert_eq(json_util.get_bool(res_j, "ok"), some(true))
+                            assert_eq(json_util.get_str(res_j, "id"), some(aid))
+                            assert_eq(json_util.get_bool(res_j, "approved"), some(true))
+                        } else if current_event == "text_delta" {
+                            let payload = json.parse(current_data).expect("parse text_delta")
+                            seen_text = seen_text + (json_util.get_str(payload, "text") or "")
+                        } else if current_event == "done" {
+                            done_payload = some(json.parse(current_data).expect("parse done"))
+                            break
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+
+    assert(!resolved_approval_id.is_empty(), "approval flow must have triggered")
+    assert(seen_events.contains("tool_call"))
+    assert(seen_events.contains("approval_required"))
+    assert(seen_events.contains("tool_result"))
+    assert(seen_events.contains("text_delta"))
+    assert(seen_events.contains("done"))
+    assert_eq(seen_text, "All done!")
+
+    let dp = done_payload.expect("done payload")
+    assert_eq(json_util.get_str(dp, "text"), some("All done!"))
+    assert_eq(json_util.get_str(dp, "finish_reason"), some("stop"))
+    let dp_usage = dp.get("usage").expect("done usage")
+    assert_eq(json_util.get_int(dp_usage, "cache_read_tokens"), some(180))
+
+    // Verify hello.txt was written inside strict-dev's workspace
+    let hello_path = path.join(ws_dir, "hello.txt")
+    assert(fs.is_file(hello_path), "hello.txt should exist in workspace")
+    assert_eq(fs.read(hello_path).expect("read hello.txt"), "hello flora")
+
+    // Verify mock LLM received 2 calls and Turn 2 included the tool result
+    assert_eq(mock_state.step, 2)
+    assert_eq(mock_state.bodies.len(), 2)
+    assert(mock_state.bodies[1].contains("hello.txt"))
+
+    // Verify GET /v1/stats reports expected cache_hit_pct = 60.0 (180 / 300)
+    let stats_resp = http
+        .request("GET", "{base}/v1/stats?bot_id={bot_id}", hdrs, "")
+        .expect("GET stats")
+    assert_eq(stats_resp.status, 200)
+    let stats_j = json.parse(stats_resp.body).expect("parse stats")
+    assert_eq(json_util.get_int(stats_j, "input_tokens"), some(120))
+    assert_eq(json_util.get_int(stats_j, "cache_read_tokens"), some(180))
+    assert_eq(json_util.get_int(stats_j, "output_tokens"), some(30))
+    let hit_pct = json_util.get_float(stats_j, "cache_hit_pct").expect("cache_hit_pct")
+    assert((hit_pct - 60.0).abs() < 0.01, "expected 60% cache hit, got {hit_pct}")
+
+    // Verify GET /v1/audit recorded approval_requested and approval_approved
+    let audit_resp = http.request("GET", "{base}/v1/audit?limit=20", hdrs, "").expect("GET audit")
+    assert_eq(audit_resp.status, 200)
+    let entries = json_util
+        .get_list(json.parse(audit_resp.body).expect("parse audit"), "entries")
+        .expect("entries")
+    assert(entries.any(fn(e) => json_util.get_str(e, "event_type") == some("approval_requested")))
+    assert(entries.any(fn(e) => json_util.get_str(e, "event_type") == some("approval_approved")))
+}
+
+test "M2 agent+daemon: end-to-end tool loop, strict approval suspend/resolve, SSE events, cache stats, and audit" {
+    let tmp = fs.make_temp_dir("flora_m2_t1_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let mock_state = MockTurn1State { step: 0, bodies: [] }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            mock_state.bodies.push(body)
+            let idx = mock_state.step
+            mock_state.step += 1
+
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 0 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_write_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"hello flora\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":100}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-2","choices":[{"index":0,"delta":{"role":"assistant","content":"All "},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-2","choices":[{"index":0,"delta":{"content":"done!"},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":10,"prompt_cache_hit_tokens":180,"prompt_cache_miss_tokens":20}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+
+    let token = "m2-test1-bearer-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon server")
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(server_guard(daemon_srv, ctx.bus, 15.0))
+    group.go(
+        client_test1_approval_and_cache(
+            "http://{daemon_srv.addr()}",
+            token,
+            ctx,
+            daemon_srv,
+            mock_srv,
+            mock_state,
+        ),
+    )
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+// ---- Test 2: Hard Never Rule + Draft Queue + Request Handoff + Resume ----
+
+class MockTurn2State {
+    step: int
+    bodies: List[str]
+}
+
+fn client_test2_never_drafts_handoff_resume(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+    mock_state: MockTurn2State,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // Create bot with Auto policy (hard Never must still block ~/.ssh/id_rsa!)
+    let create_b = json_util.obj()
+    create_b.set_str("name", "auto-dev")
+    create_b.set_str("role", "implementer")
+    create_b.set_str("model", "deepseek/deepseek-chat")
+    create_b.set_str("approval_policy", "auto")
+    let bot_resp = http
+        .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
+        .expect("POST /v1/bots")
+    assert_eq(bot_resp.status, 201)
+    let bot_id = json_util
+        .get_str(json.parse(bot_resp.body).expect("parse bot"), "id")
+        .expect("bid")
+
+    let thr_b = json_util.obj()
+    thr_b.set_str("title", "Never + Drafts + Handoff")
+    let thr_resp = http
+        .request("POST", "{base}/v1/bots/{bot_id}/threads", hdrs, thr_b.to_stable_json())
+        .expect("POST thread")
+    assert_eq(thr_resp.status, 201)
+    let tid = json_util
+        .get_str(json.parse(thr_resp.body).expect("parse thread"), "id")
+        .expect("tid")
+
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/threads/{tid}/stream",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 10.0,
+        )
+        .expect("open thread SSE stream")
+    defer stream.close()
+    assert_eq(stream.status(), 200)
+
+    let mut current_event = ""
+    let mut current_data = ""
+    let mut saw_never_blocked = false
+    let mut saw_handoff = false
+    let mut saw_done_after_resume = false
+    let mut staged_draft_id = ""
+    let mut approvals_seen = 0
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        if current_event == "ready" {
+                            let msg_b = json_util.obj()
+                            msg_b.set_str(
+                                "content",
+                                "Inspect ssh key, stage a PR draft, and handoff for 2FA",
+                            )
+                            let msg_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/threads/{tid}/messages",
+                                    hdrs,
+                                    msg_b.to_stable_json(),
+                                )
+                                .expect("POST message")
+                            assert_eq(msg_resp.status, 202)
+                        } else if current_event == "approval_required" {
+                            approvals_seen += 1
+                        } else if current_event == "tool_result" {
+                            let payload = json.parse(current_data).expect("parse tool_result")
+                            let name = json_util.get_str(payload, "name") or ""
+                            let content = json_util.get_str(payload, "content") or ""
+                            let is_err = json_util.get_bool(payload, "is_error") or false
+                            if name == "read_file"
+                                && is_err
+                                && content.contains("Blocked by hard policy rule") {
+                                saw_never_blocked = true
+                            }
+                        } else if current_event == "handoff_required" {
+                            let payload = json.parse(current_data).expect("parse handoff_required")
+                            assert_eq(json_util.get_str(payload, "thread_id"), some(tid))
+                            assert_eq(
+                                json_util.get_str(payload, "note"),
+                                some("Complete 2FA prompt"),
+                            )
+                            saw_handoff = true
+
+                            // Verify thread status is handoff_required in DB
+                            let thr_now = ctx.db.get_thread(tid).expect("get thr").expect("exists")
+                            assert_eq(thr_now.status, "handoff_required")
+                            assert_eq(thr_now.handoff_note, some("Complete 2FA prompt"))
+
+                            // Verify staged draft is in GET /v1/drafts?status=pending
+                            let d_list_resp = http
+                                .request("GET", "{base}/v1/drafts?status=pending", hdrs, "")
+                                .expect("GET drafts")
+                            assert_eq(d_list_resp.status, 200)
+                            let drafts_arr = json_util
+                                .get_list(
+                                    json.parse(d_list_resp.body).expect("parse drafts"),
+                                    "drafts",
+                                )
+                                .expect("drafts array")
+                            assert_eq(drafts_arr.len(), 1)
+                            let did = json_util.get_str(drafts_arr[0], "id").expect("draft id")
+                            staged_draft_id = did
+                            assert_eq(json_util.get_str(drafts_arr[0], "title"), some("Deploy PR"))
+
+                            // Edit draft via PATCH /v1/drafts/:id
+                            let patch_d = json_util.obj()
+                            patch_d.set_str("title", "Deploy PR v2")
+                            let patch_resp = http
+                                .request(
+                                    "PATCH",
+                                    "{base}/v1/drafts/{did}",
+                                    hdrs,
+                                    patch_d.to_stable_json(),
+                                )
+                                .expect("PATCH draft")
+                            assert_eq(patch_resp.status, 200)
+                            let patched_draft = json
+                                .parse(patch_resp.body)
+                                .expect("parse")
+                                .get("draft")
+                                .expect("draft")
+                            assert_eq(
+                                json_util.get_str(patched_draft, "title"),
+                                some("Deploy PR v2"),
+                            )
+
+                            // Execute draft via POST /v1/drafts/:id/execute
+                            let exec_resp = http
+                                .request("POST", "{base}/v1/drafts/{did}/execute", hdrs, "")
+                                .expect("POST execute draft")
+                            assert_eq(exec_resp.status, 200)
+                            let exec_draft = json
+                                .parse(exec_resp.body)
+                                .expect("parse")
+                                .get("draft")
+                                .expect("draft")
+                            assert_eq(json_util.get_str(exec_draft, "status"), some("executed"))
+
+                            // Resume thread via POST /v1/threads/:id/resume
+                            let res_b = json_util.obj()
+                            res_b.set_str("note", "2FA complete")
+                            let res_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/threads/{tid}/resume",
+                                    hdrs,
+                                    res_b.to_stable_json(),
+                                )
+                                .expect("POST resume")
+                            assert_eq(res_resp.status, 202)
+                            let res_j = json.parse(res_resp.body).expect("parse resume")
+                            assert_eq(json_util.get_str(res_j, "status"), some("running"))
+                        } else if current_event == "done" {
+                            let payload = json.parse(current_data).expect("parse done")
+                            assert_eq(
+                                json_util.get_str(payload, "text"),
+                                some("Handoff resumed and completed!"),
+                            )
+                            saw_done_after_resume = true
+                            break
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+
+    assert_eq(approvals_seen, 0)
+    assert(saw_never_blocked, "read_file ~/.ssh/id_rsa must be blocked by hard policy rule")
+    assert(saw_handoff, "request_handoff must emit handoff_required")
+    assert(saw_done_after_resume, "POST /v1/threads/:id/resume must complete turn")
+    assert(!staged_draft_id.is_empty())
+
+    let final_thr = ctx.db.get_thread(tid).expect("get thr").expect("exists")
+    assert_eq(final_thr.status, "idle")
+
+    // Verify mock LLM saw the hard-policy-blocked message and the resumed note
+    assert_eq(mock_state.step, 4)
+    assert(mock_state.bodies[1].contains("Blocked by hard policy rule"))
+    assert(mock_state.bodies[3].contains("2FA complete"))
+
+    // Verify DELETE /v1/drafts/:id discards a staged draft
+    let extra_draft = ctx.drafts
+        .stage(some(bot_id), some(tid), none, "custom", "Temp draft", "body", r"{}")
+        .expect("stage temp")
+    let del_resp = http
+        .request("DELETE", "{base}/v1/drafts/{extra_draft.id}", hdrs, "")
+        .expect("DELETE draft")
+    assert_eq(del_resp.status, 200)
+    let del_draft = json.parse(del_resp.body).expect("parse").get("draft").expect("draft")
+    assert_eq(json_util.get_str(del_draft, "status"), some("discarded"))
+}
+
+test "M2 agent+daemon: hard Never rule blocks ~/.ssh without approval, draft_create executes, and handoff/resume completes" {
+    let tmp = fs.make_temp_dir("flora_m2_t2_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let mock_state = MockTurn2State { step: 0, bodies: [] }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            mock_state.bodies.push(body)
+            let idx = mock_state.step
+            mock_state.step += 1
+
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 0 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c0","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_ssh","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"~/.ssh/id_rsa\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c0","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 1 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_dft","type":"function","function":{"name":"draft_create","arguments":"{\"kind\":\"pr\",\"title\":\"Deploy PR\",\"body\":\"Ready to deploy\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 2 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c2","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_ho","type":"function","function":{"name":"request_handoff","arguments":"{\"note\":\"Complete 2FA prompt\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c3","choices":[{"index":0,"delta":{"role":"assistant","content":"Handoff resumed and completed!"},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"c3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+
+    let token = "m2-test2-bearer-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon server")
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(server_guard(daemon_srv, ctx.bus, 15.0))
+    group.go(
+        client_test2_never_drafts_handoff_resume(
+            "http://{daemon_srv.addr()}",
+            token,
+            ctx,
+            daemon_srv,
+            mock_srv,
+            mock_state,
+        ),
+    )
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+// ---- Test 3: Auto-Review + Cancel + Cache Prefix Mutation Guard ----
+
+class MockTurn3State {
+    main_calls: int
+    fast_calls: int
+}
+
+test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stops loop, and prefix mutation emits warning" {
+    let tmp = fs.make_temp_dir("flora_m2_t3_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let state = MockTurn3State { main_calls: 0, fast_calls: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            let parsed = json.parse(body)?
+            let model = json_util.get_str(parsed, "model") or ""
+
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if model == "deepseek-fast-reviewer" {
+                        state.fast_calls += 1
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"ar-1","choices":[{"index":0,"delta":{"role":"assistant","content":"allow"},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"ar-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        let c = state.main_calls
+                        state.main_calls += 1
+                        if c == 0 {
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"m-0","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_sh_1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo auto-reviewed-ok\"}"}}]},"finish_reason":null}]}"#,
+                                ),
+                            )?
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"m-0","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                                ),
+                            )?
+                            w.write_str("data: [DONE]\n\n")?
+                        } else {
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"m-1","choices":[{"index":0,"delta":{"role":"assistant","content":"Shell output verified."},"finish_reason":null}]}"#,
+                                ),
+                            )?
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"m-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                                ),
+                            )?
+                            w.write_str("data: [DONE]\n\n")?
+                        }
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+
+    let ctx = new_test_context(tmp, "tok3", cfg)
+    defer {
+        let _ = ctx.db.close()
+        mock_srv.stop(0.0)
+    }
+    let profile_dir = memory.ensure_bot_profile(tmp, "ar-bot", "implementer", false).expect("prof")
+    let bot = ctx.db
+        .create_bot(
+            db.BotRecord {
+                name: "ar-bot",
+                display_name: "AutoReview Bot",
+                role: "implementer",
+                profile_dir: profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                fast_model: some("deepseek/deepseek-fast-reviewer"),
+                approval_policy: "balanced",
+            },
+        )
+        .expect("create ar-bot")
+    let thr = ctx.db
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "AutoReview + Mutation" })
+        .expect("create thread")
+
+    let (sub_id, ch) = ctx.bus.subscribe()
+    defer ctx.bus.unsubscribe(sub_id)
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+
+    // Turn 1: Balanced policy sees run_shell -> Ask -> fast_model returns "allow" -> executes without pause!
+    let outcome = native_loop
+        .run_native_turn(
+            ctx.loop_context(),
+            bot,
+            thr.id,
+            "Run echo",
+            none,
+            harness.CancelFlag.new(),
+        )
+        .expect("run_native_turn")
+    assert_eq(outcome.text, "Shell output verified.")
+    assert_eq(outcome.steps, 2)
+    assert_eq(state.fast_calls, 1)
+
+    // Audit log recorded auto_review_allow
+    let audits = ctx.db.list_audit_log(10).expect("audits")
+    assert(audits.any(fn(a) => a.event_type == "auto_review_allow"))
+
+    // Drain events and verify tool_result has auto-reviewed-ok
+    let mut saw_shell_res = false
+    let mut saw_mutation = false
+    while true {
+        match ch.try_recv() {
+            some(ev) => {
+                if ev.event_type == "tool_result" && ev.payload_json.contains("auto-reviewed-ok") {
+                    saw_shell_res = true
+                }
+                if ev.event_type == "cache_prefix_mutation" {
+                    saw_mutation = true
+                }
+            }
+            none => break
+        }
+    }
+    assert(saw_shell_res)
+    assert(!saw_mutation)
+
+    // Mutate SOUL.md between turns -> Turn 2 detects cache_prefix_mutation!
+    memory.write_bot_soul(profile_dir, "# Mutated Soul\nChanged prompt.\n").expect("mutate soul")
+    state.main_calls = 1
+    let _ = native_loop
+        .run_native_turn(
+            ctx.loop_context(),
+            bot,
+            thr.id,
+            "Second turn",
+            none,
+            harness.CancelFlag.new(),
+        )
+        .expect("turn 2")
+
+    let mut saw_mut_2 = false
+    while true {
+        match ch.try_recv() {
+            some(ev) => {
+                if ev.event_type == "cache_prefix_mutation" {
+                    saw_mut_2 = true
+                }
+            }
+            none => break
+        }
+    }
+    assert(saw_mut_2, "mutating SOUL.md must emit cache_prefix_mutation warning")
+
+    // Pre-cancelled CancelFlag returns immediately with finish_reason="cancelled"
+    let cflag = harness.CancelFlag.new()
+    cflag.cancel()
+    let cancel_out = native_loop
+        .run_native_turn(ctx.loop_context(), bot, thr.id, "Cancelled turn", none, cflag)
+        .expect("cancelled turn")
+    assert_eq(cancel_out.finish_reason, "cancelled")
+
+    mock_srv.stop(0.0)
+    group.cancel()
+}
+
+// ---- Test 4: HTTP /cancel, Fallback Model Retry, Batched Compaction, UTF-8 Shell Truncation ----
+
+test "M2 agent+daemon: fallback model retry, batched compaction (>60 msgs), HTTP /cancel, and UTF-8 shell output" {
+    let tmp = fs.make_temp_dir("flora_m2_t4_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            let parsed = json.parse(body)?
+            let model = json_util.get_str(parsed, "model") or ""
+            if model == "broken-primary" {
+                let err_resp = httpd.text(
+                    503,
+                    r#"{"error":{"message":"primary overloaded"}}"#,
+                )
+                err_resp.header("content-type", "application/json")
+                return ok(err_resp)
+            }
+            // Verify compaction reduced >60 history messages down to <= 22 messages
+            let msgs = json_util.get_list(parsed, "messages") or []
+            assert(msgs.len() < 30, "expected compacted history, got {msgs.len()} messages")
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str(
+                        sse_chunk(
+                            r#"{"id":"fb-1","choices":[{"index":0,"delta":{"role":"assistant","content":"Fallback succeeded!"},"finish_reason":null}]}"#,
+                        ),
+                    )?
+                    w.write_str(
+                        sse_chunk(
+                            r#"{"id":"fb-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                        ),
+                    )?
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+
+    let token = "m2-test4-bearer-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+        mock_srv.stop(0.0)
+    }
+
+    let profile_dir = memory.ensure_bot_profile(tmp, "fb-bot", "implementer", false).expect("prof")
+    let bot = ctx.db
+        .create_bot(
+            db.BotRecord {
+                name: "fb-bot",
+                display_name: "Fallback Bot",
+                role: "implementer",
+                profile_dir: profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/broken-primary",
+                fallback_models_json: r#"["deepseek/deepseek-chat"]"#,
+                approval_policy: "auto",
+            },
+        )
+        .expect("create fb-bot")
+    let thr = ctx.db
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "Fallback & Compaction" })
+        .expect("create thr")
+
+    // Seed 65 messages so compaction (>60) triggers in a single batch
+    for i in 0..65 {
+        let _ = ctx.db
+            .append_message(
+                db.MessageRecord {
+                    thread_id: some(thr.id),
+                    sender_type: if i % 2 == 0 { "user" } else { "bot" },
+                    role: if i % 2 == 0 { "user" } else { "assistant" },
+                    content: "Seed message {i}",
+                },
+            )
+            .expect("seed msg")
+    }
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+
+    let outcome = native_loop
+        .run_native_turn(
+            ctx.loop_context(),
+            bot,
+            thr.id,
+            "Latest turn after compaction",
+            none,
+            harness.CancelFlag.new(),
+        )
+        .expect("fallback + compaction turn")
+    assert_eq(outcome.text, "Fallback succeeded!")
+
+    // Verify POST /v1/threads/:id/cancel via HTTP handler
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon")
+    let hdrs = auth_headers(token)
+    let flag = harness.CancelFlag.new()
+    ctx.active_cancels[thr.id] = flag
+
+    group.go(server_guard(daemon_srv, ctx.bus, 10.0))
+    group.go(
+        (
+            fn() {
+                defer {
+                    ctx.bus.close_all()
+                    daemon_srv.stop(0.0)
+                }
+                let cancel_resp = http
+                    .request(
+                        "POST",
+                        "http://{daemon_srv.addr()}/v1/threads/{thr.id}/cancel",
+                        hdrs,
+                        "",
+                    )
+                    .expect("POST cancel")
+                assert_eq(cancel_resp.status, 200)
+                let cj = json.parse(cancel_resp.body).expect("parse cancel")
+                assert_eq(json_util.get_str(cj, "thread_id"), some(thr.id))
+                assert_eq(json_util.get_str(cj, "status"), some("cancelling"))
+                assert(flag.is_cancelled())
+            }
+        )(),
+    )
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    mock_srv.stop(0.0)
+    group.cancel()
+
+    // Verify UTF-8 safe truncation in shell_tool when output exceeds 32768 bytes
+    let ws_dir = path.join(profile_dir, "workspace")
+    fs.create_dir(ws_dir).expect("mkdir ws")
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+    let tctx = tool.ToolContext {
+        home: tmp,
+        bot_id: bot.id,
+        bot_name: bot.name,
+        profile_dir: profile_dir,
+        workspace_dir: ws_dir,
+        thread_id: thr.id,
+        db: ctx.db,
+        drafts: ctx.drafts,
+        rules: rules,
+    }
+    let utf8_out = toolsets
+        .execute_builtin_tool(
+            "run_shell",
+            json
+                .parse(
+                    r#"{"command":"python3 -c 'print(\"é🚀\" * 7000)' || printf 'é🚀%.0s' $(seq 1 7000)"}"#,
+                )
+                .expect("args"),
+            tctx,
+        )
+        .expect("run_shell utf8")
+    assert(!utf8_out.is_error)
+    assert(utf8_out.content.contains("output truncated at 32768 bytes"))
+}

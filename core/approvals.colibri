@@ -1,0 +1,645 @@
+/// 3-tier guardrail policy (`allow` / `ask` / `never`), plain-English `rules.toml`,
+/// scoped approval grants, taint escalation, blocking coroutine waits, and immutable audit log.
+import datetime
+import os
+import fs
+import json
+import path
+import regex
+import toml
+import core.events
+import core.json_util
+import core.types
+import storage.db
+
+/// Plain-English Auto-Review rule loaded from `[[auto_review]]` in `rules.toml`.
+pub struct AutoReviewRule {
+    pub name: str
+    pub action: str
+    pub rule: str
+}
+
+/// Parsed guardrail rules from `<home>/rules.toml`.
+pub struct PolicyRules {
+    pub never_paths: List[str]
+    pub protected_files: List[str]
+    pub never_commands: List[str]
+    pub auto_review_rules: List[AutoReviewRule]
+}
+
+/// Result of evaluating whether an action should be allowed, asked, or blocked.
+pub struct ApprovalDecision {
+    pub tier: types.ActionTier
+    pub reason: str
+    pub grant_id: str? = none
+}
+
+fn default_policy_rules() -> PolicyRules {
+    return PolicyRules {
+        never_paths: ["~/.ssh", "~/.aws", "~/.gnupg"],
+        protected_files: ["rules.toml", "flora.db", "daemon.token"],
+        never_commands: [
+            "rm -rf /",
+            "git push --force origin main",
+            "git push --force origin master",
+        ],
+        auto_review_rules: [],
+    }
+}
+
+fn json_str_list(v: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    if let some(items) = json_util.get_list(v, key) {
+        for item in items {
+            if let some(s) = item.as_str() {
+                let trimmed = s.trim()
+                if !trimmed.is_empty() {
+                    out.push(trimmed)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Parses `<home>/rules.toml` into `PolicyRules`. Falls back to safe hard `[never]`
+/// defaults if `rules.toml` does not exist yet.
+pub fn load_policy_rules(home: str) -> Result[PolicyRules] {
+    let rules_path = path.join(home, "rules.toml")
+    if !fs.is_file(rules_path) {
+        return ok(default_policy_rules())
+    }
+
+    let raw = fs.read(rules_path)?
+    let root = toml.parse(raw)?
+
+    let mut never_paths: List[str] = []
+    let mut protected_files: List[str] = []
+    let mut never_commands: List[str] = []
+
+    if let some(never_val) = root.get("never") {
+        never_paths = json_str_list(never_val, "paths")
+        protected_files = json_str_list(never_val, "protected_files")
+        never_commands = json_str_list(never_val, "commands")
+    }
+
+    let auto_rules: List[AutoReviewRule] = []
+    if let some(ar_list) = json_util.get_list(root, "auto_review") {
+        for item in ar_list {
+            let name = json_util.get_str(item, "name") or ""
+            let action = (json_util.get_str(item, "action") or "ask").trim().to_lower()
+            let rule = json_util.get_str(item, "rule") or ""
+            if !rule.trim().is_empty() {
+                auto_rules.push(AutoReviewRule { name: name, action: action, rule: rule })
+            }
+        }
+    }
+
+    return ok(
+        PolicyRules {
+            never_paths: never_paths,
+            protected_files: protected_files,
+            never_commands: never_commands,
+            auto_review_rules: auto_rules,
+        },
+    )
+}
+
+/// Formats a compact, deterministic read-only summary of `rules` suitable for Layer 2
+/// frozen system prompts so bots know their boundaries without being able to alter them.
+pub fn format_rules_readonly_summary(rules: PolicyRules) -> str {
+    let sb = StrBuilder()
+    sb.push("## Policy Rules (Read-Only)\n")
+    sb.push("Hard [never] constraints (cannot be overridden):\n")
+
+    if rules.never_paths.is_empty() {
+        sb.push("- Never paths: (none)\n")
+    } else {
+        sb.push("- Never paths: {rules.never_paths.join(", ")}\n")
+    }
+
+    if rules.protected_files.is_empty() {
+        sb.push("- Protected files: (none)\n")
+    } else {
+        sb.push("- Protected files: {rules.protected_files.join(", ")}\n")
+    }
+
+    if rules.never_commands.is_empty() {
+        sb.push("- Never commands: (none)\n")
+    } else {
+        sb.push("- Never commands: {rules.never_commands.join(", ")}\n")
+    }
+
+    if !rules.auto_review_rules.is_empty() {
+        sb.push("Auto-review rules:\n")
+        for ar in rules.auto_review_rules {
+            let label = if ar.name.is_empty() { "rule" } else { ar.name }
+            sb.push("- [{ar.action}] {label}: {ar.rule}\n")
+        }
+    }
+    return sb.to_str().trim_end()
+}
+
+/// Parses an out-of-band `fast_model` Auto-Review verdict (`allow` -> `Allow`,
+/// `deny`/`never` -> `Never`, anything else -> `Ask`).
+pub fn parse_auto_review_verdict(raw_text: str) -> types.ActionTier {
+    let mut s = raw_text.trim().to_lower()
+    if s.is_empty() {
+        return types.ActionTier.Ask
+    }
+
+    if let some(first_line) = s.lines().get(0) {
+        s = first_line.trim()
+    }
+    if s.starts_with("verdict:") {
+        s = s[8..s.len()].trim()
+    } else if s.starts_with("decision:") {
+        s = s[9..s.len()].trim()
+    }
+    while s.starts_with("\"") || s.starts_with("'") || s.starts_with("`") {
+        s = s[1..s.len()].trim()
+    }
+    while s.ends_with("\"") || s.ends_with("'") || s.ends_with("`") {
+        s = s[0..s.len() - 1].trim()
+    }
+
+    if s == "allow"
+        || s.starts_with("allow ")
+        || s.starts_with("allow:")
+        || s.starts_with("allow.")
+        || s.starts_with("allow,") {
+        return types.ActionTier.Allow
+    }
+    if s == "deny"
+        || s == "never"
+        || s.starts_with("deny ")
+        || s.starts_with("deny:")
+        || s.starts_with("deny.")
+        || s.starts_with("never ")
+        || s.starts_with("never:")
+        || s.starts_with("never.") {
+        return types.ActionTier.Never
+    }
+    return types.ActionTier.Ask
+}
+
+fn expand_tilde_path(p: str) -> str {
+    let trimmed = path.from_native(p.trim())
+    if trimmed == "~" {
+        if let some(home) = os.env("HOME") {
+            let h = home.trim()
+            if !h.is_empty() {
+                return path.normalize(path.from_native(h))
+            }
+        }
+        return "~"
+    }
+    if trimmed.starts_with("~/") {
+        if let some(home) = os.env("HOME") {
+            let h = home.trim()
+            if !h.is_empty() {
+                return path.normalize(path.join(path.from_native(h), trimmed[2..trimmed.len()]))
+            }
+        }
+    }
+    return path.normalize(trimmed)
+}
+
+fn path_matches_prefix(candidate: str, prefix: str) -> bool {
+    if candidate.is_empty() || prefix.is_empty() {
+        return false
+    }
+    if candidate == prefix {
+        return true
+    }
+    if prefix == "/" {
+        return candidate.starts_with("/")
+    }
+    return candidate.starts_with("{prefix}/")
+}
+
+fn normalize_ws(s: str) -> str {
+    let ws_re = regex.compile(r"\s+").expect("ws regex")
+    return ws_re.replace_all(s.trim(), " ")
+}
+
+fn escape_regex_literal(s: str) -> str {
+    let special = regex.compile(r"([.\\+*?\[\](){}^$|])").expect("escape regex")
+    return special.replace_all(s, r"\$1")
+}
+
+fn check_hard_never(
+    rules: PolicyRules,
+    target_path: str?,
+    command: str?,
+) -> str? {
+    if let some(raw_tp) = target_path {
+        let raw_norm = path.normalize(path.from_native(raw_tp.trim()))
+        let exp_norm = expand_tilde_path(raw_tp)
+
+        for np in rules.never_paths {
+            let np_raw = path.normalize(path.from_native(np.trim()))
+            let np_exp = expand_tilde_path(np)
+            if path_matches_prefix(raw_norm, np_raw)
+                || path_matches_prefix(exp_norm, np_exp)
+                || path_matches_prefix(exp_norm, np_raw) {
+                return some("Hard [never] path blocked: {np}")
+            }
+        }
+
+        for pf in rules.protected_files {
+            let pf_norm = path.normalize(path.from_native(pf.trim()))
+            if pf_norm.is_empty() {
+                continue
+            }
+            let base = path.file_name(exp_norm) or ""
+            let raw_base = path.file_name(raw_norm) or ""
+            if exp_norm == pf_norm
+                || raw_norm == pf_norm
+                || base == pf_norm
+                || raw_base == pf_norm
+                || exp_norm.ends_with("/{pf_norm}") {
+                return some("Hard [never] protected file blocked: {pf}")
+            }
+        }
+    }
+
+    if let some(raw_cmd) = command {
+        let norm_cmd = normalize_ws(raw_cmd).to_lower()
+        for nc in rules.never_commands {
+            let norm_nc = normalize_ws(nc).to_lower()
+            if norm_nc.is_empty() {
+                continue
+            }
+            if norm_nc == "rm -rf /" {
+                let rm_root_re = regex
+                    .compile(
+                        r"(?i)(?:^|\s|;|&|\|)rm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\*|\s|$|;|&|\|)",
+                    )
+                    .expect("rm root regex")
+                let rm_fr_re = regex
+                    .compile(
+                        r"(?i)(?:^|\s|;|&|\|)rm\s+-[a-z]*f[a-z]*r[a-z]*\s+/(?:\*|\s|$|;|&|\|)",
+                    )
+                    .expect("rm fr root regex")
+                if rm_root_re.is_match(norm_cmd) || rm_fr_re.is_match(norm_cmd) {
+                    return some("Hard [never] command blocked: {nc}")
+                }
+            } else if norm_cmd.contains(norm_nc) {
+                return some("Hard [never] command blocked: {nc}")
+            }
+        }
+
+        for np in rules.never_paths {
+            let np_raw = path.normalize(path.from_native(np.trim()))
+            let np_exp = expand_tilde_path(np)
+            for candidate in [np_raw, np_exp] {
+                if candidate.is_empty() {
+                    continue
+                }
+                let pat = "(?:^|[\\s\"'=])" + escape_regex_literal(candidate) + "(?:$|[\\s\"'/;|&])"
+                if let ok(re) = regex.compile(pat) {
+                    if re.is_match(raw_cmd) {
+                        return some("Hard [never] path referenced in command: {np}")
+                    }
+                }
+            }
+        }
+
+        for pf in rules.protected_files {
+            let pf_norm = path.normalize(path.from_native(pf.trim()))
+            if pf_norm.is_empty() {
+                continue
+            }
+            let pat = "(?:^|[\\s\"'=/])" + escape_regex_literal(pf_norm) + "(?:$|[\\s\"'/;|&])"
+            if let ok(re) = regex.compile(pat) {
+                if re.is_match(raw_cmd) {
+                    return some("Hard [never] protected file referenced in command: {pf}")
+                }
+            }
+        }
+    }
+
+    return none
+}
+
+fn is_grant_active(grant: db.ApprovalGrantRow, now_unix: float) -> bool {
+    match grant.expires_at {
+        none => return true
+        some(exp) => {
+            let trimmed = exp.trim()
+            if trimmed.is_empty() {
+                return true
+            }
+            match datetime.parse_iso(trimmed) {
+                ok(dt) => return datetime.to_unix(dt) > now_unix
+                err(_) => return false
+            }
+        }
+    }
+}
+
+/// Evaluates 3-tier policy (`Allow` / `Ask` / `Never`), scoped SQLite grants,
+/// taint escalation, and blocking coroutine approval waits.
+pub class ApprovalGatekeeper {
+    pub home: str
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+    waiters: Map[str, Channel[str]]
+}
+
+impl ApprovalGatekeeper {
+    /// Creates a new `ApprovalGatekeeper`.
+    pub fn new(home: str, db: db.FloraDb, bus: events.EventBus) -> ApprovalGatekeeper {
+        return ApprovalGatekeeper {
+            home: home,
+            db: db,
+            bus: bus,
+            waiters: Map[str, Channel[str]](),
+        }
+    }
+
+    /// Evaluates static policy, hard `[never]` guardrails, active scoped grants, and taint escalation.
+    pub fn evaluate_static(
+        self,
+        bot_policy: types.ApprovalPolicy,
+        rules: PolicyRules,
+        bot_id: str,
+        thread_id: str,
+        tool_name: str,
+        risk_level: str,
+        target_path: str?,
+        command: str?,
+        tainted: bool,
+    ) -> Result[ApprovalDecision] {
+        // 1. Hard [never] rules ALWAYS win regardless of policy, grants, or taint.
+        if let some(never_reason) = check_hard_never(rules, target_path, command) {
+            return ok(ApprovalDecision { tier: types.ActionTier.Never, reason: never_reason })
+        }
+
+        let risk = risk_level.trim().to_lower()
+        let is_readonly = risk == "readonly"
+
+        // 2. Readonly tools are always allowed unless blocked by hard [never].
+        if is_readonly {
+            return ok(ApprovalDecision { tier: types.ActionTier.Allow, reason: "Read-only tool" })
+        }
+
+        // 3. Taint escalation: untrusted content in turn ignores silent grants and forces Ask.
+        if tainted {
+            return ok(
+                ApprovalDecision {
+                    tier: types.ActionTier.Ask,
+                    reason: "Tainted turn escalates '{tool_name}' ({risk}) to explicit user approval",
+                },
+            )
+        }
+
+        // 4. Active non-expired scoped grants (thread first, then bot).
+        let now_unix = datetime.to_unix(datetime.now())
+        let thread_grants = self.db.list_matching_grants("thread", thread_id, tool_name)?
+        for g in thread_grants {
+            if is_grant_active(g, now_unix) {
+                return ok(
+                    ApprovalDecision {
+                        tier: types.ActionTier.Allow,
+                        reason: "Approved by thread-scoped grant",
+                        grant_id: some(g.id),
+                    },
+                )
+            }
+        }
+        let bot_grants = self.db.list_matching_grants("bot", bot_id, tool_name)?
+        for g in bot_grants {
+            if is_grant_active(g, now_unix) {
+                return ok(
+                    ApprovalDecision {
+                        tier: types.ActionTier.Allow,
+                        reason: "Approved by bot-scoped grant",
+                        grant_id: some(g.id),
+                    },
+                )
+            }
+        }
+
+        // 5. Bot ApprovalPolicy posture.
+        return match bot_policy {
+            Strict => ok(
+                ApprovalDecision {
+                    tier: types.ActionTier.Ask,
+                    reason: "Strict policy requires approval for '{tool_name}' ({risk})",
+                },
+            )
+            Balanced => {
+                if risk == "write" {
+                    ok(
+                        ApprovalDecision {
+                            tier: types.ActionTier.Allow,
+                            reason: "Balanced policy allows untainted workspace write",
+                        },
+                    )
+                } else {
+                    ok(
+                        ApprovalDecision {
+                            tier: types.ActionTier.Ask,
+                            reason: "Balanced policy requires approval for '{tool_name}' ({risk})",
+                        },
+                    )
+                }
+            }
+            Auto => {
+                if risk == "write" || risk == "shell" {
+                    ok(
+                        ApprovalDecision {
+                            tier: types.ActionTier.Allow,
+                            reason: "Auto policy allows untainted '{risk}' action",
+                        },
+                    )
+                } else {
+                    ok(
+                        ApprovalDecision {
+                            tier: types.ActionTier.Ask,
+                            reason: "Auto policy requires approval for external action '{tool_name}'",
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    /// Creates a pending approval row, sets thread status to `waiting_approval`,
+    /// emits `approval_required` on `EventBus`, logs to `audit_log`, and suspends
+    /// the current coroutine until `resolve(...)` completes.
+    pub fn request_and_wait(
+        self,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        tool_name: str,
+        summary: str,
+        args_json: str,
+    ) -> Result[bool] {
+        let created = self.db.create_approval(
+            db.ApprovalRow {
+                bot_id: some(bot_id),
+                thread_id: some(thread_id),
+                room_id: room_id,
+                tool_name: tool_name,
+                action_summary: summary,
+                args_json: args_json,
+                risk_tier: "ask",
+                status: "pending",
+            },
+        )?
+
+        let ch = Channel[str](capacity: 1)
+        self.waiters[created.id] = ch
+
+        let _ = self.db.update_thread_status(thread_id, "waiting_approval", none)?
+
+        let ev_payload = json_util.obj()
+        ev_payload.set_str("id", created.id)
+        ev_payload.set_str("approval_id", created.id)
+        ev_payload.set_str("bot_id", bot_id)
+        ev_payload.set_str("thread_id", thread_id)
+        ev_payload.set_str_opt("room_id", room_id)
+        ev_payload.set_str("tool_name", tool_name)
+        ev_payload.set_str("summary", summary)
+        ev_payload.set_str("args_json", args_json)
+        let _ = self.bus.publish(
+            "approval_required",
+            some(bot_id),
+            some(thread_id),
+            room_id,
+            ev_payload.to_stable_json(),
+        )
+
+        let audit_detail = json_util.obj()
+        audit_detail.set_str("approval_id", created.id)
+        audit_detail.set_str("tool_name", tool_name)
+        audit_detail.set_str("summary", summary)
+        self.log_audit(
+            some(bot_id),
+            some(thread_id),
+            room_id,
+            "approval_requested",
+            "bot:{bot_id}",
+            audit_detail.to_stable_json(),
+        )?
+
+        return match ch.recv() {
+            some(verdict) => ok(verdict == "approved")
+            none          => ok(false)
+        }
+    }
+
+    /// Resolves a pending approval, optionally creates a `thread` or `bot` scoped grant,
+    /// records an audit log entry, emits `approval_resolved`, and wakes any waiting coroutine.
+    pub fn resolve(
+        self,
+        approval_id: str,
+        approved: bool,
+        scope: str = "once",
+        ttl_secs: int? = none,
+        resolved_by: str = "user",
+    ) -> Result[()] {
+        let existing = match self.db.get_approval(approval_id)? {
+            some(row) => row
+            none      => return err("approval not found: {approval_id}")
+        }
+
+        let new_status = if approved { "approved" } else { "denied" }
+        let _ = self.db.resolve_approval(
+            approval_id,
+            new_status,
+            some(scope),
+            some(resolved_by),
+        )?
+
+        let mut created_grant_id: str? = none
+        if approved && (scope == "thread" || scope == "bot") {
+            let scope_id = if scope == "thread" {
+                existing.thread_id or ""
+            } else {
+                existing.bot_id or ""
+            }
+            if scope_id.is_empty() {
+                return err("cannot create '{scope}' grant without target scope_id")
+            }
+            let expires_at: str? = match ttl_secs {
+                some(ttl) => some(datetime.to_iso(datetime.add(datetime.now(), float(ttl))))
+                none      => none
+            }
+            let grant = self.db.create_approval_grant(
+                db.ApprovalGrantRow {
+                    scope_type: scope,
+                    scope_id: scope_id,
+                    tool_name: existing.tool_name,
+                    granted_by: some(resolved_by),
+                    expires_at: expires_at,
+                },
+            )?
+            created_grant_id = some(grant.id)
+        }
+
+        if let some(tid) = existing.thread_id {
+            if let some(thr) = self.db.get_thread(tid)? {
+                if thr.status == "waiting_approval" {
+                    let next_status = if approved { "running" } else { "idle" }
+                    let _ = self.db.update_thread_status(tid, next_status, none)?
+                }
+            }
+        }
+
+        let detail = json_util.obj()
+        detail.set_str("approval_id", approval_id)
+        detail.set_str("tool_name", existing.tool_name)
+        detail.set_bool("approved", approved)
+        detail.set_str("scope", scope)
+        detail.set_str_opt("grant_id", created_grant_id)
+
+        self.log_audit(
+            existing.bot_id,
+            existing.thread_id,
+            existing.room_id,
+            if approved { "approval_approved" } else { "approval_denied" },
+            resolved_by,
+            detail.to_stable_json(),
+        )?
+
+        let _ = self.bus.publish(
+            "approval_resolved",
+            existing.bot_id,
+            existing.thread_id,
+            existing.room_id,
+            detail.to_stable_json(),
+        )
+
+        if let some(ch) = self.waiters.remove(approval_id) {
+            let _ = ch.try_send(new_status)
+            ch.close()
+        }
+
+        return ok(())
+    }
+
+    /// Appends an immutable entry to `audit_log`.
+    pub fn log_audit(
+        self,
+        bot_id: str?,
+        thread_id: str?,
+        room_id: str?,
+        event_type: str,
+        actor: str,
+        detail_json: str,
+    ) -> Result[()] {
+        return self.db.insert_audit_log(
+            bot_id,
+            thread_id,
+            room_id,
+            event_type,
+            actor,
+            detail_json,
+        )
+    }
+}

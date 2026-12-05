@@ -1,0 +1,1098 @@
+/// Milestone 2 Wave 2B-2 tests for `cli.format`, `cli.client`, `cli.repl`, and `cli.app`.
+import fs
+import httpd
+import json
+import os
+import path
+import str
+import core.config
+import core.events
+import core.json_util
+import cli.app
+import cli.client
+import cli.format
+import cli.repl
+
+fn server_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn json_resp(status: int, val: json.Value) -> httpd.Response {
+    let r = httpd.text(status, json_util.stable_encode(val))
+    r.header("content-type", "application/json; charset=utf-8")
+    return r
+}
+
+fn parse_req_json(req: httpd.Request) -> json.Value {
+    let raw = req.text() or ""
+    if raw.trim().is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return json.parse(raw) or json.Value.map(Map[str, json.Value]())
+}
+
+// ---- Test 1: cli.format ----
+
+test "M2 cli.format: NO_COLOR handling, aligned table rendering, and usage cache-hit formatting" {
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_term = os.env("TERM") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("TERM", prev_term)
+    }
+
+    os.set_env("TERM", "xterm-256color")
+    os.set_env("NO_COLOR", "1")
+    assert(!format.colors_enabled())
+    assert_eq(format.bold("hello"), "hello")
+    assert_eq(format.dim("dimmed"), "dimmed")
+    assert_eq(format.cyan("c"), "c")
+    assert_eq(format.green("g"), "g")
+    assert_eq(format.yellow("y"), "y")
+    assert_eq(format.red("r"), "r")
+
+    let table = format.render_table(
+        ["NAME", "ROLE", "MODEL"],
+        [
+            ["chief", "coordinator", "command-code/kimi-k3"],
+            ["api-dev", "implementer", "opencode-go/deepseek-v4.1-flash"],
+        ],
+    )
+    assert(!table.contains("\u{001b}"))
+    let lines = table.lines()
+    assert_eq(lines.len(), 4)
+    assert(lines[0].starts_with("NAME     ROLE         MODEL"))
+    assert(lines[1].starts_with("-------  -----------  -------------------------------"))
+    assert(lines[2].starts_with("chief    coordinator  command-code/kimi-k3"))
+    assert(lines[3].starts_with("api-dev  implementer  opencode-go/deepseek-v4.1-flash"))
+
+    let u_b = json_util.obj()
+    u_b.set_int("input_tokens", 100)
+    u_b.set_int("cache_read_tokens", 900)
+    u_b.set_int("cache_write_tokens", 0)
+    u_b.set_int("output_tokens", 50)
+    u_b.set_float("estimated_usd", 0.0025)
+    let usage_line = format.format_usage_line(u_b.build())
+    assert(usage_line.contains("in=1000"))
+    assert(usage_line.contains("cache_read=900"))
+    assert(usage_line.contains("out=50"))
+    assert(usage_line.contains("cache hit=90.0%"))
+    assert(usage_line.contains("$0.0025"))
+
+    // Re-enabling colors emits ANSI escapes and table width still strips ANSI cleanly
+    os.set_env("NO_COLOR", "")
+    assert(format.colors_enabled())
+    assert(format.bold("hi").contains("\u{001b}[1m"))
+    assert_eq(format.strip_ansi(format.cyan("hello")), "hello")
+}
+
+// ---- Test 2: cli.client.resolve_endpoint ----
+
+test "M2 cli.client: resolve_endpoint resolves local daemon.token, FLORA_API_TOKEN, and named remotes" {
+    let tmp = fs.make_temp_dir("flora_m2_ep_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_api_tok = os.env("FLORA_API_TOKEN") or ""
+    let prev_cloud_tok = os.env("FLORA_TEST_CLOUD_TOK") or ""
+    defer {
+        os.set_env("FLORA_API_TOKEN", prev_api_tok)
+        os.set_env("FLORA_TEST_CLOUD_TOK", prev_cloud_tok)
+    }
+    os.set_env("FLORA_API_TOKEN", "")
+    os.set_env("FLORA_TEST_CLOUD_TOK", "env-cloud-token-777")
+
+    // Local endpoint reads daemon.token
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = 7499
+    config.save_config(tmp, cfg).expect("save config")
+    fs.write(path.join(tmp, "daemon.token"), "local-file-token-123\n").expect("write daemon.token")
+
+    let ep_local = client.resolve_endpoint(tmp).expect("resolve local")
+    assert_eq(ep_local.remote_name, "local")
+    assert_eq(ep_local.url, "http://127.0.0.1:7499")
+    assert_eq(ep_local.token, "local-file-token-123")
+
+    // FLORA_API_TOKEN overrides daemon.token for local
+    os.set_env("FLORA_API_TOKEN", "env-override-token-456")
+    let ep_env = client.resolve_endpoint(tmp).expect("resolve local env override")
+    assert_eq(ep_env.token, "env-override-token-456")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    // Named remote with explicit token
+    cfg.remotes["vps"] = config.RemoteProfile {
+        name: "vps",
+        url: "https://flora.example.ts.net/",
+        token: some("remote-explicit-tok"),
+        token_env: none,
+    }
+    cfg.active_remote = "vps"
+    config.save_config(tmp, cfg).expect("save vps config")
+
+    let ep_vps = client.resolve_endpoint(tmp).expect("resolve vps")
+    assert_eq(ep_vps.remote_name, "vps")
+    assert_eq(ep_vps.url, "https://flora.example.ts.net")
+    assert_eq(ep_vps.token, "remote-explicit-tok")
+
+    // Named remote with token_env fallback
+    cfg.remotes["staging"] = config.RemoteProfile {
+        name: "staging",
+        url: "https://staging.flora.local:8443",
+        token: none,
+        token_env: some("FLORA_TEST_CLOUD_TOK"),
+    }
+    cfg.active_remote = "staging"
+    config.save_config(tmp, cfg).expect("save staging config")
+
+    let ep_staging = client.resolve_endpoint(tmp).expect("resolve staging")
+    assert_eq(ep_staging.remote_name, "staging")
+    assert_eq(ep_staging.url, "https://staging.flora.local:8443")
+    assert_eq(ep_staging.token, "env-cloud-token-777")
+}
+
+// ---- Test 3: cli.app init, auth set/list (masked), and remote add/use/list ----
+
+test "M2 cli.app: init, auth set/list masks raw API keys, and remote add/use/list manages profiles" {
+    let tmp = fs.make_temp_dir("flora_m2_app_local_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    // 1. flora init --home <tmp>
+    let init_out: List[str] = []
+    app.run_with_output(["init", "--home", tmp], fn(s) { init_out.push(s) }).expect("flora init")
+    assert(fs.is_file(path.join(tmp, "config.toml")))
+    assert(fs.is_file(path.join(tmp, "USER.md")))
+    assert(fs.is_file(path.join(tmp, "rules.toml")))
+    assert(fs.is_file(path.join(tmp, "daemon.token")))
+    assert(fs.is_file(path.join(tmp, "flora.db")))
+    assert(init_out.join("\n").contains("coordinator : chief"))
+
+    // 2. flora auth set + auth list (NEVER prints raw key!)
+    let secret_key = "sk-super-secret-deepseek-987654321"
+    let auth_set_out: List[str] = []
+    app
+        .run_with_output(
+            ["auth", "set", "deepseek", secret_key, "--home", tmp],
+            fn(s) { auth_set_out.push(s) },
+        )
+        .expect("auth set")
+    let set_text = auth_set_out.join("\n")
+    assert(!set_text.contains(secret_key), "raw key leaked in auth set output!")
+    assert(set_text.contains("sk-***4321"))
+
+    let auth_list_out: List[str] = []
+    app
+        .run_with_output(["auth", "list", "--home", tmp], fn(s) { auth_list_out.push(s) })
+        .expect("auth list")
+    let list_text = auth_list_out.join("\n")
+    assert(!list_text.contains(secret_key), "raw key leaked in auth list output!")
+    assert(list_text.contains("deepseek"))
+    assert(list_text.contains("configured"))
+    assert(list_text.contains("sk-***4321"))
+
+    let reloaded_cfg = config.load_config(tmp).expect("load config after auth set")
+    assert_eq(reloaded_cfg.providers.get("deepseek").expect("ds").api_key, some(secret_key))
+
+    // 3. flora remote add / use / list
+    let remote_secret = "tok-remote-secret-xyz9876"
+    let rem_add_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "remote",
+                "add",
+                "cloud",
+                "https://cloud.flora.dev",
+                "--token",
+                remote_secret,
+                "--home",
+                tmp,
+            ],
+            fn(s) { rem_add_out.push(s) },
+        )
+        .expect("remote add")
+    assert(!rem_add_out.join("\n").contains(remote_secret), "raw token leaked in remote add!")
+
+    let rem_use_out: List[str] = []
+    app
+        .run_with_output(["remote", "use", "cloud", "--home", tmp], fn(s) { rem_use_out.push(s) })
+        .expect("remote use")
+    assert(rem_use_out.join("\n").contains("cloud"))
+
+    let rem_list_out: List[str] = []
+    app
+        .run_with_output(["remote", "list", "--home", tmp], fn(s) { rem_list_out.push(s) })
+        .expect("remote list")
+    let rem_text = rem_list_out.join("\n")
+    assert(!rem_text.contains(remote_secret), "raw token leaked in remote list!")
+    assert(rem_text.contains("cloud"))
+    assert(rem_text.contains("https://cloud.flora.dev"))
+    assert(rem_text.contains("tok***9876"))
+
+    let ep = client.resolve_endpoint(tmp).expect("resolve switched remote")
+    assert_eq(ep.remote_name, "cloud")
+    assert_eq(ep.url, "https://cloud.flora.dev")
+    assert_eq(ep.token, remote_secret)
+}
+
+// ---- Test 4: cli.app daemon status, bot CRUD/set-model, approvals, drafts, audit, stats ----
+
+fn run_mock_cli_server_tests(
+    tmp: str,
+    port_str: str,
+    srv: httpd.Server,
+    recorded_calls: List[str],
+) {
+    defer srv.stop(0.0)
+
+    // 1. daemon status
+    let status_out: List[str] = []
+    app
+        .run_with_output(["daemon", "status", "--home", tmp], fn(s) { status_out.push(s) })
+        .expect("daemon status")
+    let status_txt = status_out.join("\n")
+    assert(status_txt.contains("florad is ok"))
+    assert(status_txt.contains("127.0.0.1:{port_str}"))
+    assert(status_txt.contains("bots_count: 1"))
+
+    // 2. bot create
+    let create_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "bot",
+                "create",
+                "api-dev",
+                "--role",
+                "implementer",
+                "--model",
+                "@fast",
+                "--engine",
+                "native",
+                "--policy",
+                "strict",
+                "--home",
+                tmp,
+            ],
+            fn(s) { create_out.push(s) },
+        )
+        .expect("bot create")
+    assert(create_out.join("\n").contains("Created bot 'api-dev'"))
+
+    // 3. bot list
+    let list_out: List[str] = []
+    app
+        .run_with_output(["bot", "list", "--home", tmp], fn(s) { list_out.push(s) })
+        .expect("bot list")
+    let list_txt = list_out.join("\n")
+    assert(list_txt.contains("chief"))
+    assert(list_txt.contains("api-dev"))
+
+    // 4. bot set-model (single + bulk --role)
+    let sm_out: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-model", "api-dev", "deepseek/deepseek-reasoner", "--home", tmp],
+            fn(s) { sm_out.push(s) },
+        )
+        .expect("bot set-model")
+    assert(sm_out.join("\n").contains("deepseek/deepseek-reasoner"))
+
+    let bulk_out: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-model", "--role", "implementer", "@coding", "--home", tmp],
+            fn(s) { bulk_out.push(s) },
+        )
+        .expect("bot set-model bulk")
+    assert(bulk_out.join("\n").contains("Updated 1 bot(s)"))
+
+    // 5. approvals, drafts, audit, stats, rules, models
+    let apr_out: List[str] = []
+    app
+        .run_with_output(["approvals", "list", "--home", tmp], fn(s) { apr_out.push(s) })
+        .expect("approvals list")
+    assert(apr_out.join("\n").contains("apr_1"))
+
+    app
+        .run_with_output(
+            ["approve", "apr_1", "--scope", "thread", "--ttl", "600", "--home", tmp],
+            fn(_s) {},
+        )
+        .expect("approve")
+    app.run_with_output(["deny", "apr_2", "--home", tmp], fn(_s) {}).expect("deny")
+
+    let dft_out: List[str] = []
+    app
+        .run_with_output(["drafts", "list", "--home", tmp], fn(s) { dft_out.push(s) })
+        .expect("drafts list")
+    assert(dft_out.join("\n").contains("dft_1"))
+    app.run_with_output(["drafts", "execute", "dft_1", "--home", tmp], fn(_s) {}).expect("exec")
+    app.run_with_output(["drafts", "discard", "dft_2", "--home", tmp], fn(_s) {}).expect("disc")
+
+    let audit_out: List[str] = []
+    app
+        .run_with_output(
+            ["audit", "tail", "--limit", "10", "--home", tmp],
+            fn(s) { audit_out.push(s) },
+        )
+        .expect("audit tail")
+    assert(audit_out.join("\n").contains("approval_approved"))
+
+    let stats_out: List[str] = []
+    app
+        .run_with_output(["stats", "--bot", "chief", "--home", tmp], fn(s) { stats_out.push(s) })
+        .expect("stats")
+    assert(stats_out.join("\n").contains("cache hit=90.0%"))
+
+    let rules_out: List[str] = []
+    app
+        .run_with_output(["rules", "list", "--home", tmp], fn(s) { rules_out.push(s) })
+        .expect("rules list")
+    assert(rules_out.join("\n").contains("[never]"))
+
+    let models_out: List[str] = []
+    app
+        .run_with_output(
+            ["models", "list", "--provider", "deepseek", "--home", tmp],
+            fn(s) { models_out.push(s) },
+        )
+        .expect("models list")
+    assert(models_out.join("\n").contains("deepseek-chat"))
+
+    assert(recorded_calls.contains("GET /v1/health"))
+    assert(recorded_calls.contains("POST /v1/bots"))
+    assert(recorded_calls.contains("PATCH /v1/bots/api-dev"))
+    assert(recorded_calls.contains("POST /v1/bots/bulk-model"))
+    assert(recorded_calls.contains("POST /v1/approvals/apr_1/resolve"))
+    assert(recorded_calls.contains("POST /v1/approvals/apr_2/resolve"))
+    assert(recorded_calls.contains("POST /v1/drafts/dft_1/execute"))
+    assert(recorded_calls.contains("DELETE /v1/drafts/dft_2"))
+}
+
+test "M2 cli.app: daemon status, bot create/list/set-model, approvals, drafts, audit, stats against mock httpd" {
+    let tmp = fs.make_temp_dir("flora_m2_cli_srv_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "mock-cli-token-42"
+    fs.write(path.join(tmp, "daemon.token"), token).expect("write token")
+
+    let bots_store: List[json.Value] = [
+        json
+            .parse(
+                r#"{"id":"bot_chief","name":"chief","role":"coordinator","engine":"native","model":"command-code/kimi-k3","approval_policy":"balanced"}"#,
+            )
+            .expect("chief json"),
+    ]
+    let recorded_calls: List[str] = []
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/health",
+        fn(_req) {
+            recorded_calls.push("GET /v1/health")
+            let b = json_util.obj()
+            b.set_str("status", "ok")
+            b.set_str("version", "0.1.0")
+            b.set_str("mode", "local")
+            b.set_int("bots_count", bots_store.len())
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.get(
+        "/v1/bots",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            recorded_calls.push("GET /v1/bots")
+            let b = json_util.obj()
+            b.set_list("bots", bots_store)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.post(
+        "/v1/bots",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            recorded_calls.push("POST /v1/bots")
+            let body = parse_req_json(req)
+            let name = json_util.get_str(body, "name") or "bot"
+            let role = json_util.get_str(body, "role") or "implementer"
+            let model = json_util.get_str(body, "model") or "deepseek/deepseek-chat"
+            let engine = json_util.get_str(body, "engine") or "native"
+            let policy = json_util.get_str(body, "approval_policy") or "balanced"
+
+            let created = json_util.obj()
+            created.set_str("id", "bot_{name}")
+            created.set_str("name", name)
+            created.set_str("role", role)
+            created.set_str("engine", engine)
+            created.set_str("model", model)
+            created.set_str("approval_policy", policy)
+            let cv = created.build()
+            bots_store.push(cv)
+            return ok(json_resp(201, cv))
+        },
+    )
+    router.patch(
+        "/v1/bots/:id",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("PATCH /v1/bots/{id}")
+            let body = parse_req_json(req)
+            let model = json_util.get_str(body, "model") or ""
+            let out = json_util.obj()
+            out.set_str("id", "bot_{id}")
+            out.set_str("name", id)
+            out.set_str("model", model)
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.post(
+        "/v1/bots/bulk-model",
+        fn(req) {
+            recorded_calls.push("POST /v1/bots/bulk-model")
+            let body = parse_req_json(req)
+            let model = json_util.get_str(body, "model") or ""
+            let out = json_util.obj()
+            out.set_int("updated", 1)
+            out.set_str("model", model)
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.get(
+        "/v1/approvals",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"approvals":[{"id":"apr_1","status":"pending","tool_name":"shell","action_summary":"Run tests","bot_id":"chief","thread_id":"thr_1"}]}"#,
+                        )
+                        .expect("apr json"),
+                ),
+            )
+        },
+    )
+    router.post(
+        "/v1/approvals/:id/resolve",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("POST /v1/approvals/{id}/resolve")
+            let body = parse_req_json(req)
+            if id == "apr_1" {
+                assert_eq(json_util.get_bool(body, "approved"), some(true))
+                assert_eq(json_util.get_str(body, "scope"), some("thread"))
+                assert_eq(json_util.get_int(body, "ttl_secs"), some(600))
+            } else {
+                assert_eq(json_util.get_bool(body, "approved"), some(false))
+            }
+            return ok(json_resp(200, json.parse(r#"{"ok":true}"#).expect("ok")))
+        },
+    )
+    router.get(
+        "/v1/drafts",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"drafts":[{"id":"dft_1","status":"pending","kind":"patch","title":"Fix cache key","created_at":"2026-12-05T00:00:00Z"}]}"#,
+                        )
+                        .expect("dft json"),
+                ),
+            )
+        },
+    )
+    router.post(
+        "/v1/drafts/:id/execute",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("POST /v1/drafts/{id}/execute")
+            return ok(json_resp(200, json.parse(r#"{"status":"executed"}"#).expect("exec")))
+        },
+    )
+    router.delete(
+        "/v1/drafts/:id",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("DELETE /v1/drafts/{id}")
+            return ok(json_resp(200, json.parse(r#"{"status":"discarded"}"#).expect("disc")))
+        },
+    )
+    router.get(
+        "/v1/audit",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"entries":[{"id":7,"created_at":"2026-12-05T00:00:00Z","event_type":"approval_approved","actor":"user","detail_json":"{}"}]}"#,
+                        )
+                        .expect("audit"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/stats",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"input_tokens":100,"cache_read_tokens":900,"cache_write_tokens":0,"output_tokens":50,"estimated_usd":0.0025,"cache_hit_pct":90.0,"message_count":3}"#,
+                        )
+                        .expect("stats"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/rules",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(r#"{"path":"/tmp/rules.toml","content":"[never]\ncommands = []\n"}"#)
+                        .expect("rules"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/models",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"models":[{"provider_id":"deepseek","model_id":"deepseek-chat","display_name":"DeepSeek Chat","context_length":64000,"capabilities":{"tools":true}}]}"#,
+                        )
+                        .expect("models"),
+                ),
+            )
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_mock_cli_server_tests(tmp, port_str, srv, recorded_calls))
+    srv.serve(router.handler()).expect("serve mock")
+    group.cancel()
+}
+
+// ---- Test 5: send_and_stream SSE consumption + REPL slash command handlers ----
+
+fn run_sse_and_repl_client(
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    post_order_log: List[str],
+) {
+    defer srv.stop(0.0)
+
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    let seen_events: List[str] = []
+    let seen_text = StrBuilder()
+    let seen_reasoning = StrBuilder()
+
+    c
+        .send_and_stream(
+            "thr_stream_1",
+            "Inspect cache hit rate",
+            some("@reasoning"),
+            fn(ev_name, data) {
+                seen_events.push(ev_name)
+                if ev_name == "reasoning_delta" {
+                    seen_reasoning.push(json_util.get_str(data, "text") or "")
+                } else if ev_name == "text_delta" {
+                    seen_text.push(json_util.get_str(data, "text") or "")
+                }
+            },
+        )
+        .expect("send_and_stream")
+
+    // Verify GET /stream connected and yielded `ready` BEFORE POST /messages arrived
+    assert_eq(post_order_log, ["stream_open", "stream_ready", "post_message"])
+    assert_eq(
+        seen_events,
+        [
+            "ready",
+            "reasoning_delta",
+            "tool_call",
+            "tool_result",
+            "text_delta",
+            "text_delta",
+            "done",
+        ],
+    )
+    assert_eq(seen_reasoning.to_str(), "Checking DB...")
+    assert_eq(seen_text.to_str(), "Cache hit is 90%.")
+
+    // Verify pure slash command parsing and handlers
+    assert(repl.parse_slash_command("hello world").is_none())
+    let cmd_model = repl.parse_slash_command("/model @fast").expect("parse /model")
+    assert_eq(cmd_model.name, "model")
+    assert_eq(cmd_model.args, ["@fast"])
+
+    let state = repl.ReplState.new("chief", some("thr_stream_1"), none)
+    let outs: List[str] = []
+    let emit = fn(s: str) { outs.push(s) }
+
+    assert(
+        match repl
+            .handle_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/help").expect("help"),
+                emit,
+            )
+            .expect("run /help") {
+            Continue => true
+            Exit     => false
+        },
+    )
+    assert(outs.last().expect("help out").contains("/recall"))
+
+    let _ = repl.handle_slash_command(c, state, cmd_model, emit).expect("run /model")
+    assert_eq(state.model_override, some("deepseek/deepseek-chat"))
+
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/new").expect("new"),
+            emit,
+        )
+        .expect("run /new")
+    assert_eq(state.thread_id, some("thr_new_99"))
+
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/recall caching").expect("recall"),
+            emit,
+        )
+        .expect("run /recall")
+    assert(outs.last().expect("recall out").contains("KV prefix"))
+
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/usage").expect("usage"),
+            emit,
+        )
+        .expect("run /usage")
+    assert(outs.last().expect("usage out").contains("cache hit=90.0%"))
+
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/cancel").expect("cancel"),
+            emit,
+        )
+        .expect("run /cancel")
+    assert(outs.last().expect("cancel out").contains("Cancelled turn"))
+
+    let exit_res = repl
+        .handle_slash_command(c, state, repl.parse_slash_command("/quit").expect("quit"), emit)
+        .expect("run /quit")
+    assert(
+        match exit_res {
+            Exit     => true
+            Continue => false
+        },
+    )
+}
+
+test "M2 cli.client + cli.repl: send_and_stream opens SSE before POST /messages and REPL slash commands work" {
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    let token = "sse-cli-token"
+    let post_sig = Channel[str](capacity: 1)
+    let order_log: List[str] = []
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/threads/:id/stream",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            order_log.push("stream_open")
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: ready\ndata: " + r#"{"status":"connected"}"# + "\n\n")?
+                    order_log.push("stream_ready")
+                    let prompt = post_sig.recv() or ""
+                    assert_eq(prompt, "Inspect cache hit rate")
+
+                    w.write_str(
+                        "event: reasoning_delta\ndata: " + r#"{"text":"Checking DB..."}"# + "\n\n",
+                    )?
+                    w.write_str(
+                        "event: tool_call\ndata: " +
+                            r#"{"name":"recall_search","arguments_json":"{\"q\":\"cache\"}"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: tool_result\ndata: " +
+                            r#"{"name":"recall_search","output":"90% hit"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: text_delta\ndata: " + r#"{"text":"Cache hit "}"# + "\n\n",
+                    )?
+                    w.write_str("event: text_delta\ndata: " + r#"{"text":"is 90%."}"# + "\n\n")?
+                    w.write_str(
+                        "event: done\ndata: " +
+                            r#"{"usage":{"input_tokens":100,"cache_read_tokens":900,"cache_write_tokens":0,"output_tokens":20,"estimated_usd":0.0012}}"# +
+                            "\n\n",
+                    )?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    router.post(
+        "/v1/threads/:id/messages",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            order_log.push("post_message")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "model"), some("@reasoning"))
+            let content = json_util.get_str(body, "content") or ""
+            post_sig.send(content)
+            return ok(json_resp(202, json.parse(r#"{"accepted":true}"#).expect("202")))
+        },
+    )
+    router.patch(
+        "/v1/threads/:id",
+        fn(req) {
+            let tid = req.param("id") or ""
+            let body = parse_req_json(req)
+            let mo = json_util.get_str(body, "model_override") or ""
+            let resolved = if mo == "@fast" { "deepseek/deepseek-chat" } else { mo }
+            let out = json_util.obj()
+            out.set_str("id", tid)
+            out.set_str("model_override", resolved)
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.post(
+        "/v1/bots/:id/threads",
+        fn(_req) {
+            return ok(
+                json_resp(201, json.parse(r#"{"id":"thr_new_99","status":"idle"}"#).expect("t")),
+            )
+        },
+    )
+    router.get(
+        "/v1/bots/:id/recall",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"hits":[{"rank":-1.0,"message":{"role":"assistant","content":"KV prefix stabilized","created_at":"2026-12-05"}}]}"#,
+                        )
+                        .expect("recall"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/stats",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"input_tokens":100,"cache_read_tokens":900,"cache_write_tokens":0,"output_tokens":20,"estimated_usd":0.0012,"cache_hit_pct":90.0,"message_count":1}"#,
+                        )
+                        .expect("stats"),
+                ),
+            )
+        },
+    )
+    router.post(
+        "/v1/threads/:id/cancel",
+        fn(_req) {
+            return ok(json_resp(200, json.parse(r#"{"cancelled":true}"#).expect("cancel")))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen sse mock")
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_sse_and_repl_client("http://{srv.addr()}", token, srv, order_log))
+    srv.serve(router.handler()).expect("serve sse mock")
+    group.cancel()
+}
+
+// ---- Test 6: EventBus SSE envelope unwrapping, flora send/resume/skills/delete/refresh, and arg validation ----
+
+fn run_envelope_and_send_client(
+    tmp: str,
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    calls: List[str],
+) {
+    defer srv.stop(0.0)
+
+    // 1. Direct send_and_stream with EventBus format_sse envelopes
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    let got_text = StrBuilder()
+    let got_events: List[str] = []
+    c
+        .send_and_stream(
+            "thr_env_1",
+            "Envelope test",
+            none,
+            fn(ev_name, data) {
+                got_events.push(ev_name)
+                if ev_name == "text_delta" {
+                    got_text.push(json_util.get_str(data, "text") or "")
+                }
+            },
+        )
+        .expect("send_and_stream envelope")
+    assert_eq(got_events, ["ready", "text_delta", "done"])
+    assert_eq(got_text.to_str(), "Hello from EventBus envelope!")
+
+    // 2. flora send -m @fast multi-word prompt
+    app
+        .run_with_output(
+            ["send", "chief", "-m", "@fast", "Check", "status", "--home", tmp],
+            fn(_s) {},
+        )
+        .expect("flora send")
+
+    // 3. flora resume, bot skills, bot delete, models refresh
+    let res_out: List[str] = []
+    app
+        .run_with_output(
+            ["resume", "thr_env_1", "2FA", "completed", "--home", tmp],
+            fn(s) { res_out.push(s) },
+        )
+        .expect("flora resume")
+    assert(res_out.join("\n").contains("Resumed thread 'thr_env_1'"))
+
+    let sk_out: List[str] = []
+    app
+        .run_with_output(["bot", "skills", "chief", "--home", tmp], fn(s) { sk_out.push(s) })
+        .expect("bot skills")
+    assert(sk_out.join("\n").contains("coordinator-plan"))
+
+    let del_out: List[str] = []
+    app
+        .run_with_output(["bot", "delete", "temp-bot", "--home", tmp], fn(s) { del_out.push(s) })
+        .expect("bot delete")
+    assert(del_out.join("\n").contains("Deleted bot 'temp-bot'"))
+
+    let ref_out: List[str] = []
+    app
+        .run_with_output(
+            ["models", "refresh", "--provider", "deepseek", "--home", tmp],
+            fn(s) { ref_out.push(s) },
+        )
+        .expect("models refresh")
+    assert(ref_out.join("\n").contains("Refreshed 4 model(s)"))
+
+    assert(calls.contains("POST /v1/threads/thr_env_1/resume"))
+    assert(calls.contains("GET /v1/bots/chief/skills"))
+    assert(calls.contains("DELETE /v1/bots/temp-bot"))
+    assert(calls.contains("POST /v1/models/refresh"))
+
+    // 4. Crisp errors on invalid CLI arguments
+    assert(app.run_with_output(["unknown-cmd"], fn(_s) {}).is_err())
+    assert(app.run_with_output(["bot", "list", "--unknown-flag"], fn(_s) {}).is_err())
+    assert(app.run_with_output(["approve", "apr_1", "--scope", "global"], fn(_s) {}).is_err())
+    assert(app.run_with_output(["daemon", "start", "--port", "99999"], fn(_s) {}).is_err())
+}
+
+test "M2 cli.client + cli.app: EventBus SSE envelope unwrapping, send/resume/skills/delete/refresh, and CLI validation" {
+    let tmp = fs.make_temp_dir("flora_m2_env_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "env-test-token"
+    fs.write(path.join(tmp, "daemon.token"), token).expect("write token")
+
+    let post_sig = Channel[str](capacity: 4)
+    let calls: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/v1/bots/:id/threads",
+        fn(_req) {
+            return ok(
+                json_resp(201, json.parse(r#"{"id":"thr_env_1","status":"idle"}"#).expect("t")),
+            )
+        },
+    )
+    router.get(
+        "/v1/threads/:id/stream",
+        fn(req) {
+            let tid = req.param("id") or "thr_env_1"
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: ready\ndata: " + r#"{"status":"connected"}"# + "\n\n")?
+                    let _ = post_sig.recv()
+                    w.write_str(
+                        events.format_sse(
+                            events.DaemonEvent {
+                                id: 1,
+                                event_type: "text_delta",
+                                bot_id: some("bot_chief"),
+                                thread_id: some(tid),
+                                payload_json: r#"{"text":"Hello from EventBus envelope!"}"#,
+                            },
+                        ),
+                    )?
+                    w.write_str(
+                        events.format_sse(
+                            events.DaemonEvent {
+                                id: 2,
+                                event_type: "done",
+                                bot_id: some("bot_chief"),
+                                thread_id: some(tid),
+                                payload_json: r#"{"finish_reason":"stop","usage":{"input_tokens":50,"cache_read_tokens":50,"cache_write_tokens":0,"output_tokens":10,"estimated_usd":0.0005}}"#,
+                            },
+                        ),
+                    )?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    router.post(
+        "/v1/threads/:id/messages",
+        fn(req) {
+            let body = parse_req_json(req)
+            let content = json_util.get_str(body, "content") or ""
+            post_sig.send(content)
+            return ok(json_resp(202, json.parse(r#"{"status":"running"}"#).expect("202")))
+        },
+    )
+    router.post(
+        "/v1/threads/:id/resume",
+        fn(req) {
+            let tid = req.param("id") or ""
+            calls.push("POST /v1/threads/{tid}/resume")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "note"), some("2FA completed"))
+            return ok(json_resp(202, json.parse(r#"{"status":"running"}"#).expect("res")))
+        },
+    )
+    router.get(
+        "/v1/bots/:id/skills",
+        fn(req) {
+            let bid = req.param("id") or ""
+            calls.push("GET /v1/bots/{bid}/skills")
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"skills":[{"name":"coordinator-plan","description":"Plan team tasks","path":"/tmp/SKILL.md"}]}"#,
+                        )
+                        .expect("sk"),
+                ),
+            )
+        },
+    )
+    router.delete(
+        "/v1/bots/:id",
+        fn(req) {
+            let bid = req.param("id") or ""
+            calls.push("DELETE /v1/bots/{bid}")
+            return ok(json_resp(200, json.parse(r#"{"deleted":true}"#).expect("del")))
+        },
+    )
+    router.post(
+        "/v1/models/refresh",
+        fn(_req) {
+            calls.push("POST /v1/models/refresh")
+            return ok(
+                json_resp(
+                    200,
+                    json.parse(r#"{"updated":4,"providers_refreshed":["deepseek"]}"#).expect("ref"),
+                ),
+            )
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen env mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_envelope_and_send_client(tmp, "http://{srv.addr()}", token, srv, calls))
+    srv.serve(router.handler()).expect("serve env mock")
+    group.cancel()
+}

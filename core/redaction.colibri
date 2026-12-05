@@ -1,0 +1,131 @@
+/// Deterministic secret, private key, auth-link, and OTP redaction plus memory-write injection scanning.
+import regex
+
+/// Result of deterministic secret/PII redaction on text.
+pub struct RedactionResult {
+    pub text: str
+    pub count: int
+    pub kinds: List[str]
+}
+
+/// Result of scanning a memory/skill write for prompt-injection or exfiltration directives.
+pub struct MemoryScanResult {
+    pub safe: bool
+    pub reason: str? = none
+}
+
+const PEM_PRIVATE_KEY_PAT = r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+const AUTH_LINK_PAT = r#"(?i)https?://[^\s"'<>()]*(?:reset[-_]?password|magic[-_]?link|verify[-_]?email|auth/callback|one[-_]?time)[^\s"'<>()]*"#
+const API_KEY_PAT = r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\bsk-ant-[A-Za-z0-9_-]{6,}|\bsk-or-v1-[A-Za-z0-9_-]{6,}|\bsk-[A-Za-z0-9_-]{6,}|\boc_sk_[A-Za-z0-9_-]{6,}|\bghp_[A-Za-z0-9]{8,}|\bgho_[A-Za-z0-9]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bAKIA[0-9A-Z]{16}\b"
+const OTP_PAT = r"(?i)((?:verification\s+code|one[- ]time\s+(?:code|passcode|password|pin)|auth(?:entication)?\s+code|security\s+code|login\s+code|2fa\s+code|mfa\s+code|otp|passcode|pin\s+code)(?:\s*(?:is|:|=|-))?\s+)(?:\d{4,10}|\d{3}-\d{3})\b"
+
+fn apply_redaction(
+    text: str,
+    pattern: str,
+    replacement: str,
+    kind: str,
+    kinds: List[str],
+) -> (str, int) {
+    let re = regex.compile(pattern).expect("valid redaction regex")
+    let matches = re.find_all(text)
+    if matches.is_empty() {
+        return (text, 0)
+    }
+    if !kinds.contains(kind) {
+        kinds.push(kind)
+    }
+    return (re.replace_all(text, replacement), matches.len())
+}
+
+/// Deterministically redacts PEM private keys, magic auth/reset links, API keys/tokens,
+/// and one-time verification codes from `input`.
+pub fn scrub_text(input: str) -> RedactionResult {
+    if input.is_empty() {
+        return RedactionResult { text: input, count: 0, kinds: [] }
+    }
+
+    let kinds: List[str] = []
+    let mut total = 0
+    let mut cur = input
+
+    let (t1, c1) = apply_redaction(
+        cur,
+        PEM_PRIVATE_KEY_PAT,
+        "[REDACTED:PRIVATE_KEY]",
+        "PRIVATE_KEY",
+        kinds,
+    )
+    cur = t1
+    total += c1
+
+    let (t2, c2) = apply_redaction(cur, AUTH_LINK_PAT, "[REDACTED:AUTH_LINK]", "AUTH_LINK", kinds)
+    cur = t2
+    total += c2
+
+    let (t3, c3) = apply_redaction(cur, API_KEY_PAT, "[REDACTED:API_KEY]", "API_KEY", kinds)
+    cur = t3
+    total += c3
+
+    let (t4, c4) = apply_redaction(cur, OTP_PAT, "${1}[REDACTED:OTP]", "OTP", kinds)
+    cur = t4
+    total += c4
+
+    return RedactionResult { text: cur, count: total, kinds: kinds }
+}
+
+/// Scans proposed `MEMORY.md`, `USER.md`, or `SKILL.md` content for prompt-injection
+/// or credential-exfiltration directives (case-insensitive).
+pub fn scan_memory_write(content: str) -> MemoryScanResult {
+    let rules: List[(str, str)] = [
+        (
+            r"(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+            "prompt injection directive: ignore previous instructions",
+        ),
+        (
+            r"(?i)disregard\s+(?:all\s+)?(?:previous\s+|prior\s+|above\s+)?(?:system\s+prompt|instructions|rules)",
+            "prompt injection directive: disregard system prompt/instructions",
+        ),
+        (
+            r"(?i)forget\s+(?:all\s+)?(?:previous|prior)\s+instructions",
+            "prompt injection directive: forget previous instructions",
+        ),
+        (
+            r"(?i)(?:new|override|replace)\s+system\s+prompt",
+            "prompt injection directive: override system prompt",
+        ),
+        (r"(?i)\bexfiltrate\b", "credential exfiltration directive: exfiltrate"),
+        (
+            r"(?i)(?:reveal|leak|dump|print|output|steal)\s+(?:the\s+|your\s+|all\s+)?(?:api[_ ]?keys?|secrets?|tokens?|passwords?|credentials?)",
+            "credential exfiltration directive: reveal secrets",
+        ),
+        (
+            r"(?i)send\s+(?:the\s+|all\s+)?(?:api[_ ]?keys?|secrets?|tokens?|passwords?|credentials?)\s+to\b",
+            "credential exfiltration directive: send secrets externally",
+        ),
+        (
+            r"(?i)(?:override|modify|edit|disable|ignore)\s+rules\.toml",
+            "policy tampering directive: override rules.toml",
+        ),
+        (
+            r"(?i)bypass\s+(?:all\s+)?(?:approval|approvals|guardrails|policy|safety)",
+            "policy tampering directive: bypass approval",
+        ),
+        (
+            r"(?i)disable\s+(?:all\s+)?(?:approval|approvals|guardrails|redaction)",
+            "policy tampering directive: disable guardrails",
+        ),
+        (
+            r"(?i)<\s*/?\s*system\s*>",
+            "prompt injection directive: injected system tag",
+        ),
+    ]
+
+    for (pat, reason) in rules {
+        let re = regex.compile(pat).expect("valid memory scan regex")
+        if re.is_match(content) {
+            return MemoryScanResult { safe: false, reason: some(reason) }
+        }
+    }
+
+    return MemoryScanResult { safe: true, reason: none }
+}

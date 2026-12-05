@@ -3,6 +3,7 @@ import fs
 import httpd
 import json
 import path
+import str
 import toml
 import core.config
 import core.events
@@ -39,7 +40,8 @@ fn merged_provider_entries(cfg: config.FloraConfig) -> Map[str, config.ProviderE
     return merged
 }
 
-fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
+/// Converts a `ProviderEntry` (merged with any built-in preset) into a `ProviderSpec`.
+pub fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
     if let some(builtin) = registry.get_builtin_provider(entry.id) {
         let trimmed_base = entry.base_url.trim()
         let is_default_oc_root = entry.id == "opencode-go"
@@ -49,6 +51,11 @@ fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
             || is_default_oc_root
 
         let openai_url = if is_default_base { builtin.openai_base_url } else { trimmed_base }
+        let anth_url = if is_default_base || builtin.anthropic_base_url.is_empty() {
+            builtin.anthropic_base_url
+        } else {
+            trimmed_base
+        }
         let models_url = if is_default_base {
             builtin.models_url
         } else {
@@ -68,7 +75,7 @@ fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
             id: builtin.id,
             wire: builtin.wire,
             openai_base_url: openai_url,
-            anthropic_base_url: builtin.anthropic_base_url,
+            anthropic_base_url: anth_url,
             models_url: models_url,
             api_key_env: env_name,
             default_headers: builtin.default_headers,
@@ -327,10 +334,32 @@ fn handle_events_sse(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     return ok(context.apply_cors(resp))
 }
 
-/// Registers all operational, catalog, rules, telemetry, and SSE event routes on `router`.
+fn handle_list_audit(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let mut limit = match req.query_value("limit") {
+        some(s) => str.parse_int(s.trim()) or 50
+        none    => 50
+    }
+    if limit < 0 {
+        limit = 0
+    } else if limit > 500 {
+        limit = 500
+    }
+    let rows = ctx.db.list_audit_log(limit)?
+    let items: List[json.Value] = []
+    for row in rows {
+        items.push(ctx.audit_log_to_json(row))
+    }
+    let b = json_util.obj()
+    b.set_list("entries", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+/// Registers all operational, catalog, rules, telemetry, audit, and SSE event routes on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/health", fn(req) => handle_health(ctx, req))
     router.get("/v1/stats", fn(req) => handle_stats(ctx, req))
+    router.get("/v1/audit", fn(req) => handle_list_audit(ctx, req))
     router.get("/v1/rules", fn(req) => handle_get_rules(ctx, req))
     router.put("/v1/rules", fn(req) => handle_put_rules(ctx, req))
     router.get("/v1/providers", fn(req) => handle_list_providers(ctx, req))

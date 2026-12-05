@@ -1,0 +1,1195 @@
+/// Flora CLI subcommand router (`cli.app.run`) covering init, auth, models, bots, chat, send,
+/// approvals, drafts, resume, rules, audit, stats, daemon, and remotes.
+import fs
+import json
+import os
+import path
+import str
+import core.config
+import core.json_util
+import daemon.runtime
+import providers.registry
+import cli.client
+import cli.format
+import cli.repl
+
+pub const VERSION = "0.1.0"
+
+class ParsedArgs {
+    pub positionals: List[str]
+    pub flags: Set[str]
+    pub values: Map[str, str]
+}
+
+impl ParsedArgs {
+    pub fn has_flag(self, name: str) -> bool => self.flags.contains(name)
+
+    pub fn get_opt(self, name: str) -> str? => self.values.get(name)
+
+    pub fn has_help(self) -> bool => self.flags.contains("help") || self.flags.contains("h")
+}
+
+fn known_bool_flags() -> Set[str] {
+    let s = Set[str]()
+    for k in ["help", "h", "version", "V", "remote", "all"] {
+        s.add(k)
+    }
+    return s
+}
+
+fn known_value_opts() -> Set[str] {
+    let s = Set[str]()
+    for k in [
+        "home",
+        "host",
+        "port",
+        "token",
+        "token-env",
+        "provider",
+        "search",
+        "model",
+        "m",
+        "fast-model",
+        "role",
+        "toolset",
+        "engine",
+        "harness",
+        "workspace",
+        "policy",
+        "bots",
+        "thread",
+        "scope",
+        "ttl",
+        "limit",
+        "bot",
+    ] {
+        s.add(k)
+    }
+    return s
+}
+
+fn parse_argv(argv: List[str]) -> Result[ParsedArgs] {
+    let bools = known_bool_flags()
+    let vals = known_value_opts()
+
+    let positionals: List[str] = []
+    let flags = Set[str]()
+    let values = Map[str, str]()
+
+    let mut i = 0
+    let mut after_dd = false
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+
+        if !after_dd && arg == "--" {
+            after_dd = true
+            continue
+        }
+        if after_dd || !arg.starts_with("-") || arg == "-" {
+            positionals.push(arg)
+            continue
+        }
+
+        if arg.starts_with("--") {
+            let body = arg[2..arg.len()]
+            if let some((k, v)) = body.split_once("=") {
+                if bools.contains(k) {
+                    return err(error("option '--{k}' does not take a value"))
+                }
+                if !vals.contains(k) {
+                    return err(error("unknown option '--{k}'"))
+                }
+                values[k] = v
+            } else if bools.contains(body) {
+                flags.add(body)
+            } else if vals.contains(body) {
+                if i >= argv.len() {
+                    return err(error("option '--{body}' requires a value"))
+                }
+                values[body] = argv[i]
+                i += 1
+            } else {
+                return err(error("unknown option '--{body}'"))
+            }
+        } else {
+            let body = arg[1..arg.len()]
+            if let some((k, v)) = body.split_once("=") {
+                if bools.contains(k) {
+                    return err(error("option '-{k}' does not take a value"))
+                }
+                if !vals.contains(k) {
+                    return err(error("unknown option '-{k}'"))
+                }
+                values[k] = v
+            } else if body.len() == 1 {
+                if bools.contains(body) {
+                    flags.add(body)
+                } else if vals.contains(body) {
+                    if i >= argv.len() {
+                        return err(error("option '-{body}' requires a value"))
+                    }
+                    values[body] = argv[i]
+                    i += 1
+                } else {
+                    return err(error("unknown option '-{body}'"))
+                }
+            } else {
+                for c in body.chars() {
+                    let cs = c.to_str()
+                    if bools.contains(cs) {
+                        flags.add(cs)
+                    } else {
+                        return err(error("unknown option '-{cs}'"))
+                    }
+                }
+            }
+        }
+    }
+
+    return ok(ParsedArgs { positionals: positionals, flags: flags, values: values })
+}
+
+fn validate_options(
+    parsed: ParsedArgs,
+    allowed_flags: List[str],
+    allowed_vals: List[str],
+) -> Result[()] {
+    let af = Set[str]()
+    af.add("help")
+    af.add("h")
+    for f in allowed_flags {
+        af.add(f)
+    }
+
+    let av = Set[str]()
+    av.add("home")
+    for v in allowed_vals {
+        av.add(v)
+    }
+
+    for f in parsed.flags {
+        if !af.contains(f) {
+            let dash = if f.len() == 1 { "-" } else { "--" }
+            return err(error("unexpected flag '{dash}{f}' for this command"))
+        }
+    }
+    for k in parsed.values.keys() {
+        if !av.contains(k) {
+            let dash = if k.len() == 1 { "-" } else { "--" }
+            return err(error("unexpected option '{dash}{k}' for this command"))
+        }
+    }
+    return ok(())
+}
+
+fn resolve_home(parsed: ParsedArgs) -> str {
+    if let some(h) = parsed.get_opt("home") {
+        let ht = h.trim()
+        if !ht.is_empty() {
+            return path.from_native(ht)
+        }
+    }
+    return config.flora_home()
+}
+
+/// Masks a secret token or API key so raw credentials are never printed to stdout.
+pub fn mask_secret(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let chars: List[str] = []
+    for c in t.chars() {
+        chars.push(c.to_str())
+    }
+    if chars.len() <= 8 {
+        return "****"
+    }
+    let n = chars.len()
+    let head = "{chars[0]}{chars[1]}{chars[2]}"
+    let tail = "{chars[n - 4]}{chars[n - 3]}{chars[n - 2]}{chars[n - 1]}"
+    return "{head}***{tail}"
+}
+
+fn top_help_text() -> str {
+    return """flora {VERSION} — AI team workspace in Colibri
+
+Usage:
+  flora <command> [options]
+
+Workspace & Daemon:
+  init [--home <dir>]                                  Initialize ~/.flora workspace & chief bot
+  daemon start [--host H] [--port P] [--token T] [--remote] [--home D]
+  daemon status [--home D]                             Check florad health and PID
+
+Authentication & Catalog:
+  auth set <provider> <api_key> [--home D]             Store provider API key in config.toml
+  auth list [--home D]                                 List providers (keys masked)
+  models list [--provider P] [--search Q]              Search cached models
+  models refresh [--provider P]                        Fetch live /models from configured providers
+
+Bots & Conversations:
+  bot create <name> [--model M] [--fast-model F] [--role R] [--toolset T]
+                    [--engine native|acp] [--harness H] [--workspace W] [--policy strict|balanced|auto]
+  bot list                                             List configured bots
+  bot set-model <bot> <model>                          Set model for one bot
+  bot set-model [--role R | --bots a,b | --all] <model> Bulk-update bot models
+  bot skills <bot>                                     List bot skills
+  bot delete <bot>                                     Delete a bot
+  chat [bot] [--thread T] [--model M]                  Interactive streaming REPL (default: chief)
+  send <bot> [-m|--model M] [--thread T] <prompt...>   One-shot streaming turn
+  resume <thread-id> [note...]                         Resume a handoff_required thread
+
+Guardrails, Drafts & Telemetry:
+  approvals list [--all]                               List pending (or all) approvals
+  approve <id> [--scope once|thread|bot] [--ttl SECS]  Approve a pending action
+  deny <id>                                            Deny a pending action
+  drafts list [--all]                                  List pending (or all) drafts
+  drafts execute <id>                                  Execute a staged draft
+  drafts discard <id>                                  Discard a staged draft
+  rules list                                           Show rules.toml policy
+  audit tail [--limit N]                               Show recent audit log entries
+  stats [--bot B]                                      Show token usage & prompt-cache hit rate
+
+Remotes:
+  remote add <name> <url> [--token T] [--token-env E]  Save a remote florad profile
+  remote use <name>                                    Switch active remote profile
+  remote list                                          List configured remote profiles
+
+Global Options:
+  --home <dir>    Override Flora home directory (default: FLORA_HOME or ~/.flora)
+  --version, -V   Show version information
+  --help, -h      Show this help message"""
+}
+
+fn daemon_help_text() -> str {
+    return """Usage:
+  flora daemon start [--host <addr>] [--port <port>] [--token <token>] [--remote] [--home <dir>]
+  flora daemon status [--home <dir>]
+
+Options:
+  --host <addr>    Bind address (default: 127.0.0.1 local, 0.0.0.0 remote)
+  --port <port>    Listen port (default: 7420; 0 for ephemeral)
+  --token <token>  Explicit bearer token (required with --remote unless FLORA_API_TOKEN is set)
+  --remote         Enable remote bind mode
+  --home <dir>     Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn cmd_init(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    if parsed.positionals.len() > 1 {
+        return err(error("usage: flora init [--home <dir>]"))
+    }
+    let home = resolve_home(parsed)
+    let ctx = runtime.init_daemon_context(home, none, false)?
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let cfg_path = path.join(home, "config.toml")
+    if !fs.is_file(cfg_path) {
+        config.save_config(home, ctx.config)?
+    }
+
+    emit(format.green("Initialized Flora workspace at {home}"))
+    emit("  config.toml : {cfg_path}")
+    emit("  USER.md     : {path.join(home, "USER.md")}")
+    emit("  rules.toml  : {path.join(home, "rules.toml")}")
+    emit("  daemon.token: {path.join(home, "daemon.token")}")
+    emit("  flora.db    : {path.join(home, "flora.db")}")
+    emit("  coordinator : {ctx.config.coordinator_bot}")
+    return ok(())
+}
+
+fn merge_provider_map(cfg: config.FloraConfig) -> Map[str, config.ProviderEntry] {
+    let merged = Map[str, config.ProviderEntry]()
+    for builtin in registry.builtin_providers() {
+        let base_url = if builtin.openai_base_url.is_empty() {
+            builtin.anthropic_base_url
+        } else {
+            builtin.openai_base_url
+        }
+        let wire_str = match builtin.wire {
+            OpenAiChat        => "openai"
+            AnthropicMessages => "anthropic"
+        }
+        merged[builtin.id] = config.ProviderEntry {
+            id: builtin.id,
+            base_url: base_url,
+            wire: wire_str,
+            api_key_env: builtin.api_key_env,
+            api_key: none,
+            enabled: true,
+        }
+    }
+    for (pid, entry) in cfg.providers {
+        merged[pid] = entry
+    }
+    return merged
+}
+
+fn cmd_auth(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    let home = resolve_home(parsed)
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora auth <set <provider> <api_key> | list>"))
+    }
+    let sub = parsed.positionals[1]
+    match sub {
+        "set" => {
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora auth set <provider> <api_key>"))
+            }
+            let pid = parsed.positionals[2].trim()
+            let api_key = parsed.positionals[3].trim()
+            if pid.is_empty() || api_key.is_empty() {
+                return err(error("provider and api_key must not be empty"))
+            }
+
+            let cfg = config.load_config(home)?
+            let base = match cfg.providers.get(pid) {
+                some(e) => e
+                none => match registry.get_builtin_provider(pid) {
+                    some(b) => config.ProviderEntry {
+                        id: b.id,
+                        base_url: if b.openai_base_url.is_empty() {
+                            b.anthropic_base_url
+                        } else {
+                            b.openai_base_url
+                        },
+                        wire: match b.wire {
+                            OpenAiChat        => "openai"
+                            AnthropicMessages => "anthropic"
+                        },
+                        api_key_env: b.api_key_env,
+                        api_key: none,
+                        enabled: true,
+                    }
+                    none => config.ProviderEntry {
+                        id: pid,
+                        base_url: "",
+                        wire: "openai",
+                        api_key_env: "",
+                        api_key: none,
+                        enabled: true,
+                    }
+                }
+            }
+            cfg.providers[pid] = config.ProviderEntry {
+                id: base.id,
+                base_url: base.base_url,
+                wire: base.wire,
+                api_key_env: base.api_key_env,
+                api_key: some(api_key),
+                enabled: true,
+            }
+            config.save_config(home, cfg)?
+            emit(
+                format.green(
+                    "Saved API key for provider '{pid}' in {path.join(home, "config.toml")} (key: {mask_secret(api_key)})",
+                ),
+            )
+            return ok(())
+        }
+        "list" => {
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora auth list"))
+            }
+            let cfg = config.load_config(home)?
+            let entries = merge_provider_map(cfg)
+            let keys = entries.keys()
+            keys.sort()
+
+            let rows: List[List[str]] = []
+            for pid in keys {
+                if let some(entry) = entries.get(pid) {
+                    let mut status = format.dim("missing")
+                    let mut source = "-"
+                    let mut masked = "-"
+
+                    if let some(k) = entry.api_key {
+                        if !k.trim().is_empty() {
+                            status = format.green("configured")
+                            source = "config.toml"
+                            masked = mask_secret(k)
+                        }
+                    }
+                    if source == "-" && !entry.api_key_env.trim().is_empty() {
+                        if let some(ev) = os.env(entry.api_key_env.trim()) {
+                            if !ev.trim().is_empty() {
+                                status = format.green("configured")
+                                source = "env:{entry.api_key_env.trim()}"
+                                masked = mask_secret(ev)
+                            }
+                        }
+                    }
+                    if source == "-" && pid == "command-code" {
+                        if let some(hdir) = os.env("HOME") {
+                            if let some(cc_key) = registry.read_command_code_auth_file(
+                                "{hdir}/.commandcode/auth.json",
+                            ) {
+                                status = format.green("configured")
+                                source = "~/.commandcode/auth.json"
+                                masked = mask_secret(cc_key)
+                            }
+                        }
+                    }
+                    rows.push([entry.id, entry.wire, status, source, masked])
+                }
+            }
+            emit(format.render_table(["PROVIDER", "WIRE", "STATUS", "SOURCE", "KEY"], rows))
+            return ok(())
+        }
+        _ => return err(error("unknown auth subcommand '{sub}' (expected set | list)"))
+    }
+}
+
+fn format_model_caps(m: json.Value) -> str {
+    let caps = match m.get("capabilities") {
+        some(c) => c
+        none    => return ""
+    }
+    let out: List[str] = []
+    if json_util.get_bool(caps, "tools") or false {
+        out.push("tools")
+    }
+    if json_util.get_bool(caps, "vision") or false {
+        out.push("vision")
+    }
+    if json_util.get_bool(caps, "reasoning") or false {
+        out.push("reasoning")
+    }
+    return out.join(",")
+}
+
+fn cmd_models(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(
+            error(
+                "usage: flora models <list [--provider P] [--search Q] | refresh [--provider P]>",
+            ),
+        )
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], ["provider", "search"])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora models list [--provider P] [--search Q]"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let models = c.list_models(parsed.get_opt("provider"), parsed.get_opt("search"))?
+            if models.is_empty() {
+                emit("No cached models found. Run 'flora models refresh' first.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for m in models {
+                let ctx_len = json_util.get_int(m, "context_length") or 0
+                let ctx_s = if ctx_len > 0 { ctx_len.to_str() } else { "-" }
+                rows.push(
+                    [
+                        json_util.get_str(m, "provider_id") or "",
+                        json_util.get_str(m, "model_id") or "",
+                        format.truncate(json_util.get_str(m, "display_name") or "", 36),
+                        ctx_s,
+                        format_model_caps(m),
+                    ],
+                )
+            }
+            emit(format.render_table(["PROVIDER", "MODEL", "NAME", "CTX", "CAPS"], rows))
+            return ok(())
+        }
+        "refresh" => {
+            validate_options(parsed, [], ["provider"])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora models refresh [--provider P]"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let res = c.refresh_models(parsed.get_opt("provider"))?
+            let count = json_util.get_int(res, "updated")
+                or (json_util.get_int(res, "refreshed") or 0)
+            let provs: List[str] = []
+            if let some(ps) = json_util.get_list(res, "providers_refreshed") {
+                for p in ps {
+                    if let some(s) = p.as_str() {
+                        provs.push(s)
+                    }
+                }
+            }
+            let prov_txt = if provs.is_empty() { "none" } else { provs.join(", ") }
+            emit(format.green("Refreshed {count} model(s) (providers: {prov_txt})."))
+            return ok(())
+        }
+        _ => return err(error("unknown models subcommand '{sub}' (expected list | refresh)"))
+    }
+}
+
+fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(
+            error(
+                "usage: flora bot <create | list | set-model | skills | delete>",
+            ),
+        )
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "create" => {
+            validate_options(
+                parsed,
+                [],
+                [
+                    "model", "fast-model", "role", "toolset", "engine", "harness", "workspace",
+                    "policy",
+                ],
+            )?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora bot create <name> [options]"))
+            }
+            let name = parsed.positionals[2].trim()
+            let b = json_util.obj()
+            b.set_str("name", name)
+            b.set_str_opt("model", parsed.get_opt("model"))
+            b.set_str_opt("fast_model", parsed.get_opt("fast-model"))
+            b.set_str_opt("role", parsed.get_opt("role"))
+            b.set_str_opt("toolset", parsed.get_opt("toolset"))
+            b.set_str_opt("engine", parsed.get_opt("engine"))
+            b.set_str_opt("acp_harness", parsed.get_opt("harness"))
+            b.set_str_opt("workspace_path", parsed.get_opt("workspace"))
+            b.set_str_opt("approval_policy", parsed.get_opt("policy"))
+
+            let c = client.FloraClient.from_home(home)?
+            let created = c.create_bot(b.build())?
+            let bid = json_util.get_str(created, "id") or ""
+            let role = json_util.get_str(created, "role") or ""
+            let model = json_util.get_str(created, "model") or ""
+            let engine = json_util.get_str(created, "engine") or ""
+            emit(
+                format.green(
+                    "Created bot '{name}' (id={bid}, role={role}, engine={engine}, model={model})",
+                ),
+            )
+            return ok(())
+        }
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora bot list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let bots = c.list_bots()?
+            if bots.is_empty() {
+                emit("No bots configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for bot in bots {
+                rows.push(
+                    [
+                        json_util.get_str(bot, "name") or "",
+                        json_util.get_str(bot, "role") or "",
+                        json_util.get_str(bot, "engine") or "",
+                        json_util.get_str(bot, "model") or "",
+                        json_util.get_str(bot, "approval_policy") or "",
+                        json_util.get_str(bot, "id") or "",
+                    ],
+                )
+            }
+            emit(format.render_table(["NAME", "ROLE", "ENGINE", "MODEL", "POLICY", "ID"], rows))
+            return ok(())
+        }
+        "set-model" => {
+            validate_options(parsed, ["all"], ["role", "bots"])?
+            let role_opt = parsed.get_opt("role")
+            let bots_opt = parsed.get_opt("bots")
+            let is_all = parsed.has_flag("all")
+            let is_bulk = role_opt.is_some() || bots_opt.is_some() || is_all
+
+            let c = client.FloraClient.from_home(home)?
+            if is_bulk {
+                if parsed.positionals.len() != 3 {
+                    return err(
+                        error(
+                            "usage: flora bot set-model [--role R | --bots a,b | --all] <model>",
+                        ),
+                    )
+                }
+                let model = parsed.positionals[2].trim()
+                let bot_names: List[str]? = match bots_opt {
+                    some(raw) => {
+                        let xs: List[str] = []
+                        for part in raw.split(",") {
+                            let pt = part.trim()
+                            if !pt.is_empty() {
+                                xs.push(pt)
+                            }
+                        }
+                        some(xs)
+                    }
+                    none => none
+                }
+                let res = c.bulk_set_model(model, role_opt, bot_names, is_all)?
+                let updated = json_util.get_int(res, "updated") or 0
+                let resolved = json_util.get_str(res, "model") or model
+                emit(format.green("Updated {updated} bot(s) -> {resolved}"))
+                return ok(())
+            }
+
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora bot set-model <bot> <model>"))
+            }
+            let target = parsed.positionals[2].trim()
+            let model = parsed.positionals[3].trim()
+            let updated = c.set_bot_model(target, model)?
+            let resolved = json_util.get_str(updated, "model") or model
+            let name = json_util.get_str(updated, "name") or target
+            emit(format.green("Updated bot '{name}' model -> {resolved}"))
+            return ok(())
+        }
+        "skills" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora bot skills <bot>"))
+            }
+            let target = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let skills = c.list_bot_skills(target)?
+            if skills.is_empty() {
+                emit("No skills found for bot '{target}'.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for sk in skills {
+                rows.push(
+                    [
+                        json_util.get_str(sk, "name") or "",
+                        format.truncate(json_util.get_str(sk, "description") or "", 60),
+                        json_util.get_str(sk, "path") or "",
+                    ],
+                )
+            }
+            emit(format.render_table(["SKILL", "DESCRIPTION", "PATH"], rows))
+            return ok(())
+        }
+        "delete" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora bot delete <bot>"))
+            }
+            let target = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.delete_bot(target)?
+            emit(format.green("Deleted bot '{target}'."))
+            return ok(())
+        }
+        _ => return err(
+            error("unknown bot subcommand '{sub}' (expected create|list|set-model|skills|delete)"),
+        )
+    }
+}
+
+fn cmd_chat(parsed: ParsedArgs) -> Result[()] {
+    validate_options(parsed, [], ["thread", "model"])?
+    if parsed.positionals.len() > 2 {
+        return err(error("usage: flora chat [bot] [--thread T] [--model M]"))
+    }
+    let home = resolve_home(parsed)
+    let cfg = config.load_config(home)?
+    let default_bot = if cfg.coordinator_bot.trim().is_empty() {
+        "chief"
+    } else {
+        cfg.coordinator_bot.trim()
+    }
+    let bot = if parsed.positionals.len() == 2 {
+        let b = parsed.positionals[1].trim()
+        if b.is_empty() { default_bot } else { b }
+    } else {
+        default_bot
+    }
+
+    let c = client.FloraClient.from_home(home)?
+    return repl.run_chat_repl(c, bot, parsed.get_opt("thread"), parsed.get_opt("model"))
+}
+
+fn cmd_send(parsed: ParsedArgs) -> Result[()] {
+    validate_options(parsed, [], ["model", "m", "thread"])?
+    if parsed.positionals.len() < 3 {
+        return err(error("usage: flora send <bot> [-m|--model M] [--thread T] <prompt...>"))
+    }
+    let home = resolve_home(parsed)
+    let bot = parsed.positionals[1].trim()
+    let prompt_parts: List[str] = []
+    for idx in 2..parsed.positionals.len() {
+        prompt_parts.push(parsed.positionals[idx])
+    }
+    let prompt = prompt_parts.join(" ")
+    let model_opt = parsed.get_opt("model") or parsed.get_opt("m")
+
+    let c = client.FloraClient.from_home(home)?
+    let tid = match parsed.get_opt("thread") {
+        some(t) => {
+            let tt = t.trim()
+            if tt.is_empty() {
+                let created = c.create_thread(bot, "", model_opt)?
+                json_util.get_str(created, "id") or ""
+            } else {
+                tt
+            }
+        }
+        none => {
+            let created = c.create_thread(bot, "", model_opt)?
+            json_util.get_str(created, "id") or ""
+        }
+    }
+    if tid.is_empty() {
+        return err(error("daemon returned an empty thread id"))
+    }
+
+    let saw_error = repl.stream_turn_and_render(c, tid, prompt, model_opt, false)?
+    if saw_error {
+        return err(error("turn failed"))
+    }
+    return ok(())
+}
+
+fn cmd_approvals(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, ["all"], [])?
+    if parsed.positionals.len() < 2 || parsed.positionals[1] != "list" {
+        return err(error("usage: flora approvals list [--all]"))
+    }
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let status_filter: str? = if parsed.has_flag("all") { none } else { some("pending") }
+    let items = c.list_approvals(status_filter)?
+    if items.is_empty() {
+        emit("No approvals found.")
+        return ok(())
+    }
+    let rows: List[List[str]] = []
+    for a in items {
+        rows.push(
+            [
+                json_util.get_str(a, "id") or "",
+                json_util.get_str(a, "status") or "",
+                json_util.get_str(a, "tool_name") or "",
+                format.truncate(json_util.get_str(a, "action_summary") or "", 50),
+                json_util.get_str(a, "bot_id") or "-",
+                json_util.get_str(a, "thread_id") or "-",
+            ],
+        )
+    }
+    emit(format.render_table(["ID", "STATUS", "TOOL", "SUMMARY", "BOT", "THREAD"], rows))
+    return ok(())
+}
+
+fn cmd_approve(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], ["scope", "ttl"])?
+    if parsed.positionals.len() != 2 {
+        return err(error("usage: flora approve <id> [--scope once|thread|bot] [--ttl SECS]"))
+    }
+    let aid = parsed.positionals[1].trim()
+    let scope = (parsed.get_opt("scope") or "once").trim().to_lower()
+    if scope != "once" && scope != "thread" && scope != "bot" {
+        return err(error("invalid --scope '{scope}' (expected once|thread|bot)"))
+    }
+
+    let mut ttl_opt: int? = none
+    if let some(ttl_s) = parsed.get_opt("ttl") {
+        match str.parse_int(ttl_s.trim()) {
+            ok(n) => {
+                if n <= 0 {
+                    return err(error("--ttl must be a positive integer"))
+                }
+                ttl_opt = some(n)
+            }
+            err(_) => return err(error("invalid --ttl '{ttl_s}' (expected integer seconds)"))
+        }
+    }
+
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let _ = c.resolve_approval(aid, true, scope, ttl_opt)?
+    emit(format.green("Approved {aid} (scope: {scope})."))
+    return ok(())
+}
+
+fn cmd_deny(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    if parsed.positionals.len() != 2 {
+        return err(error("usage: flora deny <id>"))
+    }
+    let aid = parsed.positionals[1].trim()
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let _ = c.resolve_approval(aid, false, "once", none)?
+    emit(format.yellow("Denied {aid}."))
+    return ok(())
+}
+
+fn cmd_drafts(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora drafts <list [--all] | execute <id> | discard <id>>"))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+
+    match sub {
+        "list" => {
+            validate_options(parsed, ["all"], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora drafts list [--all]"))
+            }
+            let status_filter: str? = if parsed.has_flag("all") { none } else { some("pending") }
+            let drafts = c.list_drafts(status_filter)?
+            if drafts.is_empty() {
+                emit("No drafts found.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for d in drafts {
+                rows.push(
+                    [
+                        json_util.get_str(d, "id") or "",
+                        json_util.get_str(d, "status") or "",
+                        json_util.get_str(d, "kind") or "",
+                        format.truncate(json_util.get_str(d, "title") or "", 50),
+                        json_util.get_str(d, "created_at") or "",
+                    ],
+                )
+            }
+            emit(format.render_table(["ID", "STATUS", "KIND", "TITLE", "CREATED"], rows))
+            return ok(())
+        }
+        "execute" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora drafts execute <id>"))
+            }
+            let did = parsed.positionals[2].trim()
+            let res = c.execute_draft(did)?
+            let d_obj = res.get("draft") or res
+            let status = json_util.get_str(d_obj, "status") or "executed"
+            emit(format.green("Draft '{did}' -> {status}."))
+            return ok(())
+        }
+        "discard" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora drafts discard <id>"))
+            }
+            let did = parsed.positionals[2].trim()
+            let _ = c.discard_draft(did)?
+            emit(format.yellow("Discarded draft '{did}'."))
+            return ok(())
+        }
+        _ => return err(error("unknown drafts subcommand '{sub}' (expected list|execute|discard)"))
+    }
+}
+
+fn cmd_resume(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora resume <thread-id> [note...]"))
+    }
+    let tid = parsed.positionals[1].trim()
+    let note_opt: str? = if parsed.positionals.len() > 2 {
+        let parts: List[str] = []
+        for idx in 2..parsed.positionals.len() {
+            parts.push(parsed.positionals[idx])
+        }
+        some(parts.join(" "))
+    } else {
+        none
+    }
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let _ = c.resume_thread(tid, note_opt)?
+    emit(format.green("Resumed thread '{tid}'."))
+    return ok(())
+}
+
+fn cmd_rules(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    if parsed.positionals.len() != 2 || parsed.positionals[1] != "list" {
+        return err(error("usage: flora rules list"))
+    }
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let doc = c.get_rules()?
+    let rpath = json_util.get_str(doc, "path") or ""
+    let content = json_util.get_str(doc, "content") or ""
+    if !rpath.is_empty() {
+        emit(format.dim("# {rpath}"))
+    }
+    emit(content.trim_end())
+    return ok(())
+}
+
+fn cmd_audit(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], ["limit"])?
+    if parsed.positionals.len() != 2 || parsed.positionals[1] != "tail" {
+        return err(error("usage: flora audit tail [--limit N]"))
+    }
+    let mut limit = 50
+    if let some(l_str) = parsed.get_opt("limit") {
+        match str.parse_int(l_str.trim()) {
+            ok(n) => {
+                if n <= 0 {
+                    return err(error("--limit must be a positive integer"))
+                }
+                limit = n
+            }
+            err(_) => return err(error("invalid --limit '{l_str}' (expected integer)"))
+        }
+    }
+
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let entries = c.list_audit(limit)?
+    if entries.is_empty() {
+        emit("No audit entries recorded.")
+        return ok(())
+    }
+    let rows: List[List[str]] = []
+    for e in entries {
+        let id_s = match json_util.get_int(e, "id") {
+            some(n) => n.to_str()
+            none    => json_util.get_str(e, "id") or ""
+        }
+        let detail_s = match e.get("detail") {
+            some(d) => json_util.stable_encode(d)
+            none    => json_util.get_str(e, "detail_json") or ""
+        }
+        rows.push(
+            [
+                id_s,
+                json_util.get_str(e, "created_at") or "",
+                json_util.get_str(e, "event_type") or "",
+                json_util.get_str(e, "actor") or "",
+                format.truncate(detail_s, 64),
+            ],
+        )
+    }
+    emit(format.render_table(["ID", "TIME", "EVENT", "ACTOR", "DETAIL"], rows))
+    return ok(())
+}
+
+fn cmd_stats(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], ["bot"])?
+    if parsed.positionals.len() != 1 {
+        return err(error("usage: flora stats [--bot B]"))
+    }
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let bot_opt = parsed.get_opt("bot")
+    let st = c.stats(bot_opt)?
+    let msg_count = json_util.get_int(st, "message_count") or 0
+    let scope_label = bot_opt or "all bots"
+    emit(format.bold("Usage Stats ({scope_label})"))
+    emit("  {format.format_usage_line(st)}")
+    emit("  messages: {msg_count}")
+    return ok(())
+}
+
+fn cmd_daemon(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(daemon_help_text())
+        return ok(())
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "start" => {
+            validate_options(parsed, ["remote"], ["host", "port", "token"])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora daemon start [options]"))
+            }
+            let host = parsed.get_opt("host") or ""
+            let mut port = -1
+            if let some(port_str) = parsed.get_opt("port") {
+                match str.parse_int(port_str.trim()) {
+                    ok(p) => {
+                        if p < 0 || p > 65535 {
+                            return err(error("invalid --port '{port_str}' (expected 0..=65535)"))
+                        }
+                        port = p
+                    }
+                    err(_) => return err(error("invalid --port '{port_str}' (expected integer)"))
+                }
+            }
+            let token = parsed.get_opt("token")
+            let is_remote = parsed.has_flag("remote")
+            return runtime.run_daemon_blocking(home, host, port, token, is_remote)
+        }
+        "status" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora daemon status [--home <dir>]"))
+            }
+            let ep = client.resolve_endpoint(home)?
+            let c = client.FloraClient.from_endpoint(ep, 3.0)
+            let h = c.health()?
+
+            let status = json_util.get_str(h, "status") or "ok"
+            let ver = json_util.get_str(h, "version") or ""
+            let mode = json_util.get_str(h, "mode") or ""
+            let bots_n = json_util.get_int(h, "bots_count") or 0
+
+            emit(format.green("florad is {status}"))
+            emit("  remote    : {ep.remote_name} ({ep.url})")
+            emit("  version   : {ver}")
+            emit("  mode      : {mode}")
+            emit("  bots_count: {bots_n}")
+
+            let pid_path = runtime.pid_file_path(home)
+            if fs.is_file(pid_path) {
+                if let ok(raw_pid) = fs.read(pid_path) {
+                    if let ok(pdoc) = json.parse(raw_pid) {
+                        if let some(pid) = json_util.get_int(pdoc, "pid") {
+                            emit("  pid       : {pid}")
+                        }
+                    }
+                }
+            }
+            return ok(())
+        }
+        _ => return err(error("unknown daemon subcommand '{sub}' (expected start | status)"))
+    }
+}
+
+fn cmd_remote(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora remote <add <name> <url> [--token T] | use <name> | list>"))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "add" => {
+            validate_options(parsed, [], ["token", "token-env"])?
+            if parsed.positionals.len() != 4 {
+                return err(
+                    error("usage: flora remote add <name> <url> [--token T] [--token-env E]"),
+                )
+            }
+            let rname = parsed.positionals[2].trim()
+            let rurl = parsed.positionals[3].trim()
+            if rname.is_empty() || rurl.is_empty() {
+                return err(error("remote name and url must not be empty"))
+            }
+            let cfg = config.load_config(home)?
+            cfg.remotes[rname] = config.RemoteProfile {
+                name: rname,
+                url: rurl,
+                token: parsed.get_opt("token"),
+                token_env: parsed.get_opt("token-env"),
+            }
+            config.save_config(home, cfg)?
+            emit(format.green("Saved remote '{rname}' -> {rurl}"))
+            return ok(())
+        }
+        "use" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora remote use <name>"))
+            }
+            let rname = parsed.positionals[2].trim()
+            let mut cfg = config.load_config(home)?
+            if cfg.remotes.get(rname).is_none() {
+                return err(error("unknown remote '{rname}' (add it first with 'flora remote add')"))
+            }
+            cfg.active_remote = rname
+            config.save_config(home, cfg)?
+            emit(format.green("Active remote switched to '{rname}'."))
+            return ok(())
+        }
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora remote list"))
+            }
+            let cfg = config.load_config(home)?
+            let keys = cfg.remotes.keys()
+            keys.sort()
+            let rows: List[List[str]] = []
+            for rname in keys {
+                if let some(r) = cfg.remotes.get(rname) {
+                    let active_mark = if cfg.active_remote == rname { "*" } else { "" }
+                    let auth_desc = match r.token {
+                        some(t) => if !t.trim().is_empty() {
+                            "token:{mask_secret(t)}"
+                        } else {
+                            "-"
+                        }
+                        none => match r.token_env {
+                            some(te) => if !te.trim().is_empty() { "env:{te}" } else { "-" }
+                            none     => if rname == "local" { "daemon.token" } else { "-" }
+                        }
+                    }
+                    rows.push([active_mark, r.name, r.url, auth_desc])
+                }
+            }
+            emit(format.render_table(["ACTIVE", "NAME", "URL", "AUTH"], rows))
+            return ok(())
+        }
+        _ => return err(error("unknown remote subcommand '{sub}' (expected add | use | list)"))
+    }
+}
+
+/// Runs the Flora CLI for `argv`, emitting lines via `emit`.
+pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
+    let parsed = parse_argv(argv)?
+
+    if parsed.has_flag("version") || parsed.has_flag("V") {
+        emit("flora {VERSION} — AI team workspace in Colibri")
+        return ok(())
+    }
+
+    if parsed.positionals.is_empty() {
+        emit(top_help_text())
+        return ok(())
+    }
+
+    let cmd = parsed.positionals[0]
+    if cmd == "help" {
+        emit(top_help_text())
+        return ok(())
+    }
+    if parsed.has_help() && cmd != "daemon" {
+        emit(top_help_text())
+        return ok(())
+    }
+
+    return match cmd {
+        "init"      => cmd_init(parsed, emit)
+        "auth"      => cmd_auth(parsed, emit)
+        "models"    => cmd_models(parsed, emit)
+        "bot"       => cmd_bot(parsed, emit)
+        "chat"      => cmd_chat(parsed)
+        "send"      => cmd_send(parsed)
+        "approvals" => cmd_approvals(parsed, emit)
+        "approve"   => cmd_approve(parsed, emit)
+        "deny"      => cmd_deny(parsed, emit)
+        "drafts"    => cmd_drafts(parsed, emit)
+        "resume"    => cmd_resume(parsed, emit)
+        "rules"     => cmd_rules(parsed, emit)
+        "audit"     => cmd_audit(parsed, emit)
+        "stats"     => cmd_stats(parsed, emit)
+        "daemon"    => cmd_daemon(parsed, emit)
+        "remote"    => cmd_remote(parsed, emit)
+        _           => err(error("unknown command '{cmd}' (run 'flora --help' for usage)"))
+    }
+}
+
+/// Primary CLI entrypoint invoked from `main.colibri`.
+pub fn run(argv: List[str]) -> Result[()] => run_with_output(argv, fn(s) { print(s) })

@@ -1,10 +1,13 @@
 /// Shared daemon state, bearer-token authentication, JSON response helpers, and record serializers.
 import httpd
 import json
+import core.approvals
 import core.config
+import core.drafts
 import core.events
 import core.json_util
 import core.memory
+import harness.harness
 import storage.db
 
 /// Attaches CORS headers suitable for local CLI, Tauri desktop, and web clients.
@@ -73,6 +76,9 @@ pub class DaemonContext {
     pub bearer_token: str
     pub mode: str
     pub version: str
+    pub gatekeeper: approvals.ApprovalGatekeeper
+    pub drafts: drafts.DraftStore
+    pub active_cancels: Map[str, harness.CancelFlag]
 }
 
 impl DaemonContext {
@@ -94,6 +100,31 @@ impl DaemonContext {
             bearer_token: bearer_token,
             mode: mode,
             version: version,
+            gatekeeper: approvals.ApprovalGatekeeper.new(home, db, bus),
+            drafts: drafts.DraftStore.new(db, bus),
+            active_cancels: Map[str, harness.CancelFlag](),
+        }
+    }
+
+    /// Signals cancellation for all active thread turns (used during graceful daemon shutdown).
+    pub fn cancel_all_turns(self) {
+        let keys = self.active_cancels.keys()
+        for tid in keys {
+            if let some(flag) = self.active_cancels.get(tid) {
+                flag.cancel()
+            }
+        }
+    }
+
+    /// Builds a `harness.LoopContext` view of the shared runtime dependencies for agent turns.
+    pub fn loop_context(self) -> harness.LoopContext {
+        return harness.LoopContext {
+            home: self.home,
+            config: self.config,
+            db: self.db,
+            bus: self.bus,
+            gatekeeper: self.gatekeeper,
+            drafts: self.drafts,
         }
     }
 
@@ -284,6 +315,59 @@ impl DaemonContext {
         let b = json_util.obj()
         b.set_float("rank", hit.rank)
         b.set_val("message", self.message_to_json(hit.message))
+        return b.build()
+    }
+
+    /// Serializes an `ApprovalRow` to a deterministic `json.Value`.
+    pub fn approval_to_json(self, a: db.ApprovalRow) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", a.id)
+        b.set_str_opt("bot_id", a.bot_id)
+        b.set_str_opt("thread_id", a.thread_id)
+        b.set_str_opt("room_id", a.room_id)
+        b.set_str("tool_name", a.tool_name)
+        b.set_str("action_summary", a.action_summary)
+        b.set_val("args", parse_json_or_empty_obj(a.args_json))
+        b.set_str("args_json", a.args_json)
+        b.set_str("risk_tier", a.risk_tier)
+        b.set_str("status", a.status)
+        b.set_str_opt("decision_scope", a.decision_scope)
+        b.set_str_opt("resolved_by", a.resolved_by)
+        b.set_str("created_at", a.created_at)
+        b.set_str_opt("resolved_at", a.resolved_at)
+        return b.build()
+    }
+
+    /// Serializes an `AuditLogRow` to a deterministic `json.Value`.
+    pub fn audit_log_to_json(self, entry: db.AuditLogRow) -> json.Value {
+        let b = json_util.obj()
+        b.set_int("id", entry.id)
+        b.set_str_opt("bot_id", entry.bot_id)
+        b.set_str_opt("thread_id", entry.thread_id)
+        b.set_str_opt("room_id", entry.room_id)
+        b.set_str("event_type", entry.event_type)
+        b.set_str("actor", entry.actor)
+        b.set_val("detail", parse_json_or_empty_obj(entry.detail_json))
+        b.set_str("detail_json", entry.detail_json)
+        b.set_str("created_at", entry.created_at)
+        return b.build()
+    }
+
+    /// Serializes a `DraftRecord` to a deterministic `json.Value`.
+    pub fn draft_to_json(self, d: drafts.DraftRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", d.id)
+        b.set_str_opt("bot_id", d.bot_id)
+        b.set_str_opt("thread_id", d.thread_id)
+        b.set_str_opt("room_id", d.room_id)
+        b.set_str("kind", d.kind)
+        b.set_str("title", d.title)
+        b.set_str("body", d.body)
+        b.set_val("action_payload", parse_json_or_empty_obj(d.action_payload_json))
+        b.set_str("action_payload_json", d.action_payload_json)
+        b.set_str("status", d.status)
+        b.set_str("created_at", d.created_at)
+        b.set_str_opt("resolved_at", d.resolved_at)
         return b.build()
     }
 }

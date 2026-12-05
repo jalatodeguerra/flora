@@ -2,6 +2,7 @@
 import httpd
 import daemon.context
 import daemon.routes_bots
+import daemon.routes_chat
 import daemon.routes_ops
 
 /// Formats a host and port into a `host:port` (or `[ipv6]:port`) bind address.
@@ -26,6 +27,7 @@ pub fn build_router(ctx: context.DaemonContext) -> httpd.Router {
 
     routes_ops.register(router, ctx)
     routes_bots.register(router, ctx)
+    routes_chat.register(router, ctx)
     return router
 }
 

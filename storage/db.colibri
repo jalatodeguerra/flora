@@ -6,7 +6,6 @@ import json
 import path
 import rand
 import sqlite
-import core.json_util
 import storage.migrations
 
 /// Stored bot configuration and profile metadata.
@@ -95,6 +94,62 @@ pub struct UsageStats {
     pub message_count: int = 0
 }
 
+/// Stored approval request record.
+pub struct ApprovalRow {
+    pub id: str = ""
+    pub bot_id: str? = none
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub tool_name: str
+    pub action_summary: str
+    pub args_json: str = r"{}"
+    pub risk_tier: str = "ask"
+    pub status: str = "pending"
+    pub decision_scope: str? = none
+    pub resolved_by: str? = none
+    pub created_at: str = ""
+    pub resolved_at: str? = none
+}
+
+/// Stored scoped approval grant record.
+pub struct ApprovalGrantRow {
+    pub id: str = ""
+    pub scope_type: str
+    pub scope_id: str
+    pub tool_name: str
+    pub pattern: str? = none
+    pub granted_by: str? = none
+    pub expires_at: str? = none
+    pub created_at: str = ""
+}
+
+/// Stored immutable audit log entry.
+pub struct AuditLogRow {
+    pub id: int = 0
+    pub bot_id: str? = none
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub event_type: str
+    pub actor: str
+    pub detail_json: str = r"{}"
+    pub created_at: str = ""
+}
+
+/// Stored draft-first queue row.
+pub struct DraftRow {
+    pub id: str = ""
+    pub bot_id: str? = none
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub kind: str
+    pub title: str
+    pub body: str = ""
+    pub action_payload_json: str = r"{}"
+    pub status: str = "pending"
+    pub created_at: str = ""
+    pub resolved_at: str? = none
+}
+
 fn gen_id(prefix: str) -> str {
     let bb = BytesBuilder()
     for _ in 0..8 {
@@ -104,6 +159,10 @@ fn gen_id(prefix: str) -> str {
 }
 
 fn now_iso() -> str => datetime.to_iso(datetime.now())
+
+fn json_int(v: json.Value, key: str) -> int? => v.get(key)?.as_int()
+
+fn json_float(v: json.Value, key: str) -> float? => v.get(key)?.as_float()
 
 fn opt_str_val(v: str?) -> sqlite.Value {
     return match v {
@@ -198,6 +257,74 @@ fn row_to_model_cache(row: sqlite.Row) -> Result[ModelCacheRecord] {
             capabilities_json: row.get_str("capabilities_json")?,
             supported_endpoints_json: row.get_str("supported_endpoints_json")?,
             fetched_at: row.get_str("fetched_at")?,
+        },
+    )
+}
+
+fn row_to_approval(row: sqlite.Row) -> Result[ApprovalRow] {
+    return ok(
+        ApprovalRow {
+            id: row.get_str("id")?,
+            bot_id: row.get_opt_str("bot_id")?,
+            thread_id: row.get_opt_str("thread_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            tool_name: row.get_str("tool_name")?,
+            action_summary: row.get_str("action_summary")?,
+            args_json: row.get_str("args_json")?,
+            risk_tier: row.get_str("risk_tier")?,
+            status: row.get_str("status")?,
+            decision_scope: row.get_opt_str("decision_scope")?,
+            resolved_by: row.get_opt_str("resolved_by")?,
+            created_at: row.get_str("created_at")?,
+            resolved_at: row.get_opt_str("resolved_at")?,
+        },
+    )
+}
+
+fn row_to_approval_grant(row: sqlite.Row) -> Result[ApprovalGrantRow] {
+    return ok(
+        ApprovalGrantRow {
+            id: row.get_str("id")?,
+            scope_type: row.get_str("scope_type")?,
+            scope_id: row.get_str("scope_id")?,
+            tool_name: row.get_str("tool_name")?,
+            pattern: row.get_opt_str("pattern")?,
+            granted_by: row.get_opt_str("granted_by")?,
+            expires_at: row.get_opt_str("expires_at")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
+fn row_to_audit_log(row: sqlite.Row) -> Result[AuditLogRow] {
+    return ok(
+        AuditLogRow {
+            id: row.get_int("id")?,
+            bot_id: row.get_opt_str("bot_id")?,
+            thread_id: row.get_opt_str("thread_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            event_type: row.get_str("event_type")?,
+            actor: row.get_str("actor")?,
+            detail_json: row.get_str("detail_json")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
+fn row_to_draft(row: sqlite.Row) -> Result[DraftRow] {
+    return ok(
+        DraftRow {
+            id: row.get_str("id")?,
+            bot_id: row.get_opt_str("bot_id")?,
+            thread_id: row.get_opt_str("thread_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            kind: row.get_str("kind")?,
+            title: row.get_str("title")?,
+            body: row.get_str("body")?,
+            action_payload_json: row.get_str("action_payload_json")?,
+            status: row.get_str("status")?,
+            created_at: row.get_str("created_at")?,
+            resolved_at: row.get_opt_str("resolved_at")?,
         },
     )
 }
@@ -772,11 +899,11 @@ impl FloraDb {
                 ok(v)  => v
                 err(_) => continue
             }
-            input_tokens += json_util.get_int(parsed, "input_tokens") or 0
-            cache_read_tokens += json_util.get_int(parsed, "cache_read_tokens") or 0
-            cache_write_tokens += json_util.get_int(parsed, "cache_write_tokens") or 0
-            output_tokens += json_util.get_int(parsed, "output_tokens") or 0
-            estimated_usd += json_util.get_float(parsed, "estimated_usd") or 0.0
+            input_tokens += json_int(parsed, "input_tokens") or 0
+            cache_read_tokens += json_int(parsed, "cache_read_tokens") or 0
+            cache_write_tokens += json_int(parsed, "cache_write_tokens") or 0
+            output_tokens += json_int(parsed, "output_tokens") or 0
+            estimated_usd += json_float(parsed, "estimated_usd") or 0.0
             message_count += 1
         }
 
@@ -798,5 +925,320 @@ impl FloraDb {
                 message_count: message_count,
             },
         )
+    }
+
+    // ---- Approvals, Grants & Audit Log ----
+
+    /// Inserts a new approval request row and returns the persisted record.
+    pub fn create_approval(self, req: ApprovalRow) -> Result[ApprovalRow] {
+        let now = now_iso()
+        let id = if req.id.is_empty() { gen_id("apr") } else { req.id }
+        let created_at = if req.created_at.is_empty() { now } else { req.created_at }
+
+        let stored = ApprovalRow {
+            id: id,
+            bot_id: req.bot_id,
+            thread_id: req.thread_id,
+            room_id: req.room_id,
+            tool_name: req.tool_name,
+            action_summary: req.action_summary,
+            args_json: if req.args_json.is_empty() { r"{}" } else { req.args_json },
+            risk_tier: req.risk_tier,
+            status: req.status,
+            decision_scope: req.decision_scope,
+            resolved_by: req.resolved_by,
+            created_at: created_at,
+            resolved_at: req.resolved_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO approvals (
+                    id, bot_id, thread_id, room_id, tool_name, action_summary,
+                    args_json, risk_tier, status, decision_scope, resolved_by,
+                    created_at, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.bot_id),
+                opt_str_val(stored.thread_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.tool_name),
+                .Str(stored.action_summary),
+                .Str(stored.args_json),
+                .Str(stored.risk_tier),
+                .Str(stored.status),
+                opt_str_val(stored.decision_scope),
+                opt_str_val(stored.resolved_by),
+                .Str(stored.created_at),
+                opt_str_val(stored.resolved_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches an approval request by ID.
+    pub fn get_approval(self, approval_id: str) -> Result[ApprovalRow?] {
+        let row = self.db.query_one("SELECT * FROM approvals WHERE id = ?", [.Str(approval_id)])?
+        return match row {
+            some(r) => ok(some(row_to_approval(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists approval requests, optionally filtered by `status`.
+    pub fn list_approvals(self, status_filter: str? = none) -> Result[List[ApprovalRow]] {
+        let rows = match status_filter {
+            some(st) => self.db.query(
+                "SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC, rowid DESC",
+                [.Str(st)],
+            )?
+            none => self.db.query(
+                "SELECT * FROM approvals ORDER BY created_at DESC, rowid DESC",
+            )?
+        }
+        let out: List[ApprovalRow] = []
+        for r in rows {
+            out.push(row_to_approval(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates an approval's status, scope, resolver, and `resolved_at`. Returns `true` if found.
+    pub fn resolve_approval(
+        self,
+        approval_id: str,
+        status: str,
+        decision_scope: str?,
+        resolved_by: str?,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            """
+                UPDATE approvals
+                SET status = ?, decision_scope = ?, resolved_by = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+            [
+                .Str(status),
+                opt_str_val(decision_scope),
+                opt_str_val(resolved_by),
+                .Str(now),
+                .Str(approval_id),
+            ],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Inserts a scoped approval grant row and returns the persisted record.
+    pub fn create_approval_grant(self, grant: ApprovalGrantRow) -> Result[ApprovalGrantRow] {
+        let now = now_iso()
+        let id = if grant.id.is_empty() { gen_id("grn") } else { grant.id }
+        let created_at = if grant.created_at.is_empty() { now } else { grant.created_at }
+
+        let stored = ApprovalGrantRow {
+            id: id,
+            scope_type: grant.scope_type,
+            scope_id: grant.scope_id,
+            tool_name: grant.tool_name,
+            pattern: grant.pattern,
+            granted_by: grant.granted_by,
+            expires_at: grant.expires_at,
+            created_at: created_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO approval_grants (
+                    id, scope_type, scope_id, tool_name, pattern,
+                    granted_by, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                .Str(stored.scope_type),
+                .Str(stored.scope_id),
+                .Str(stored.tool_name),
+                opt_str_val(stored.pattern),
+                opt_str_val(stored.granted_by),
+                opt_str_val(stored.expires_at),
+                .Str(stored.created_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Lists approval grants matching `(scope_type, scope_id, tool_name)` newest first.
+    pub fn list_matching_grants(
+        self,
+        scope_type: str,
+        scope_id: str,
+        tool_name: str,
+    ) -> Result[List[ApprovalGrantRow]] {
+        let rows = self.db.query(
+            """
+                SELECT * FROM approval_grants
+                WHERE scope_type = ? AND scope_id = ? AND tool_name = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+            [.Str(scope_type), .Str(scope_id), .Str(tool_name)],
+        )?
+        let out: List[ApprovalGrantRow] = []
+        for r in rows {
+            out.push(row_to_approval_grant(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Appends an entry to the immutable `audit_log` table.
+    pub fn insert_audit_log(
+        self,
+        bot_id: str?,
+        thread_id: str?,
+        room_id: str?,
+        event_type: str,
+        actor: str,
+        detail_json: str,
+    ) -> Result[()] {
+        let now = now_iso()
+        let safe_detail = if detail_json.trim().is_empty() { r"{}" } else { detail_json }
+        self.db.execute(
+            """
+                INSERT INTO audit_log (
+                    bot_id, thread_id, room_id, event_type, actor, detail_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                opt_str_val(bot_id),
+                opt_str_val(thread_id),
+                opt_str_val(room_id),
+                .Str(event_type),
+                .Str(actor),
+                .Str(safe_detail),
+                .Str(now),
+            ],
+        )?
+        return ok(())
+    }
+
+    /// Lists recent `audit_log` rows newest first.
+    pub fn list_audit_log(self, limit: int = 100) -> Result[List[AuditLogRow]] {
+        if limit <= 0 {
+            return ok([])
+        }
+        let rows = self.db.query(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+            [.Int(limit)],
+        )?
+        let out: List[AuditLogRow] = []
+        for r in rows {
+            out.push(row_to_audit_log(r)?)
+        }
+        return ok(out)
+    }
+
+    // ---- Drafts Queue ----
+
+    /// Inserts a new draft row and returns the persisted record.
+    pub fn create_draft(self, draft: DraftRow) -> Result[DraftRow] {
+        let now = now_iso()
+        let id = if draft.id.is_empty() { gen_id("dft") } else { draft.id }
+        let created_at = if draft.created_at.is_empty() { now } else { draft.created_at }
+
+        let stored = DraftRow {
+            id: id,
+            bot_id: draft.bot_id,
+            thread_id: draft.thread_id,
+            room_id: draft.room_id,
+            kind: draft.kind,
+            title: draft.title,
+            body: draft.body,
+            action_payload_json: if draft.action_payload_json.trim().is_empty() {
+                r"{}"
+            } else {
+                draft.action_payload_json
+            },
+            status: draft.status,
+            created_at: created_at,
+            resolved_at: draft.resolved_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO drafts (
+                    id, bot_id, thread_id, room_id, kind, title, body,
+                    action_payload_json, status, created_at, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.bot_id),
+                opt_str_val(stored.thread_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.kind),
+                .Str(stored.title),
+                .Str(stored.body),
+                .Str(stored.action_payload_json),
+                .Str(stored.status),
+                .Str(stored.created_at),
+                opt_str_val(stored.resolved_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a draft row by ID.
+    pub fn get_draft(self, draft_id: str) -> Result[DraftRow?] {
+        let row = self.db.query_one("SELECT * FROM drafts WHERE id = ?", [.Str(draft_id)])?
+        return match row {
+            some(r) => ok(some(row_to_draft(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists draft rows, optionally filtered by `status`.
+    pub fn list_drafts(self, status_filter: str? = none) -> Result[List[DraftRow]] {
+        let rows = match status_filter {
+            some(st) => self.db.query(
+                "SELECT * FROM drafts WHERE status = ? ORDER BY created_at DESC, rowid DESC",
+                [.Str(st)],
+            )?
+            none => self.db.query("SELECT * FROM drafts ORDER BY created_at DESC, rowid DESC")?
+        }
+        let out: List[DraftRow] = []
+        for r in rows {
+            out.push(row_to_draft(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates editable fields on an existing draft row.
+    pub fn update_draft(
+        self,
+        draft_id: str,
+        title: str,
+        body: str,
+        action_payload_json: str,
+    ) -> Result[bool] {
+        let changed = self.db.execute(
+            """
+                UPDATE drafts
+                SET title = ?, body = ?, action_payload_json = ?
+                WHERE id = ?
+                """,
+            [.Str(title), .Str(body), .Str(action_payload_json), .Str(draft_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Transitions a draft row to a terminal status (`executed` or `discarded`).
+    pub fn resolve_draft(self, draft_id: str, status: str) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE drafts SET status = ?, resolved_at = ? WHERE id = ?",
+            [.Str(status), .Str(now), .Str(draft_id)],
+        )?
+        return ok(changed > 0)
     }
 }

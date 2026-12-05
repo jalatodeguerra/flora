@@ -1,0 +1,107 @@
+/// Unified tool context, output envelope, tool specification metadata, and JSON Schema helpers.
+import json
+import core.approvals
+import core.drafts
+import core.json_util
+import providers.provider
+import storage.db
+
+/// Runtime execution context passed to every tool invocation.
+pub struct ToolContext {
+    pub home: str
+    pub bot_id: str
+    pub bot_name: str
+    pub profile_dir: str
+    pub workspace_dir: str
+    pub thread_id: str
+    pub room_id: str? = none
+    pub db: db.FloraDb
+    pub drafts: drafts.DraftStore
+    pub rules: approvals.PolicyRules
+}
+
+/// Normalized output returned by executing a tool.
+pub struct ToolOutput {
+    pub content: str
+    pub is_error: bool = false
+    pub marks_tainted: bool = false
+    pub handoff_requested: str? = none
+}
+
+/// Tool definition paired with risk classification and policy argument pointers.
+pub struct ToolSpec {
+    pub def: provider.ToolDef
+    pub risk_level: str
+    pub target_path_arg: str? = none
+    pub command_arg: str? = none
+}
+
+/// Convenience helper for a successful tool result.
+pub fn ok_out(content: str) -> ToolOutput => ToolOutput { content: content }
+
+/// Convenience helper for an error tool result.
+pub fn err_out(message: str) -> ToolOutput => ToolOutput { content: message, is_error: true }
+
+/// Builds a JSON Schema string property definition.
+pub fn str_prop(description: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "string")
+    b.set_str("description", description)
+    return b.build()
+}
+
+/// Builds a JSON Schema integer property definition.
+pub fn int_prop(description: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "integer")
+    b.set_str("description", description)
+    return b.build()
+}
+
+/// Builds a JSON Schema number property definition.
+pub fn float_prop(description: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "number")
+    b.set_str("description", description)
+    return b.build()
+}
+
+/// Builds a JSON Schema boolean property definition.
+pub fn bool_prop(description: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "boolean")
+    b.set_str("description", description)
+    return b.build()
+}
+
+/// Builds a JSON Schema object property definition.
+pub fn obj_prop(description: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "object")
+    b.set_str("description", description)
+    return b.build()
+}
+
+/// Builds a deterministic sorted-key JSON Schema object definition.
+pub fn object_schema(props: Map[str, json.Value], required: List[str]) -> json.Value {
+    let props_b = json_util.obj()
+    let keys = props.keys()
+    keys.sort()
+    for k in keys {
+        if let some(v) = props.get(k) {
+            props_b.set_val(k, v)
+        }
+    }
+
+    let req_vals: List[json.Value] = []
+    for r in required {
+        req_vals.push(json.Value.str(r))
+    }
+
+    let root = json_util.obj()
+    root.set_str("type", "object")
+    root.set_val("properties", props_b.build())
+    root.set_list("required", req_vals)
+    root.set_bool("additionalProperties", false)
+    return root.build()
+}

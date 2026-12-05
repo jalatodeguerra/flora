@@ -1,0 +1,560 @@
+/// Interactive streaming chat REPL, slash command parser/handlers, and live SSE turn renderer.
+import io
+import json
+import core.json_util
+import cli.client
+import cli.format
+
+/// Parsed slash command from an interactive REPL line (e.g. `/model @fast`).
+pub struct SlashCommand {
+    pub name: str
+    pub args: List[str]
+    pub raw_args: str
+}
+
+/// Mutable session state for the interactive REPL.
+pub class ReplState {
+    pub bot_name: str
+    pub thread_id: str?
+    pub model_override: str?
+}
+
+impl ReplState {
+    /// Creates a new `ReplState`.
+    pub fn new(
+        bot_name: str,
+        thread_id: str? = none,
+        model_override: str? = none,
+    ) -> ReplState {
+        return ReplState {
+            bot_name: bot_name,
+            thread_id: thread_id,
+            model_override: model_override,
+        }
+    }
+}
+
+/// Result of dispatching a REPL slash command.
+pub enum ReplOutcome {
+    Continue
+    Exit
+}
+
+/// Parses a line starting with `/` into a `SlashCommand`, or `none` for normal prompts.
+pub fn parse_slash_command(line: str) -> SlashCommand? {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("/") {
+        return none
+    }
+    let body = trimmed[1..trimmed.len()].trim()
+    if body.is_empty() {
+        return some(SlashCommand { name: "help", args: [], raw_args: "" })
+    }
+
+    let mut name = ""
+    let mut raw_args = ""
+    match body.split_once(" ") {
+        some((head, rest)) => {
+            name = head.trim().to_lower()
+            raw_args = rest.trim()
+        }
+        none => {
+            name = body.to_lower()
+        }
+    }
+
+    let args: List[str] = []
+    if !raw_args.is_empty() {
+        for part in raw_args.split(" ") {
+            let pt = part.trim()
+            if !pt.is_empty() {
+                args.push(pt)
+            }
+        }
+    }
+    return some(SlashCommand { name: name, args: args, raw_args: raw_args })
+}
+
+/// Returns the formatted REPL `/help` text.
+pub fn slash_help_text() -> str {
+    return """Slash commands:
+  /help                      Show this help message
+  /exit, /quit               Exit the interactive chat
+  /new                       Start a new conversation thread for the active bot
+  /threads                   List threads for the active bot
+  /model [provider/id|@alias] Show active model or update thread model override
+  /bot <name>                Switch to another bot
+  /skills                    List skills installed for the active bot
+  /recall <query>            Search cross-session history (FTS5)
+  /usage                     Show token and prompt-cache hit telemetry for the active bot
+  /approve <id> [once|thread|bot] Approve a pending tool action
+  /deny <id>                 Deny a pending tool action
+  /cancel                    Cancel the active turn on the current thread"""
+}
+
+/// Pure, testable slash-command handler that routes commands against `c` and mutates `state`,
+/// emitting output lines through `emit`.
+pub fn handle_slash_command(
+    c: client.FloraClient,
+    state: ReplState,
+    cmd: SlashCommand,
+    emit: fn(str),
+) -> Result[ReplOutcome] {
+    match cmd.name {
+        "help" | "h" | "?" => {
+            emit(slash_help_text())
+            return ok(.Continue)
+        }
+        "exit" | "quit" | "q" => {
+            return ok(.Exit)
+        }
+        "new" => {
+            let created = c.create_thread(state.bot_name, "", state.model_override)?
+            let tid = json_util.get_str(created, "id") or ""
+            state.thread_id = if tid.is_empty() { none } else { some(tid) }
+            emit(format.green("Started new thread: {tid}"))
+            return ok(.Continue)
+        }
+        "threads" => {
+            let threads = c.list_threads(state.bot_name)?
+            if threads.is_empty() {
+                emit("No threads yet for '{state.bot_name}'.")
+                return ok(.Continue)
+            }
+            let rows: List[List[str]] = []
+            for t in threads {
+                let tid = json_util.get_str(t, "id") or ""
+                let mark = match state.thread_id {
+                    some(cur) => if cur == tid { "*" } else { "" }
+                    none      => ""
+                }
+                let status = json_util.get_str(t, "status") or "idle"
+                let model = json_util.get_str(t, "model_override") or "(default)"
+                let title = format.truncate(json_util.get_str(t, "title") or "", 40)
+                rows.push([mark, tid, status, model, title])
+            }
+            emit(format.render_table(["CUR", "ID", "STATUS", "MODEL", "TITLE"], rows))
+            return ok(.Continue)
+        }
+        "model" => {
+            if cmd.args.is_empty() {
+                let bot = c.get_bot(state.bot_name)?
+                let base_model = json_util.get_str(bot, "model") or ""
+                let ov_str = state.model_override or "(none)"
+                emit("Bot model: {base_model} | Thread override: {ov_str}")
+                return ok(.Continue)
+            }
+            let raw_spec = cmd.args[0].trim()
+            let next_override: str? = if raw_spec == "default"
+                || raw_spec == "clear"
+                || raw_spec == "none" {
+                none
+            } else {
+                some(raw_spec)
+            }
+            state.model_override = next_override
+            if let some(tid) = state.thread_id {
+                let updated = c.set_thread_model(tid, next_override)?
+                let resolved = json_util.get_str(updated, "model_override") or "(bot default)"
+                state.model_override = json_util.get_str(updated, "model_override")
+                emit(format.green("Thread {tid} model override -> {resolved}"))
+            } else {
+                let label = next_override or "(bot default)"
+                emit(format.green("Next thread model override -> {label}"))
+            }
+            return ok(.Continue)
+        }
+        "bot" => {
+            if cmd.args.is_empty() {
+                return err(error("usage: /bot <name>"))
+            }
+            let target = cmd.args[0].trim()
+            let bot = c.get_bot(target)?
+            let resolved_name = json_util.get_str(bot, "name") or target
+            let model = json_util.get_str(bot, "model") or ""
+            state.bot_name = resolved_name
+            state.thread_id = none
+            state.model_override = none
+            emit(format.green("Switched to bot '{resolved_name}' ({model})"))
+            return ok(.Continue)
+        }
+        "skills" => {
+            let skills = c.list_bot_skills(state.bot_name)?
+            if skills.is_empty() {
+                emit("No skills found for '{state.bot_name}'.")
+                return ok(.Continue)
+            }
+            let rows: List[List[str]] = []
+            for sk in skills {
+                rows.push(
+                    [
+                        json_util.get_str(sk, "name") or "",
+                        format.truncate(json_util.get_str(sk, "description") or "", 60),
+                        json_util.get_str(sk, "path") or "",
+                    ],
+                )
+            }
+            emit(format.render_table(["SKILL", "DESCRIPTION", "PATH"], rows))
+            return ok(.Continue)
+        }
+        "recall" => {
+            let q = cmd.raw_args.trim()
+            if q.is_empty() {
+                return err(error("usage: /recall <query>"))
+            }
+            let hits = c.recall_bot(state.bot_name, q, 10)?
+            if hits.is_empty() {
+                emit("No recall matches for '{q}'.")
+                return ok(.Continue)
+            }
+            let rows: List[List[str]] = []
+            for h in hits {
+                let msg = h.get("message") or h
+                let role = json_util.get_str(msg, "role") or ""
+                let content = format.truncate(
+                    (json_util.get_str(msg, "content") or "").replace("\n", " "),
+                    72,
+                )
+                let ts = json_util.get_str(msg, "created_at") or ""
+                rows.push([role, content, ts])
+            }
+            emit(format.render_table(["ROLE", "SNIPPET", "CREATED"], rows))
+            return ok(.Continue)
+        }
+        "usage" => {
+            let stats = c.stats(some(state.bot_name))?
+            let msg_count = json_util.get_int(stats, "message_count") or 0
+            emit("{format.format_usage_line(stats)} | messages={msg_count}")
+            return ok(.Continue)
+        }
+        "approve" => {
+            if cmd.args.is_empty() {
+                return err(error("usage: /approve <id> [once|thread|bot]"))
+            }
+            let aid = cmd.args[0].trim()
+            let scope = if cmd.args.len() >= 2 { cmd.args[1].trim().to_lower() } else { "once" }
+            if scope != "once" && scope != "thread" && scope != "bot" {
+                return err(error("invalid approval scope '{scope}' (expected once|thread|bot)"))
+            }
+            let _ = c.resolve_approval(aid, true, scope, none)?
+            emit(format.green("Approved {aid} (scope: {scope})"))
+            return ok(.Continue)
+        }
+        "deny" => {
+            if cmd.args.is_empty() {
+                return err(error("usage: /deny <id>"))
+            }
+            let aid = cmd.args[0].trim()
+            let _ = c.resolve_approval(aid, false, "once", none)?
+            emit(format.yellow("Denied {aid}"))
+            return ok(.Continue)
+        }
+        "cancel" => {
+            match state.thread_id {
+                some(tid) => {
+                    let _ = c.cancel_thread(tid)?
+                    emit(format.yellow("Cancelled turn on thread {tid}"))
+                }
+                none => emit("No active thread to cancel.")
+            }
+            return ok(.Continue)
+        }
+        _ => {
+            emit("Unknown command '/{cmd.name}'. Type /help for available commands.")
+            return ok(.Continue)
+        }
+    }
+}
+
+class StreamRenderState {
+    in_text: bool = false
+    in_reasoning: bool = false
+    saw_error: bool = false
+    thread_id: str
+}
+
+fn flush_stream_line(st: StreamRenderState) {
+    if st.in_text || st.in_reasoning {
+        io.write("\n")
+        st.in_text = false
+        st.in_reasoning = false
+    }
+}
+
+fn extract_delta_text(data: json.Value) -> str {
+    return json_util.get_str(data, "text")
+        or (
+            json_util.get_str(data, "delta")
+                or (
+                    json_util.get_str(data, "content")
+                        or (json_util.get_str(data, "reasoning") or "")
+                )
+        )
+}
+
+fn handle_inline_approval(c: client.FloraClient, aid: str) {
+    io.write(format.yellow("Approve '{aid}'? [y=once / t=thread / b=bot / n=deny / Enter=skip]: "))
+    match io.read_line() {
+        ok(some(ans)) => {
+            let ch = ans.trim().to_lower()
+            if ch == "y" || ch == "yes" || ch == "once" {
+                match c.resolve_approval(aid, true, "once", none) {
+                    ok(_)  => print(format.green("Approved {aid} (once)."))
+                    err(e) => print(format.red("error resolving approval: {e.message()}"))
+                }
+            } else if ch == "t" || ch == "thread" {
+                match c.resolve_approval(aid, true, "thread", none) {
+                    ok(_)  => print(format.green("Approved {aid} (thread)."))
+                    err(e) => print(format.red("error resolving approval: {e.message()}"))
+                }
+            } else if ch == "b" || ch == "bot" {
+                match c.resolve_approval(aid, true, "bot", none) {
+                    ok(_)  => print(format.green("Approved {aid} (bot)."))
+                    err(e) => print(format.red("error resolving approval: {e.message()}"))
+                }
+            } else if ch == "n" || ch == "no" || ch == "deny" {
+                match c.resolve_approval(aid, false, "once", none) {
+                    ok(_)  => print(format.yellow("Denied {aid}."))
+                    err(e) => print(format.red("error resolving approval: {e.message()}"))
+                }
+            } else {
+                print(format.dim("Left pending. Use '/approve {aid}' or 'flora approve {aid}'."))
+            }
+        }
+        _ => {
+            print(format.dim("Pending approval {aid}. Run: flora approve {aid}"))
+        }
+    }
+}
+
+/// Renders a single SSE event from `/v1/threads/:id/stream` to stdout.
+fn render_sse_event(
+    c: client.FloraClient,
+    st: StreamRenderState,
+    ev_name: str,
+    data: json.Value,
+    interactive: bool,
+) {
+    match ev_name {
+        "ready" => {}
+        "reasoning_delta" => {
+            let txt = extract_delta_text(data)
+            if !txt.is_empty() {
+                if st.in_text {
+                    io.write("\n")
+                    st.in_text = false
+                }
+                if !st.in_reasoning {
+                    io.write(format.dim("[thinking] "))
+                    st.in_reasoning = true
+                }
+                io.write(format.dim(txt))
+            }
+        }
+        "text_delta" => {
+            let txt = extract_delta_text(data)
+            if !txt.is_empty() {
+                if st.in_reasoning {
+                    io.write("\n")
+                    st.in_reasoning = false
+                }
+                io.write(txt)
+                st.in_text = true
+            }
+        }
+        "tool_call" => {
+            flush_stream_line(st)
+            let name = json_util.get_str(data, "name")
+                or (json_util.get_str(data, "tool_name") or "tool")
+            let args_s = match json_util.get_str(data, "arguments_json") {
+                some(s) => s
+                none => match json_util.get_str(data, "arguments") {
+                    some(s2) => s2
+                    none => match data.get("args") {
+                        some(v) => json_util.stable_encode(v)
+                        none    => ""
+                    }
+                }
+            }
+            let preview = format.truncate(args_s.replace("\n", " "), 120)
+            print(format.cyan("[tool] {name}({preview})"))
+        }
+        "tool_result" => {
+            flush_stream_line(st)
+            let name = json_util.get_str(data, "name")
+                or (json_util.get_str(data, "tool_name") or "tool")
+            let out_s = json_util.get_str(data, "output")
+                or (
+                    json_util.get_str(data, "result")
+                        or (
+                            json_util.get_str(data, "content")
+                                or (json_util.get_str(data, "summary") or "")
+                        )
+                )
+            let preview = format.truncate(out_s.replace("\n", " "), 160)
+            print(format.dim("[tool result] {name}: {preview}"))
+        }
+        "approval_required" => {
+            flush_stream_line(st)
+            let aid = json_util.get_str(data, "approval_id")
+                or (json_util.get_str(data, "id") or "unknown")
+            let tool = json_util.get_str(data, "tool_name")
+                or (json_util.get_str(data, "tool") or "action")
+            let summary = json_util.get_str(data, "summary")
+                or (json_util.get_str(data, "action_summary") or "")
+            print(format.yellow("[APPROVAL REQUIRED] id={aid} tool={tool}: {summary}"))
+            if interactive && aid != "unknown" {
+                handle_inline_approval(c, aid)
+            }
+        }
+        "handoff_required" => {
+            flush_stream_line(st)
+            let note = json_util.get_str(data, "note")
+                or (
+                    json_util.get_str(data, "handoff_note")
+                        or (json_util.get_str(data, "reason") or "Manual intervention required.")
+                )
+            let tid = json_util.get_str(data, "thread_id") or st.thread_id
+            print(format.yellow("[HANDOFF REQUIRED] {note}"))
+            print(format.dim("Resume when ready: flora resume {tid}"))
+        }
+        "done" => {
+            flush_stream_line(st)
+            if let some(u) = data.get("usage") {
+                if u.kind() == "map" {
+                    print("{format.dim("[usage]")} {format.format_usage_line(u)}")
+                }
+            } else if json_util.get_int(data, "input_tokens").is_some()
+                || json_util.get_int(data, "output_tokens").is_some() {
+                print("{format.dim("[usage]")} {format.format_usage_line(data)}")
+            }
+        }
+        "error" => {
+            flush_stream_line(st)
+            st.saw_error = true
+            let msg = json_util.get_str(data, "message")
+                or (json_util.get_str(data, "error") or json_util.stable_encode(data))
+            print(format.red("[error] {msg}"))
+        }
+        _ => {}
+    }
+}
+
+/// Sends `content` on `thread_id` and renders the streaming SSE turn output.
+/// Returns `ok(true)` if an SSE `error` event was received, `ok(false)` otherwise.
+pub fn stream_turn_and_render(
+    c: client.FloraClient,
+    thread_id: str,
+    content: str,
+    model_override: str?,
+    interactive: bool,
+) -> Result[bool] {
+    let st = StreamRenderState { thread_id: thread_id }
+    c.send_and_stream(
+        thread_id,
+        content,
+        model_override,
+        fn(ev_name, data) {
+            render_sse_event(c, st, ev_name, data, interactive)
+        },
+    )?
+    flush_stream_line(st)
+    return ok(st.saw_error)
+}
+
+/// Runs the interactive streaming chat REPL for `bot_name`.
+pub fn run_chat_repl(
+    c: client.FloraClient,
+    bot_name: str,
+    initial_thread_id: str? = none,
+    initial_model: str? = none,
+) -> Result[()] {
+    let bot = c.get_bot(bot_name)?
+    let resolved_name = json_util.get_str(bot, "name") or bot_name
+    let bot_model = json_util.get_str(bot, "model") or ""
+
+    let clean_model: str? = match initial_model {
+        some(m) => {
+            let t = m.trim()
+            if t.is_empty() { none } else { some(t) }
+        }
+        none => none
+    }
+    let clean_thread: str? = match initial_thread_id {
+        some(t) => {
+            let tt = t.trim()
+            if tt.is_empty() { none } else { some(tt) }
+        }
+        none => none
+    }
+
+    if let (some(tid), some(_)) = (clean_thread, clean_model) {
+        let _ = c.set_thread_model(tid, clean_model)?
+    }
+
+    let state = ReplState.new(resolved_name, clean_thread, clean_model)
+    print(format.bold("Flora chat: {state.bot_name} ({bot_model})"))
+    if let some(tid) = state.thread_id {
+        print(format.dim("Thread: {tid}"))
+    }
+    print(format.dim("Type /help for commands, /exit to quit."))
+
+    while true {
+        io.write(format.cyan("{state.bot_name}> "))
+        match io.read_line()? {
+            none => {
+                print("")
+                break
+            }
+            some(line) => {
+                let trimmed = line.trim()
+                if trimmed.is_empty() {
+                    continue
+                }
+                if let some(cmd) = parse_slash_command(trimmed) {
+                    match handle_slash_command(c, state, cmd, fn(s) { print(s) }) {
+                        ok(ReplOutcome.Exit)     => break
+                        ok(ReplOutcome.Continue) => continue
+                        err(e)                   => print(format.red("error: {e.message()}"))
+                    }
+                    continue
+                }
+
+                let tid = match state.thread_id {
+                    some(existing) => existing
+                    none => {
+                        let created = match c.create_thread(
+                            state.bot_name,
+                            "",
+                            state.model_override,
+                        ) {
+                            ok(t) => t
+                            err(e) => {
+                                print(format.red("error creating thread: {e.message()}"))
+                                continue
+                            }
+                        }
+                        let new_id = json_util.get_str(created, "id") or ""
+                        if new_id.is_empty() {
+                            print(format.red("error: daemon returned empty thread id"))
+                            continue
+                        }
+                        state.thread_id = some(new_id)
+                        new_id
+                    }
+                }
+
+                if let err(e) = stream_turn_and_render(
+                    c,
+                    tid,
+                    trimmed,
+                    state.model_override,
+                    true,
+                ) {
+                    print(format.red("error: {e.message()}"))
+                }
+            }
+        }
+    }
+    return ok(())
+}
