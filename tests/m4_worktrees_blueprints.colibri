@@ -1,0 +1,728 @@
+/// Milestone 4 tests for git worktree isolation, TOML room blueprints,
+/// room-scoped bulk model switching, smart standups, daemon HTTP routes, and CLI commands.
+import fs
+import http
+import httpd
+import json
+import os
+import path
+import process
+import str
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import cli.app
+import daemon.context
+import daemon.runtime
+import daemon.server
+import orchestrator.blackboard
+import orchestrator.blueprints
+import orchestrator.standup
+import orchestrator.worktrees
+import storage.db
+
+fn run_git(repo_dir: str, args: List[str]) -> process.Output {
+    let full_args: List[str] = ["-C", repo_dir]
+    for a in args {
+        full_args.push(a)
+    }
+    let out = process
+        .run_with(
+            "git",
+            full_args,
+            process.Options {
+                cwd: none,
+                env: {"GIT_TERMINAL_PROMPT": "0"},
+                input: none,
+                group: false,
+            },
+        )
+        .expect("run git")
+    if out.status != 0 {
+        panic("git {full_args.join(" ")} failed ({out.status}): {out.stderr} {out.stdout}")
+    }
+    return out
+}
+
+fn init_temp_git_repo(tmp: str, name: str = "repo") -> str {
+    let repo_dir = path.join(tmp, name)
+    fs.create_dir(repo_dir).expect("create repo dir")
+    run_git(repo_dir, ["init"])
+    run_git(repo_dir, ["config", "user.email", "flora-test@example.com"])
+    run_git(repo_dir, ["config", "user.name", "Flora Test"])
+    fs.write(path.join(repo_dir, "README.md"), "# Flora Test Repo\nv1\n").expect("write readme")
+    run_git(repo_dir, ["add", "README.md"])
+    run_git(repo_dir, ["commit", "-m", "initial commit"])
+    return repo_dir
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+// ---- Test 1: Git Worktree Isolation ----
+
+test "M4 worktrees: real git repo provision, isolated edit, diff, remove, and re-attach" {
+    let tmp = fs.make_temp_dir("flora_m4_wt_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let home = path.join(tmp, "home")
+    memory.ensure_home_files(home).expect("home files")
+    let repo_dir = init_temp_git_repo(tmp, "payments-repo")
+    let fdb = db.FloraDb.open(path.join(home, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+
+    let grp = fdb
+        .create_room_group(
+            db.RoomGroupRecord {
+                name: "payments",
+                description: "Payments",
+                repo_path: some(repo_dir),
+            },
+        )
+        .expect("create group")
+
+    let bot = fdb
+        .create_bot(
+            db.BotRecord {
+                name: "payments-api-dev",
+                display_name: "API Dev",
+                role: "implementer",
+                provider_id: "opencode-go",
+                model: "opencode-go/deepseek-v4.1-flash",
+            },
+        )
+        .expect("create bot")
+
+    let room = fdb
+        .create_room(
+            db.RoomRecord {
+                group_id: some(grp.id),
+                name: "backend",
+                lead_bot_id: some(bot.id),
+            },
+        )
+        .expect("create room")
+
+    let tsk = fdb
+        .create_task(
+            db.TaskRecord {
+                group_id: grp.id,
+                room_id: some(room.id),
+                title: "Add webhook endpoint",
+                assignee_bot_id: some(bot.id),
+            },
+        )
+        .expect("create task")
+
+    // Provision isolated worktree
+    let wt = worktrees.provision_task_worktree(home, fdb, tsk.id).expect("provision worktree")
+    assert_eq(wt.task_id, tsk.id)
+    assert_eq(wt.branch, "flora/backend/{tsk.id}")
+    assert(wt.path.contains("/worktrees/payments/payments-api-dev-{tsk.id}"))
+    assert(fs.is_dir(wt.path))
+    assert(fs.is_file(path.join(wt.path, "README.md")))
+
+    let stored_task = fdb.get_task(tsk.id).expect("get task").expect("task exists")
+    assert_eq(stored_task.git_branch, some(wt.branch))
+    assert_eq(stored_task.worktree_path, some(wt.path))
+
+    // Edit file inside worktree without touching main repo working tree
+    fs
+        .write(path.join(wt.path, "README.md"), "# Flora Test Repo\nv2-in-worktree\n")
+        .expect("edit wt readme")
+    fs
+        .write(path.join(wt.path, "handler.colibri"), "pub fn handle() {{}}\n")
+        .expect("write untracked file")
+
+    let main_readme = fs.read(path.join(repo_dir, "README.md")).expect("read main readme")
+    assert(!main_readme.contains("v2-in-worktree"))
+    assert(!fs.exists(path.join(repo_dir, "handler.colibri")))
+
+    // Inspect diff
+    let diff = worktrees.task_worktree_diff(fdb, tsk.id).expect("task diff")
+    assert(diff.contains("README.md"))
+    assert(diff.contains("handler.colibri"))
+    assert(diff.contains("v2-in-worktree"))
+
+    // Remove worktree and confirm cleanup + cleared worktree_path
+    worktrees.remove_task_worktree(fdb, tsk.id).expect("remove worktree")
+    assert(!fs.exists(wt.path))
+    let after_rm = fdb.get_task(tsk.id).expect("get task after rm").expect("task exists")
+    assert_eq(after_rm.worktree_path, none)
+    assert_eq(after_rm.git_branch, some(wt.branch))
+
+    // Re-provisioning attaches existing branch cleanly
+    let wt2 = worktrees.provision_task_worktree(home, fdb, tsk.id).expect("re-provision worktree")
+    assert_eq(wt2.branch, wt.branch)
+    assert(fs.is_dir(wt2.path))
+    worktrees.remove_task_worktree(fdb, tsk.id).expect("cleanup re-provisioned wt")
+
+    // Group without repo_path fails cleanly
+    let no_repo_grp = fdb
+        .create_room_group(db.RoomGroupRecord { name: "norepo" })
+        .expect("create no-repo grp")
+    let bad_task = fdb
+        .create_task(db.TaskRecord { group_id: no_repo_grp.id, title: "No repo" })
+        .expect("create bad task")
+    assert(worktrees.provision_task_worktree(home, fdb, bad_task.id).is_err())
+}
+
+// ---- Test 2: Built-in TOML Room Blueprints & Role-Tiered Bots ----
+
+test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, role tiers, locked blackboard, multi-group isolation" {
+    let tmp = fs.make_temp_dir("flora_m4_bp_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    memory.ensure_home_files(tmp).expect("home files")
+    let cfg = config.FloraConfig.default()
+    cfg.role_models["reviewer"] = "openrouter/anthropic/claude-sonnet-4.5"
+    cfg.role_models["implementer"] = "opencode-go/deepseek-v4.1-flash"
+    cfg.role_models["tester"] = "deepseek/deepseek-chat"
+
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new()
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let bb = blackboard.BlackboardManager.new(tmp, fdb, bus)
+
+    let _chief = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+
+    let available = blueprints.list_available_blueprints(tmp).expect("list blueprints")
+    assert(available.contains("fullstack-squad"))
+    assert(available.contains("research-desk"))
+    assert(available.contains("security-audit"))
+
+    let report = blueprints
+        .spawn_group_from_blueprint(
+            tmp,
+            cfg,
+            fdb,
+            bus,
+            bb,
+            "payments",
+            "fullstack-squad",
+            some("/tmp/payments-repo"),
+        )
+        .expect("spawn fullstack-squad")
+
+    assert_eq(report.group.name, "payments")
+    assert_eq(report.group.blueprint, some("fullstack-squad"))
+    assert_eq(report.group.repo_path, some("/tmp/payments-repo"))
+
+    // Verify rooms: #coord, #backend, #frontend, #qa
+    let room_names: List[str] = []
+    for r in report.rooms {
+        room_names.push(r.name)
+    }
+    assert_eq(room_names.len(), 4)
+    assert(room_names.contains("coord"))
+    assert(room_names.contains("backend"))
+    assert(room_names.contains("frontend"))
+    assert(room_names.contains("qa"))
+
+    // Verify role-tiered models and toolsets + SOUL.md/MEMORY.md profiles
+    let api_dev = fdb.get_bot_by_name("payments-api-dev").expect("q api").expect("api-dev exists")
+    assert_eq(api_dev.role, "implementer")
+    assert_eq(api_dev.model, "opencode-go/deepseek-v4.1-flash")
+    assert_eq(api_dev.toolset, "coding")
+    assert(fs.is_file(path.join(api_dev.profile_dir, "SOUL.md")))
+    assert(fs.is_file(path.join(api_dev.profile_dir, "MEMORY.md")))
+
+    let be_rev = fdb
+        .get_bot_by_name("payments-be-reviewer")
+        .expect("q rev")
+        .expect("be-reviewer exists")
+    assert_eq(be_rev.role, "reviewer")
+    assert_eq(be_rev.model, "openrouter/anthropic/claude-sonnet-4.5")
+    assert_eq(be_rev.toolset, "readonly")
+
+    let qa_bot = fdb.get_bot_by_name("payments-qa-bot").expect("q qa").expect("qa-bot exists")
+    assert_eq(qa_bot.role, "tester")
+    assert_eq(qa_bot.model, "deepseek/deepseek-chat")
+    assert_eq(qa_bot.toolset, "coding")
+
+    // Verify chief was reused rather than duplicated
+    assert(report.bots_reused.any(fn(b) => b.name == "chief"))
+
+    // Verify initial Blackboard docs & lock enforcement on API_CONTRACT.md
+    let docs = bb.list_docs(report.group.id).expect("list docs")
+    assert_eq(docs.len(), 2)
+    let contract_rec = fdb
+        .get_blackboard_doc(report.group.id, "API_CONTRACT.md")
+        .expect("get contract")
+        .expect("contract exists")
+    assert(contract_rec.locked)
+    assert(
+        bb
+            .write_doc(report.group.id, "API_CONTRACT.md", "tamper", "payments-api-dev", true)
+            .is_err(),
+    )
+    assert(
+        bb
+            .write_doc(
+                report.group.id,
+                "PROJECT.md",
+                "# Updated by bot\n",
+                "payments-api-dev",
+                true,
+            )
+            .is_ok(),
+    )
+
+    // Verify group_spawned event was published on EventBus
+    let mut saw_spawned = false
+    while let some(ev) = ev_ch.try_recv() {
+        if ev.event_type == "group_spawned" {
+            saw_spawned = true
+            let p = json.parse(ev.payload_json).expect("parse event")
+            assert_eq(json_util.get_str(p, "group_name"), some("payments"))
+            assert_eq(json_util.get_str(p, "blueprint"), some("fullstack-squad"))
+        }
+    }
+    assert(saw_spawned)
+
+    // Spawning a second group with the same blueprint does NOT collide on unique bot slugs
+    let report2 = blueprints
+        .spawn_group_from_blueprint(tmp, cfg, fdb, bus, bb, "billing", "fullstack-squad", none)
+        .expect("spawn second group")
+    assert_eq(report2.group.name, "billing")
+    assert(fdb.get_bot_by_name("billing-api-dev").expect("q billing").is_some())
+
+    // Built-in security-audit blueprint locks THREAT_MODEL.md
+    let sec_rep = blueprints
+        .spawn_group_from_blueprint(tmp, cfg, fdb, bus, bb, "secops", "security-audit", none)
+        .expect("spawn security-audit")
+    let threat = fdb
+        .get_blackboard_doc(sec_rep.group.id, "THREAT_MODEL.md")
+        .expect("get threat")
+        .expect("threat doc")
+    assert(threat.locked)
+
+    bus.close_all()
+}
+
+// ---- Test 3: Custom TOML Blueprint from <home>/blueprints/custom.toml ----
+
+test "M4 blueprints: custom TOML blueprint loaded from <home>/blueprints/custom.toml" {
+    let tmp = fs.make_temp_dir("flora_m4_custom_bp_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    memory.ensure_home_files(tmp).expect("home files")
+    let bp_dir = path.join(tmp, "blueprints")
+    fs.create_dir(bp_dir).expect("create blueprints dir")
+    fs
+        .write(
+            path.join(bp_dir, "custom.toml"),
+            """
+name = "custom"
+description = "Custom data pipeline squad"
+
+[[rooms]]
+name = "coord"
+purpose = "Pipeline coordination"
+lead = "chief"
+
+[[rooms.members]]
+bot = "chief"
+role = "coordinator"
+is_coordinator = true
+
+[[rooms]]
+name = "etl"
+purpose = "Ingestion and transformations"
+lead = "data-eng"
+max_hops = 8
+
+[[rooms.members]]
+bot = "data-eng"
+role = "implementer"
+
+[[rooms.members]]
+bot = "data-researcher"
+role = "researcher"
+
+[[blackboard]]
+name = "SCHEMA.md"
+locked = true
+content = "# Canonical Warehouse Schema\\n"
+""",
+        )
+        .expect("write custom.toml")
+
+    let available = blueprints.list_available_blueprints(tmp).expect("list blueprints")
+    assert(available.contains("custom"))
+
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new()
+    let bb = blackboard.BlackboardManager.new(tmp, fdb, bus)
+
+    let rep = blueprints
+        .spawn_group_from_blueprint(tmp, cfg, fdb, bus, bb, "warehouse", "custom", none)
+        .expect("spawn custom")
+
+    assert_eq(rep.blueprint, "custom")
+    assert_eq(rep.rooms.len(), 2)
+    assert(rep.rooms.any(fn(r) => r.name == "etl" && r.max_hops == 8))
+
+    let eng = fdb.get_bot_by_name("warehouse-data-eng").expect("q eng").expect("eng exists")
+    assert_eq(eng.toolset, "coding")
+    let res = fdb.get_bot_by_name("warehouse-data-researcher").expect("q res").expect("res exists")
+    assert_eq(res.role, "researcher")
+    assert_eq(res.toolset, "research")
+    assert_eq(res.model, cfg.role_models["researcher"])
+
+    let schema_doc = fdb
+        .get_blackboard_doc(rep.group.id, "SCHEMA.md")
+        .expect("get schema")
+        .expect("schema doc")
+    assert(schema_doc.locked)
+    assert(
+        bb.read_doc(rep.group.id, "SCHEMA.md").expect("read schema").contains("Warehouse Schema"),
+    )
+
+    bus.close_all()
+}
+
+// ---- Test 4: Standup, HTTP Endpoints & CLI Commands ----
+
+fn run_m4_http_and_cli_client(
+    tmp: str,
+    base: str,
+    token: str,
+    repo_dir: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. POST /v1/groups/spawn
+    let spawn_body = json_util.obj()
+    spawn_body.set_str("name", "payments")
+    spawn_body.set_str("blueprint", "fullstack-squad")
+    spawn_body.set_str("repo_path", repo_dir)
+    let spawn_resp = http
+        .request("POST", "{base}/v1/groups/spawn", hdrs, spawn_body.to_stable_json())
+        .expect("POST /v1/groups/spawn")
+    assert_eq(spawn_resp.status, 201)
+    let spawn_json = json.parse(spawn_resp.body).expect("parse spawn")
+    let grp_id = json_util.get_str(spawn_json.get("group").expect("group"), "id").expect("grp_id")
+    assert_eq(json_util.get_list(spawn_json, "rooms").expect("rooms").len(), 4)
+
+    // Duplicate group spawn -> 409
+    let dup_resp = http
+        .request("POST", "{base}/v1/groups/spawn", hdrs, spawn_body.to_stable_json())
+        .expect("dup spawn")
+    assert_eq(dup_resp.status, 409)
+
+    // 2. CLI: flora group spawn on research-desk
+    let cli_spawn_out: List[str] = []
+    app
+        .run_with_output(
+            ["group", "spawn", "docs", "--blueprint", "research-desk", "--home", tmp],
+            fn(s) { cli_spawn_out.push(s) },
+        )
+        .expect("cli group spawn")
+    assert(cli_spawn_out.join("\n").contains("Spawned group 'docs'"))
+
+    // 3. POST /v1/bots/bulk-model with "room": "payments/backend"
+    let bulk_body = json_util.obj()
+    bulk_body.set_str("room", "payments/backend")
+    bulk_body.set_str("model", "deepseek/deepseek-reasoner")
+    let bulk_resp = http
+        .request("POST", "{base}/v1/bots/bulk-model", hdrs, bulk_body.to_stable_json())
+        .expect("POST bulk-model room")
+    assert_eq(bulk_resp.status, 200)
+    let bulk_j = json.parse(bulk_resp.body).expect("parse bulk")
+    assert_eq(json_util.get_int(bulk_j, "updated"), some(3))
+    assert_eq(
+        ctx.db.get_bot_by_name("payments-api-dev").expect("q api").expect("api").model,
+        "deepseek/deepseek-reasoner",
+    )
+    assert_eq(
+        ctx.db.get_bot_by_name("payments-be-reviewer").expect("q be rev").expect("be rev").model,
+        "deepseek/deepseek-reasoner",
+    )
+    // Frontend bot remains untouched
+    assert_eq(
+        ctx.db.get_bot_by_name("payments-ui-dev").expect("q ui").expect("ui").model,
+        "opencode-go/deepseek-v4.1-flash",
+    )
+
+    // CLI: flora bot set-model --room payments/#frontend @fast
+    let cli_bulk_out: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-model", "--room", "payments/#frontend", "@fast", "--home", tmp],
+            fn(s) { cli_bulk_out.push(s) },
+        )
+        .expect("cli bot set-model --room")
+    assert(cli_bulk_out.join("\n").contains("Updated 2 bot(s) -> deepseek/deepseek-chat"))
+    assert_eq(
+        ctx.db.get_bot_by_name("payments-ui-dev").expect("q ui2").expect("ui2").model,
+        "deepseek/deepseek-chat",
+    )
+
+    // 4. Seed tasks, paused room, approval, draft, and usage for Standup + Worktree HTTP/CLI
+    let be_room = ctx.db.get_room_by_name(some(grp_id), "backend").expect("q be").expect("be room")
+    let fe_room = ctx.db.get_room_by_name(some(grp_id), "frontend").expect("q fe").expect("fe room")
+    let _ = ctx.db.set_room_paused(fe_room.id, true).expect("pause fe")
+
+    let api_bot = ctx.db.get_bot_by_name("payments-api-dev").expect("q api").expect("api")
+    let t1 = ctx.db
+        .create_task(
+            db.TaskRecord {
+                group_id: grp_id,
+                room_id: some(be_room.id),
+                title: "Build ledger API",
+                assignee_bot_id: some(api_bot.id),
+                status: "done",
+            },
+        )
+        .expect("t1")
+    let t2 = ctx.db
+        .create_task(
+            db.TaskRecord {
+                group_id: grp_id,
+                room_id: some(be_room.id),
+                title: "Implement refund webhook",
+                assignee_bot_id: some(api_bot.id),
+                status: "in_progress",
+            },
+        )
+        .expect("t2")
+    let _t3 = ctx.db
+        .create_task(
+            db.TaskRecord {
+                group_id: grp_id,
+                room_id: some(fe_room.id),
+                title: "Wire checkout form",
+                status: "blocked",
+            },
+        )
+        .expect("t3")
+
+    let _apr = ctx.db
+        .create_approval(
+            db.ApprovalRow {
+                bot_id: some(api_bot.id),
+                room_id: some(be_room.id),
+                tool_name: "run_shell",
+                action_summary: "Run db migration",
+                status: "pending",
+            },
+        )
+        .expect("apr")
+    let _dft = ctx.db
+        .create_draft(
+            db.DraftRow {
+                bot_id: some(api_bot.id),
+                room_id: some(be_room.id),
+                kind: "pr",
+                title: "Open PR for ledger API",
+                status: "pending",
+            },
+        )
+        .expect("dft")
+    let _msg = ctx.db
+        .append_message(
+            db.MessageRecord {
+                room_id: some(be_room.id),
+                sender_type: "bot",
+                sender_bot_id: some(api_bot.id),
+                role: "assistant",
+                content: "Implemented ledger endpoints",
+                usage_json: some(
+                    r#"{"input_tokens":100,"cache_read_tokens":300,"cache_write_tokens":0,"output_tokens":50,"estimated_usd":0.0125}"#,
+                ),
+            },
+        )
+        .expect("msg")
+
+    // Direct orchestrator.standup check + GET /v1/standup + GET /v1/groups/:id/standup + CLI standup
+    let st_rep = standup.generate_standup(ctx.db, some("payments")).expect("generate_standup")
+    assert_eq(st_rep.tasks_done, 1)
+    assert_eq(st_rep.tasks_in_progress, 1)
+    assert_eq(st_rep.tasks_blocked, 1)
+    assert_eq(st_rep.pending_approvals, 1)
+    assert_eq(st_rep.pending_drafts, 1)
+    assert_eq(st_rep.total_tokens, 450)
+    assert((st_rep.cache_hit_pct - 75.0).abs() < 0.01)
+    assert((st_rep.estimated_usd - 0.0125).abs() < 0.0001)
+    assert(st_rep.markdown.contains("Build ledger API"))
+    assert(st_rep.markdown.contains("Paused: payments/#frontend"))
+    assert(st_rep.markdown.contains("Run db migration"))
+    assert(st_rep.markdown.contains("Open PR for ledger API"))
+
+    let st_http = http.request("GET", "{base}/v1/standup", hdrs, "").expect("GET /v1/standup")
+    assert_eq(st_http.status, 200)
+    let st_http_j = json.parse(st_http.body).expect("parse standup")
+    assert_eq(json_util.get_int(st_http_j, "tasks_done"), some(1))
+    assert_eq(json_util.get_int(st_http_j, "pending_approvals"), some(1))
+
+    let st_grp_http = http
+        .request("GET", "{base}/v1/groups/payments/standup", hdrs, "")
+        .expect("GET /v1/groups/payments/standup")
+    assert_eq(st_grp_http.status, 200)
+    assert_eq(
+        json_util.get_str(json.parse(st_grp_http.body).expect("parse grp standup"), "group_name"),
+        some("payments"),
+    )
+
+    let cli_standup_out: List[str] = []
+    app
+        .run_with_output(["standup", "payments", "--home", tmp], fn(s) { cli_standup_out.push(s) })
+        .expect("cli standup payments")
+    let standup_txt = cli_standup_out.join("\n")
+    assert(standup_txt.contains("# Standup — payments"))
+    assert(standup_txt.contains("Implement refund webhook"))
+
+    let cli_standup_all: List[str] = []
+    app
+        .run_with_output(["standup", "--home", tmp], fn(s) { cli_standup_all.push(s) })
+        .expect("cli standup all")
+    assert(cli_standup_all.join("\n").contains("All Groups (2)"))
+
+    // 5. Task worktree HTTP routes: POST/GET/DELETE /v1/tasks/:id/worktree & /diff
+    let wt_post = http
+        .request("POST", "{base}/v1/tasks/{t2.id}/worktree", hdrs, "")
+        .expect("POST task worktree")
+    assert_eq(wt_post.status, 201)
+    let wt_j = json.parse(wt_post.body).expect("parse wt post")
+    let wt_path = json_util.get_str(wt_j, "path").expect("wt path")
+    assert(fs.is_dir(wt_path))
+
+    fs
+        .write(path.join(wt_path, "README.md"), "# Edited via daemon worktree\n")
+        .expect("edit wt via daemon")
+
+    let wt_diff = http
+        .request("GET", "{base}/v1/tasks/{t2.id}/diff", hdrs, "")
+        .expect("GET task diff")
+    assert_eq(wt_diff.status, 200)
+    let diff_j = json.parse(wt_diff.body).expect("parse diff")
+    assert((json_util.get_str(diff_j, "diff") or "").contains("Edited via daemon worktree"))
+
+    let wt_del = http
+        .request("DELETE", "{base}/v1/tasks/{t2.id}/worktree", hdrs, "")
+        .expect("DELETE task worktree")
+    assert_eq(wt_del.status, 200)
+    assert(!fs.exists(wt_path))
+
+    // 6. CLI: flora task worktree <id> [--diff | --remove]
+    let cli_wt_out: List[str] = []
+    app
+        .run_with_output(["task", "worktree", t1.id, "--home", tmp], fn(s) { cli_wt_out.push(s) })
+        .expect("cli task worktree create")
+    assert(cli_wt_out.join("\n").contains("Provisioned worktree for task '{t1.id}'"))
+
+    let cli_diff_out: List[str] = []
+    app
+        .run_with_output(
+            ["task", "worktree", t1.id, "--diff", "--home", tmp],
+            fn(s) { cli_diff_out.push(s) },
+        )
+        .expect("cli task worktree --diff")
+    assert(cli_diff_out.join("\n").contains("(clean working tree)"))
+
+    let cli_rm_out: List[str] = []
+    app
+        .run_with_output(
+            ["task", "worktree", t1.id, "--remove", "--home", tmp],
+            fn(s) { cli_rm_out.push(s) },
+        )
+        .expect("cli task worktree --remove")
+    assert(cli_rm_out.join("\n").contains("Removed worktree for task '{t1.id}'"))
+
+    // Help text checks
+    let help_out: List[str] = []
+    app.run_with_output(["--help"], fn(s) { help_out.push(s) }).expect("--help")
+    let help_txt = help_out.join("\n")
+    assert(help_txt.contains("group spawn"))
+    assert(help_txt.contains("standup [group]"))
+    assert(help_txt.contains("task worktree"))
+    assert(help_txt.contains("--room R"))
+}
+
+test "M4 daemon + CLI: spawn, standup, room-scoped bulk-model, and task worktree endpoints" {
+    let tmp = fs.make_temp_dir("flora_m4_e2e_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let repo_dir = init_temp_git_repo(tmp, "payments-repo")
+    memory.ensure_home_files(tmp).expect("ensure home files")
+
+    let token = "m4-test-token"
+    fs.write(path.join(tmp, "daemon.token"), "{token}\n").expect("write token")
+
+    let mut cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    defer {
+        let _ = fdb.close()
+    }
+    let _chief = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    let ctx = context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let addr = srv.addr()
+    let base = "http://{addr}"
+
+    let mut port = 7420
+    if let some((_h, p_str)) = addr.split_once(":") {
+        if let ok(p) = str.parse_int(p_str.trim()) {
+            port = p
+        }
+    }
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let g = CoGroup()
+    g.go(serve_handler(srv, server.build_handler(ctx)))
+    g.go(server_guard(srv, ctx.bus, 15.0))
+    g.go(run_m4_http_and_cli_client(tmp, base, token, repo_dir, ctx, srv))
+    g.join_all()
+}

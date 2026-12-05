@@ -31,7 +31,7 @@ impl ParsedArgs {
 
 fn known_bool_flags() -> Set[str] {
     let s = Set[str]()
-    for k in ["help", "h", "version", "V", "remote", "all"] {
+    for k in ["help", "h", "version", "V", "remote", "all", "diff", "remove"] {
         s.add(k)
     }
     return s
@@ -63,6 +63,7 @@ fn known_value_opts() -> Set[str] {
         "limit",
         "bot",
         "repo",
+        "blueprint",
         "desc",
         "budget-usd",
         "budget-tokens",
@@ -245,7 +246,7 @@ Bots & Conversations:
                     [--engine native|acp] [--harness H] [--workspace W] [--policy strict|balanced|auto]
   bot list                                             List configured bots
   bot set-model <bot> <model>                          Set model for one bot
-  bot set-model [--role R | --bots a,b | --all] <model> Bulk-update bot models
+  bot set-model [--role R | --bots a,b | --room R | --all] <model> Bulk-update bot models
   bot skills <bot>                                     List bot skills
   bot delete <bot>                                     Delete a bot
   chat [bot] [--thread T] [--model M]                  Interactive streaming REPL (default: chief)
@@ -255,7 +256,9 @@ Bots & Conversations:
 Groups, Rooms, Tasks & Blackboard:
   group list                                           List room groups
   group create <name> [--repo R] [--desc D] [--budget-usd U] [--budget-tokens T]
+  group spawn <name> --blueprint <bp> [--repo R]       Spawn team, rooms & blackboard from TOML blueprint
   group delete <name>                                  Delete a room group
+  standup [group]                                      Show executive standup digest (all or one group)
   room list [group]                                    List rooms (optionally by group)
   room create <group> <name> [--lead B] [--purpose P] [--max-hops N] [--budget-usd U]
   room add-member <room-ref> <bot> [--role R]          Add a bot member to a room
@@ -266,6 +269,7 @@ Groups, Rooms, Tasks & Blackboard:
   task create <group> <title> [--room R] [--assignee B] [--reviewer R] [--desc D]
   task status <id> <status>                            Update task status & show unlocked tasks
   task dep <id> <depends_on_id>                        Add a task dependency edge
+  task worktree <task-id> [--diff|--remove]            Manage isolated git worktree for a task
   blackboard list <group>                              List group blackboard docs
   blackboard read <group> <doc>                        Read a blackboard document
   blackboard write <group> <doc> <content...>          Write a blackboard document
@@ -635,18 +639,19 @@ fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             return ok(())
         }
         "set-model" => {
-            validate_options(parsed, ["all"], ["role", "bots"])?
+            validate_options(parsed, ["all"], ["role", "bots", "room"])?
             let role_opt = parsed.get_opt("role")
             let bots_opt = parsed.get_opt("bots")
+            let room_opt = parsed.get_opt("room")
             let is_all = parsed.has_flag("all")
-            let is_bulk = role_opt.is_some() || bots_opt.is_some() || is_all
+            let is_bulk = role_opt.is_some() || bots_opt.is_some() || room_opt.is_some() || is_all
 
             let c = client.FloraClient.from_home(home)?
             if is_bulk {
                 if parsed.positionals.len() != 3 {
                     return err(
                         error(
-                            "usage: flora bot set-model [--role R | --bots a,b | --all] <model>",
+                            "usage: flora bot set-model [--role R | --bots a,b | --room R | --all] <model>",
                         ),
                     )
                 }
@@ -664,7 +669,7 @@ fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
                     }
                     none => none
                 }
-                let res = c.bulk_set_model(model, role_opt, bot_names, is_all)?
+                let res = c.bulk_set_model(model, role_opt, bot_names, is_all, room_opt)?
                 let updated = json_util.get_int(res, "updated") or 0
                 let resolved = json_util.get_str(res, "model") or model
                 emit(format.green("Updated {updated} bot(s) -> {resolved}"))
@@ -1210,7 +1215,7 @@ fn parse_opt_pos_float(parsed: ParsedArgs, key: str) -> Result[float?] {
 
 fn cmd_group(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     if parsed.positionals.len() < 2 {
-        return err(error("usage: flora group <list | create | delete>"))
+        return err(error("usage: flora group <list | create | spawn | delete>"))
     }
     let sub = parsed.positionals[1]
     let home = resolve_home(parsed)
@@ -1284,6 +1289,45 @@ fn cmd_group(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             emit(format.green("Created group '{gname}' (id={gid})"))
             return ok(())
         }
+        "spawn" => {
+            validate_options(parsed, [], ["blueprint", "repo"])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora group spawn <name> --blueprint <bp> [--repo R]"))
+            }
+            let name = parsed.positionals[2].trim()
+            let bp = match parsed.get_opt("blueprint") {
+                some(b) => b.trim()
+                none => return err(
+                    error("usage: flora group spawn <name> --blueprint <bp> [--repo R]"),
+                )
+            }
+            if name.is_empty() || bp.is_empty() {
+                return err(error("group name and --blueprint must not be empty"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let res = c.spawn_group(name, bp, parsed.get_opt("repo"))?
+            let g = res.get("group") or res
+            let gid = json_util.get_str(g, "id") or ""
+            let gname = json_util.get_str(g, "name") or name
+            let rooms_n = match json_util.get_list(res, "rooms") {
+                some(xs) => xs.len()
+                none     => 0
+            }
+            let created_n = match json_util.get_list(res, "bots_created") {
+                some(xs) => xs.len()
+                none     => 0
+            }
+            let docs_n = match json_util.get_list(res, "blackboard_docs") {
+                some(xs) => xs.len()
+                none     => 0
+            }
+            emit(
+                format.green(
+                    "Spawned group '{gname}' (id={gid}, blueprint={bp}, rooms={rooms_n}, bots_created={created_n}, docs={docs_n})",
+                ),
+            )
+            return ok(())
+        }
         "delete" => {
             validate_options(parsed, [], [])?
             if parsed.positionals.len() != 3 {
@@ -1295,8 +1339,36 @@ fn cmd_group(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             emit(format.green("Deleted group '{target}'."))
             return ok(())
         }
-        _ => return err(error("unknown group subcommand '{sub}' (expected list|create|delete)"))
+        _ => return err(
+            error("unknown group subcommand '{sub}' (expected list|create|spawn|delete)"),
+        )
     }
+}
+
+fn cmd_standup(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    validate_options(parsed, [], [])?
+    if parsed.positionals.len() > 2 {
+        return err(error("usage: flora standup [group]"))
+    }
+    let grp_opt: str? = if parsed.positionals.len() == 2 {
+        let g = parsed.positionals[1].trim()
+        if g.is_empty() { none } else { some(g) }
+    } else {
+        none
+    }
+    let home = resolve_home(parsed)
+    let c = client.FloraClient.from_home(home)?
+    let res = c.get_standup(grp_opt)?
+    let md = json_util.get_str(res, "markdown") or ""
+    if !md.trim().is_empty() {
+        emit(md.trim_end())
+    } else {
+        let done_n = json_util.get_int(res, "tasks_done") or 0
+        let prog_n = json_util.get_int(res, "tasks_in_progress") or 0
+        let blk_n = json_util.get_int(res, "tasks_blocked") or 0
+        emit("Tasks: done={done_n}, in_progress={prog_n}, blocked={blk_n}")
+    }
+    return ok(())
 }
 
 fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
@@ -1473,7 +1545,7 @@ fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
 
 fn cmd_task(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     if parsed.positionals.len() < 2 {
-        return err(error("usage: flora task <list | create | status | dep>"))
+        return err(error("usage: flora task <list | create | status | dep | worktree>"))
     }
     let sub = parsed.positionals[1]
     let home = resolve_home(parsed)
@@ -1594,7 +1666,50 @@ fn cmd_task(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             emit(format.green("Added dependency: {tid} depends on {dep_id}"))
             return ok(())
         }
-        _ => return err(error("unknown task subcommand '{sub}' (expected list|create|status|dep)"))
+        "worktree" => {
+            validate_options(parsed, ["diff", "remove"], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora task worktree <task-id> [--diff|--remove]"))
+            }
+            let has_diff = parsed.has_flag("diff")
+            let has_remove = parsed.has_flag("remove")
+            if has_diff && has_remove {
+                return err(error("cannot specify both --diff and --remove"))
+            }
+            let tid = parsed.positionals[2].trim()
+            if tid.is_empty() {
+                return err(error("task-id must not be empty"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            if has_diff {
+                let res = c.get_task_diff(tid)?
+                let diff_txt = json_util.get_str(res, "diff") or ""
+                if diff_txt.trim().is_empty() {
+                    emit("(clean working tree)")
+                } else {
+                    emit(diff_txt.trim_end())
+                }
+                return ok(())
+            }
+            if has_remove {
+                let _ = c.remove_task_worktree(tid)?
+                emit(format.yellow("Removed worktree for task '{tid}'."))
+                return ok(())
+            }
+            let res = c.create_task_worktree(tid)?
+            let wt = res.get("worktree") or res
+            let branch = json_util.get_str(wt, "branch") or ""
+            let wt_path = json_util.get_str(wt, "path") or ""
+            emit(
+                format.green(
+                    "Provisioned worktree for task '{tid}' (branch={branch}, path={wt_path})",
+                ),
+            )
+            return ok(())
+        }
+        _ => return err(
+            error("unknown task subcommand '{sub}' (expected list|create|status|dep|worktree)"),
+        )
     }
 }
 
@@ -1738,6 +1853,7 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "chat"       => cmd_chat(parsed)
         "send"       => cmd_send(parsed)
         "group"      => cmd_group(parsed, emit)
+        "standup"    => cmd_standup(parsed, emit)
         "room"       => cmd_room(parsed, emit)
         "task"       => cmd_task(parsed, emit)
         "blackboard" => cmd_blackboard(parsed, emit)

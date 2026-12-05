@@ -493,6 +493,7 @@ impl FloraClient {
         role: str? = none,
         bot_names: List[str]? = none,
         all: bool = false,
+        room: str? = none,
     ) -> Result[json.Value] {
         let b = json_util.obj()
         b.set_str("model", model)
@@ -500,6 +501,12 @@ impl FloraClient {
             let rt = r.trim()
             if !rt.is_empty() {
                 b.set_str("role", rt)
+            }
+        }
+        if let some(rm) = room {
+            let rmt = rm.trim()
+            if !rmt.is_empty() {
+                b.set_str("room", rmt)
             }
         }
         if let some(names) = bot_names {
@@ -1254,4 +1261,47 @@ impl FloraClient {
         b.set_str("depends_on", depends_on.trim())
         return self.post_json("/v1/tasks/{url.encode(task_id)}/deps", some(b.build()))
     }
+
+    // ---- Blueprints, Standups & Task Worktrees (/v1) ----
+
+    /// `POST /v1/groups/spawn`
+    pub fn spawn_group(
+        self,
+        name: str,
+        blueprint: str,
+        repo_path: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("name", name.trim())
+        b.set_str("blueprint", blueprint.trim())
+        set_trimmed_opt(b, "repo_path", repo_path)
+        return self.post_json("/v1/groups/spawn", some(b.build()))
+    }
+
+    /// `GET /v1/standup` or `GET /v1/groups/:id/standup`
+    pub fn get_standup(self, group: str? = none) -> Result[json.Value] {
+        if let some(g) = group {
+            let gt = g.trim()
+            if !gt.is_empty() {
+                return self.get_json("/v1/groups/{url.encode(gt)}/standup")
+            }
+        }
+        return self.get_json("/v1/standup")
+    }
+
+    /// `POST /v1/tasks/:id/worktree`
+    pub fn create_task_worktree(self, task_id: str) -> Result[json.Value] => self.post_json(
+        "/v1/tasks/{url.encode(task_id)}/worktree",
+        none,
+    )
+
+    /// `GET /v1/tasks/:id/diff`
+    pub fn get_task_diff(self, task_id: str) -> Result[json.Value] => self.get_json(
+        "/v1/tasks/{url.encode(task_id)}/diff",
+    )
+
+    /// `DELETE /v1/tasks/:id/worktree`
+    pub fn remove_task_worktree(self, task_id: str) -> Result[json.Value] => self.delete_json(
+        "/v1/tasks/{url.encode(task_id)}/worktree",
+    )
 }

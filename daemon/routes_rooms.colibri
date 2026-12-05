@@ -9,7 +9,10 @@ import core.types
 import daemon.context
 import harness.harness
 import harness.native_loop
+import orchestrator.blueprints
 import orchestrator.rooms
+import orchestrator.standup
+import orchestrator.worktrees
 import storage.db
 import tools.tool
 
@@ -1150,12 +1153,234 @@ fn handle_add_task_dep(ctx: context.DaemonContext, req: httpd.Request) -> Result
     return ok(ctx.json_ok(out.build()))
 }
 
-/// Registers group, blackboard, room, room messaging/SSE, and task DAG routes on `router`.
+// ---- 6. Blueprint Spawn, Standups & Task Worktrees ----
+
+fn handle_spawn_group(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let name = match json_util.get_str(body, "name") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'name'"))
+    }
+    if name.is_empty() {
+        return err(httpd.fail(400, "field 'name' must not be empty"))
+    }
+
+    let blueprint = match json_util.get_str(body, "blueprint") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'blueprint'"))
+    }
+    if blueprint.is_empty() {
+        return err(httpd.fail(400, "field 'blueprint' must not be empty"))
+    }
+
+    let repo_path = opt_str_param(body, "repo_path")?
+
+    let report = match blueprints.spawn_group_from_blueprint(
+        ctx.home,
+        ctx.config,
+        ctx.db,
+        ctx.bus,
+        ctx.orchestrator.blackboard,
+        name,
+        blueprint,
+        repo_path,
+    ) {
+        ok(r) => r
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("already exists") {
+                return err(httpd.fail(409, msg))
+            }
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let room_items: List[json.Value] = []
+    for r in report.rooms {
+        room_items.push(ctx.room_to_json(r))
+    }
+    let created_items: List[json.Value] = []
+    for b in report.bots_created {
+        created_items.push(ctx.bot_to_json(b))
+    }
+    let reused_items: List[json.Value] = []
+    for b in report.bots_reused {
+        reused_items.push(ctx.bot_to_json(b))
+    }
+    let doc_items: List[json.Value] = []
+    for d in report.blackboard_docs {
+        doc_items.push(ctx.blackboard_doc_to_json(d))
+    }
+
+    let out = json_util.obj()
+    out.set_val("group", ctx.group_to_json(report.group))
+    out.set_str("blueprint", report.blueprint)
+    out.set_list("rooms", room_items)
+    out.set_list("bots_created", created_items)
+    out.set_list("bots_reused", reused_items)
+    out.set_list("blackboard_docs", doc_items)
+    return ok(ctx.json_created(out.build()))
+}
+
+fn standup_to_json(rep: standup.StandupReport) -> json.Value {
+    let out = json_util.obj()
+    out.set_str_opt("group_name", rep.group_name)
+    out.set_str("markdown", rep.markdown)
+    out.set_int("tasks_done", rep.tasks_done)
+    out.set_int("tasks_in_progress", rep.tasks_in_progress)
+    out.set_int("tasks_blocked", rep.tasks_blocked)
+    out.set_int("pending_approvals", rep.pending_approvals)
+    out.set_int("pending_drafts", rep.pending_drafts)
+    out.set_int("total_tokens", rep.total_tokens)
+    out.set_float("cache_hit_pct", rep.cache_hit_pct)
+    out.set_float("estimated_usd", rep.estimated_usd)
+    return out.build()
+}
+
+fn handle_global_standup(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let group_opt = req.query_value("group")
+    let rep = match standup.generate_standup(ctx.db, group_opt) {
+        ok(r) => r
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+    return ok(ctx.json_ok(standup_to_json(rep)))
+}
+
+fn handle_group_standup(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let group_ref = req.param("id").expect("route param id")
+    let rep = match standup.generate_standup(ctx.db, some(group_ref)) {
+        ok(r) => r
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+    return ok(ctx.json_ok(standup_to_json(rep)))
+}
+
+fn handle_create_task_worktree(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    let wt = match worktrees.provision_task_worktree(ctx.home, ctx.db, task_id) {
+        ok(info) => info
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let wt_obj = json_util.obj()
+    wt_obj.set_str("task_id", wt.task_id)
+    wt_obj.set_str("branch", wt.branch)
+    wt_obj.set_str("path", wt.path)
+    wt_obj.set_str("repo_path", wt.repo_path)
+    let wt_val = wt_obj.build()
+
+    let _ = ctx.bus.publish(
+        "task_worktree_created",
+        none,
+        none,
+        none,
+        json_util.stable_encode(wt_val),
+    )
+
+    let out = json_util.obj()
+    out.set_str("task_id", wt.task_id)
+    out.set_str("branch", wt.branch)
+    out.set_str("path", wt.path)
+    out.set_str("repo_path", wt.repo_path)
+    out.set_val("worktree", wt_val)
+    if let some(updated_task) = ctx.db.get_task(task_id)? {
+        out.set_val("task", ctx.task_to_json(updated_task))
+    }
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_get_task_diff(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    let task = match ctx.db.get_task(task_id)? {
+        some(t) => t
+        none    => return err(httpd.fail(404, "task not found: {task_id}"))
+    }
+    let diff_txt = match worktrees.task_worktree_diff(ctx.db, task_id) {
+        ok(d) => d
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let out = json_util.obj()
+    out.set_str("task_id", task.id)
+    out.set_str_opt("branch", task.git_branch)
+    out.set_str_opt("worktree_path", task.worktree_path)
+    out.set_str("diff", diff_txt)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_delete_task_worktree(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    match worktrees.remove_task_worktree(ctx.db, task_id) {
+        ok(_) => {}
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let ev = json_util.obj()
+    ev.set_str("task_id", task_id)
+    let _ = ctx.bus.publish("task_worktree_removed", none, none, none, ev.to_stable_json())
+
+    let out = json_util.obj()
+    out.set_bool("removed", true)
+    out.set_str("task_id", task_id)
+    return ok(ctx.json_ok(out.build()))
+}
+
+/// Registers group, blackboard, room, room messaging/SSE, task DAG, blueprint spawn,
+/// standup, and task worktree routes on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/groups", fn(req) => handle_list_groups(ctx, req))
     router.post("/v1/groups", fn(req) => handle_create_group(ctx, req))
+    router.post("/v1/groups/spawn", fn(req) => handle_spawn_group(ctx, req))
     router.get("/v1/groups/:id", fn(req) => handle_get_group(ctx, req))
+    router.get("/v1/groups/:id/standup", fn(req) => handle_group_standup(ctx, req))
     router.delete("/v1/groups/:id", fn(req) => handle_delete_group(ctx, req))
+    router.get("/v1/standup", fn(req) => handle_global_standup(ctx, req))
 
     router.get("/v1/groups/:id/blackboard", fn(req) => handle_list_blackboard(ctx, req))
     router.get("/v1/groups/:id/blackboard/:doc", fn(req) => handle_get_blackboard_doc(ctx, req))
@@ -1183,4 +1408,7 @@ pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.post("/v1/tasks", fn(req) => handle_create_task(ctx, req))
     router.patch("/v1/tasks/:id", fn(req) => handle_patch_task(ctx, req))
     router.post("/v1/tasks/:id/deps", fn(req) => handle_add_task_dep(ctx, req))
+    router.post("/v1/tasks/:id/worktree", fn(req) => handle_create_task_worktree(ctx, req))
+    router.get("/v1/tasks/:id/diff", fn(req) => handle_get_task_diff(ctx, req))
+    router.delete("/v1/tasks/:id/worktree", fn(req) => handle_delete_task_worktree(ctx, req))
 }

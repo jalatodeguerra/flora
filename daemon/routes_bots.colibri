@@ -517,6 +517,71 @@ fn handle_delete_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     return ok(ctx.json_ok(resp.build()))
 }
 
+fn strip_room_hash(s: str) -> str {
+    let mut cur = s.trim()
+    while cur.starts_with("#") {
+        cur = cur[1..cur.len()].trim()
+    }
+    return cur
+}
+
+fn resolve_room_for_bulk(ctx: context.DaemonContext, raw_ref: str) -> Result[db.RoomRecord] {
+    let trimmed = raw_ref.trim()
+    if trimmed.is_empty() {
+        return err(httpd.fail(400, "field 'room' must not be empty"))
+    }
+    if let some(r) = ctx.db.get_room(trimmed)? {
+        return ok(r)
+    }
+
+    let split_pair: (str, str)? = match trimmed.split_once("/") {
+        some(p) => some(p)
+        none    => trimmed.split_once(":")
+    }
+    if let some((g_part, r_part)) = split_pair {
+        let g_key = g_part.trim()
+        let r_name = strip_room_hash(r_part)
+        if g_key.is_empty() || r_name.is_empty() {
+            return err(httpd.fail(400, "invalid room reference '{trimmed}'"))
+        }
+        let grp = match ctx.db.get_room_group(g_key)? {
+            some(g) => g
+            none => match ctx.db.get_room_group_by_name(g_key)? {
+                some(g2) => g2
+                none     => return err(httpd.fail(404, "room group not found: {g_key}"))
+            }
+        }
+        if let some(r) = ctx.db.get_room_by_name(some(grp.id), r_name)? {
+            return ok(r)
+        }
+        return err(httpd.fail(404, "room not found: {trimmed}"))
+    }
+
+    let clean = strip_room_hash(trimmed)
+    if clean.is_empty() {
+        return err(httpd.fail(400, "field 'room' must not be empty"))
+    }
+    if let some(r) = ctx.db.get_room_by_name(none, clean)? {
+        return ok(r)
+    }
+    let all_rooms = ctx.db.list_rooms(none)?
+    let matches: List[db.RoomRecord] = []
+    for r in all_rooms {
+        if r.name == clean {
+            matches.push(r)
+        }
+    }
+    if matches.len() == 1 {
+        return ok(matches[0])
+    }
+    if matches.len() > 1 {
+        return err(
+            httpd.fail(409, "ambiguous room name '{clean}'; specify room ID or group/room"),
+        )
+    }
+    return err(httpd.fail(404, "room not found: {trimmed}"))
+}
+
 fn handle_bulk_model(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
     ctx.require_auth(req)?
     let body = ctx.parse_json_body(req)?
@@ -553,6 +618,14 @@ fn handle_bulk_model(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         none => none
     }
 
+    let room_ref = match json_util.get_str(body, "room") {
+        some(rm) => {
+            let rmt = rm.trim()
+            if rmt.is_empty() { none } else { some(rmt) }
+        }
+        none => none
+    }
+
     let bot_names: List[str]? = match body.get("bot_names") {
         some(v) => {
             let xs = match v.as_list() {
@@ -575,14 +648,46 @@ fn handle_bulk_model(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     }
 
     let all = json_util.get_bool(body, "all") or false
-    if !all && role.is_none() && bot_names.is_none() {
-        return err(httpd.fail(400, "bulk-model requires 'role', 'bot_names', or 'all: true'"))
+    if !all && role.is_none() && bot_names.is_none() && room_ref.is_none() {
+        return err(
+            httpd.fail(400, "bulk-model requires 'role', 'bot_names', 'room', or 'all: true'"),
+        )
+    }
+
+    let mut effective_bot_names = bot_names
+    let mut resolved_room_id: str? = none
+    if let some(rref) = room_ref {
+        let rm = resolve_room_for_bulk(ctx, rref)?
+        resolved_room_id = some(rm.id)
+        let members = ctx.db.list_room_members(rm.id)?
+        let room_member_names: List[str] = []
+        let room_member_set = Set[str]()
+        for m in members {
+            if let some(b) = ctx.db.get_bot_by_id(m.bot_id)? {
+                if !room_member_set.contains(b.name) {
+                    room_member_set.add(b.name)
+                    room_member_names.push(b.name)
+                }
+            }
+        }
+        effective_bot_names = match bot_names {
+            some(explicit_names) => {
+                let intersected: List[str] = []
+                for n in explicit_names {
+                    if room_member_set.contains(n) {
+                        intersected.push(n)
+                    }
+                }
+                some(intersected)
+            }
+            none => some(room_member_names)
+        }
     }
 
     let updated = ctx.db.bulk_update_models(
         model: resolved_model,
         role: role,
-        bot_names: bot_names,
+        bot_names: effective_bot_names,
         all: all,
         provider_id: provider_id,
     )?
@@ -591,14 +696,16 @@ fn handle_bulk_model(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     ev_b.set_str("model", resolved_model)
     ev_b.set_str_opt("provider_id", provider_id)
     ev_b.set_str_opt("role", role)
+    ev_b.set_str_opt("room_id", resolved_room_id)
     ev_b.set_bool("all", all)
     ev_b.set_int("updated", updated)
-    let _ = ctx.bus.publish("models_updated", none, none, none, ev_b.to_stable_json())
+    let _ = ctx.bus.publish("models_updated", none, none, resolved_room_id, ev_b.to_stable_json())
 
     let out = json_util.obj()
     out.set_int("updated", updated)
     out.set_str("model", resolved_model)
     out.set_str_opt("provider_id", provider_id)
+    out.set_str_opt("room_id", resolved_room_id)
     return ok(ctx.json_ok(out.build()))
 }
 

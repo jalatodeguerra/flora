@@ -1,0 +1,294 @@
+/// Per-task isolated git worktree provisioning, diff inspection, and cleanup via `process.run_with`.
+import fs
+import path
+import process
+import storage.db
+
+/// Provisioned git worktree metadata for a task.
+pub struct WorktreeInfo {
+    pub task_id: str
+    pub branch: str
+    pub path: str
+    pub repo_path: str
+}
+
+fn sanitize_slug(raw: str, fallback: str) -> str {
+    let mut trimmed = raw.trim()
+    while trimmed.starts_with("#") {
+        trimmed = trimmed[1..trimmed.len()].trim()
+    }
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return fallback
+    }
+    let sb = StrBuilder()
+    for c in trimmed.chars() {
+        let ok_ch = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if ok_ch {
+            sb.push_char(c)
+        } else {
+            sb.push_char('-')
+        }
+    }
+    let out = sb.to_str()
+    if out.is_empty() || out == "." || out == ".." {
+        return fallback
+    }
+    return out
+}
+
+fn run_git(args: List[str]) -> Result[process.Output] {
+    return process.run_with(
+        "git",
+        args,
+        process.Options {
+            cwd: none,
+            env: {"GIT_TERMINAL_PROMPT": "0"},
+            input: none,
+            group: false,
+        },
+    )
+}
+
+fn git_err_detail(out: process.Output) -> str {
+    let err_txt = out.stderr.trim()
+    if !err_txt.is_empty() {
+        return err_txt
+    }
+    let std_txt = out.stdout.trim()
+    if !std_txt.is_empty() {
+        return std_txt
+    }
+    return "exit status {out.status}"
+}
+
+/// Provisions an isolated `git worktree` under `<home>/worktrees/<group>/<bot>-<task_id>/`
+/// on branch `flora/<room>/<task_id>` (attaching an existing branch if already present),
+/// and updates `git_branch` and `worktree_path` on the task record.
+pub fn provision_task_worktree(
+    home: str,
+    fdb: db.FloraDb,
+    task_id: str,
+) -> Result[WorktreeInfo] {
+    let tid = task_id.trim()
+    if tid.is_empty() {
+        return err("task_id must not be empty")
+    }
+
+    let task = match fdb.get_task(tid)? {
+        some(t) => t
+        none    => return err("task not found: {tid}")
+    }
+    let group = match fdb.get_room_group(task.group_id)? {
+        some(g) => g
+        none    => return err("room group not found: {task.group_id}")
+    }
+
+    let repo_raw = match group.repo_path {
+        some(rp) => rp.trim()
+        none     => return err("group '{group.name}' has no repo_path configured")
+    }
+    if repo_raw.is_empty() {
+        return err("group '{group.name}' has no repo_path configured")
+    }
+    let repo_path = path.normalize(repo_raw)
+    if !fs.is_dir(repo_path) {
+        return err("group '{group.name}' repo_path does not exist: {repo_path}")
+    }
+
+    let check_repo = run_git(["-C", repo_path, "rev-parse", "--git-dir"])?
+    if check_repo.status != 0 {
+        return err(
+            "repo_path '{repo_path}' is not a git repository: {git_err_detail(check_repo)}",
+        )
+    }
+
+    let mut room_name = "general"
+    if let some(rid) = task.room_id {
+        if let some(rm) = fdb.get_room(rid)? {
+            room_name = rm.name
+        }
+    }
+
+    let mut bot_name = "unassigned"
+    if let some(bid) = task.assignee_bot_id {
+        if let some(b) = fdb.get_bot_by_id(bid)? {
+            bot_name = b.name
+        }
+    }
+
+    let group_slug = sanitize_slug(group.name, "group")
+    let bot_slug = sanitize_slug(bot_name, "unassigned")
+    let room_slug = sanitize_slug(room_name, "general")
+    let task_slug = sanitize_slug(task.id, "task")
+
+    let wt_parent = path.join(path.join(home, "worktrees"), group_slug)
+    fs.create_dir(wt_parent)?
+    let wt_path = path.normalize(path.join(wt_parent, "{bot_slug}-{task_slug}"))
+
+    let branch = match task.git_branch {
+        some(existing_branch) => {
+            let bt = existing_branch.trim()
+            if bt.is_empty() {
+                "flora/{room_slug}/{task_slug}"
+            } else {
+                bt
+            }
+        }
+        none => "flora/{room_slug}/{task_slug}"
+    }
+
+    let already_active = match task.worktree_path {
+        some(cur_wt) => path.normalize(cur_wt.trim()) == wt_path && fs.is_dir(wt_path)
+        none         => false
+    }
+
+    if already_active {
+        let wt_ok = run_git(["-C", wt_path, "rev-parse", "--is-inside-work-tree"])?
+        if wt_ok.status == 0 {
+            let _ = fdb.update_task_git(task.id, some(branch), some(wt_path))?
+            return ok(
+                WorktreeInfo {
+                    task_id: task.id,
+                    branch: branch,
+                    path: wt_path,
+                    repo_path: repo_path,
+                },
+            )
+        }
+    }
+
+    let ref_check = run_git(
+        ["-C", repo_path, "show-ref", "--verify", "--quiet", "refs/heads/{branch}"],
+    )?
+    let add_out = if ref_check.status == 0 {
+        run_git(["-C", repo_path, "worktree", "add", wt_path, branch])?
+    } else {
+        run_git(["-C", repo_path, "worktree", "add", "-b", branch, wt_path])?
+    }
+    if add_out.status != 0 {
+        return err("git worktree add failed: {git_err_detail(add_out)}")
+    }
+
+    let _ = fdb.update_task_git(task.id, some(branch), some(wt_path))?
+    return ok(
+        WorktreeInfo {
+            task_id: task.id,
+            branch: branch,
+            path: wt_path,
+            repo_path: repo_path,
+        },
+    )
+}
+
+/// Inspects `git status --short` and `git diff` inside the task's provisioned worktree.
+pub fn task_worktree_diff(fdb: db.FloraDb, task_id: str) -> Result[str] {
+    let tid = task_id.trim()
+    if tid.is_empty() {
+        return err("task_id must not be empty")
+    }
+
+    let task = match fdb.get_task(tid)? {
+        some(t) => t
+        none    => return err("task not found: {tid}")
+    }
+    let wt_path = match task.worktree_path {
+        some(p) => {
+            let pt = p.trim()
+            if pt.is_empty() {
+                return err("task '{tid}' has no provisioned worktree")
+            }
+            pt
+        }
+        none => return err("task '{tid}' has no provisioned worktree")
+    }
+    if !fs.is_dir(wt_path) {
+        return err("worktree directory does not exist: {wt_path}")
+    }
+
+    let status_out = run_git(["-C", wt_path, "status", "--short"])?
+    if status_out.status != 0 {
+        return err("git status failed: {git_err_detail(status_out)}")
+    }
+
+    let diff_out = run_git(["-C", wt_path, "diff"])?
+    if diff_out.status != 0 {
+        return err("git diff failed: {git_err_detail(diff_out)}")
+    }
+
+    let st = status_out.stdout.trim_end()
+    let df = diff_out.stdout.trim_end()
+    if st.is_empty() && df.is_empty() {
+        return ok("")
+    }
+
+    let sb = StrBuilder()
+    if !st.is_empty() {
+        sb.push("## Status\n")
+        sb.push(st)
+        sb.push("\n")
+    }
+    if !df.is_empty() {
+        if !st.is_empty() {
+            sb.push("\n")
+        }
+        sb.push("## Diff\n")
+        sb.push(df)
+        sb.push("\n")
+    }
+    return ok(sb.to_str())
+}
+
+/// Removes the task's isolated git worktree (`git worktree remove --force`) and clears `worktree_path`.
+pub fn remove_task_worktree(fdb: db.FloraDb, task_id: str) -> Result[()] {
+    let tid = task_id.trim()
+    if tid.is_empty() {
+        return err("task_id must not be empty")
+    }
+
+    let task = match fdb.get_task(tid)? {
+        some(t) => t
+        none    => return err("task not found: {tid}")
+    }
+    let group = match fdb.get_room_group(task.group_id)? {
+        some(g) => g
+        none    => return err("room group not found: {task.group_id}")
+    }
+
+    let wt_path = match task.worktree_path {
+        some(p) => {
+            let pt = p.trim()
+            if pt.is_empty() {
+                return err("task '{tid}' has no provisioned worktree")
+            }
+            pt
+        }
+        none => return err("task '{tid}' has no provisioned worktree")
+    }
+
+    let repo_path = match group.repo_path {
+        some(rp) => {
+            let rpt = rp.trim()
+            if rpt.is_empty() {
+                return err("group '{group.name}' has no repo_path configured")
+            }
+            path.normalize(rpt)
+        }
+        none => return err("group '{group.name}' has no repo_path configured")
+    }
+
+    if fs.exists(wt_path) {
+        let rm_out = run_git(["-C", repo_path, "worktree", "remove", "--force", wt_path])?
+        if rm_out.status != 0 {
+            return err("git worktree remove failed: {git_err_detail(rm_out)}")
+        }
+    } else {
+        let _ = run_git(["-C", repo_path, "worktree", "prune"])
+    }
+
+    let _ = fdb.update_task_git(task.id, task.git_branch, none)?
+    return ok(())
+}

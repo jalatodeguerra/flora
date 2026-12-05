@@ -1,0 +1,311 @@
+/// Executive standup digest across one or all Flora room groups.
+import json
+import core.json_util
+import storage.db
+
+/// Compiled standup digest metrics and Markdown summary.
+pub struct StandupReport {
+    pub group_name: str?
+    pub markdown: str
+    pub tasks_done: int
+    pub tasks_in_progress: int
+    pub tasks_blocked: int
+    pub pending_approvals: int
+    pub pending_drafts: int
+    pub total_tokens: int
+    pub cache_hit_pct: float
+    pub estimated_usd: float
+}
+
+fn format_fixed(val: float, decimals: int) -> str {
+    if val.is_nan() {
+        return "0.0"
+    }
+    let neg = val < 0.0
+    let abs_v = if neg { -val } else { val }
+    let prefix = if neg { "-" } else { "" }
+    if decimals <= 0 {
+        return "{prefix}{int(abs_v.round())}"
+    }
+    let mut scale = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled = int((abs_v * float(scale)).round())
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_str = frac.to_str().pad_left_with(decimals, '0')
+    return "{prefix}{whole}.{frac_str}"
+}
+
+fn parse_usage_float(v: json.Value, key: str) -> float {
+    if let some(f) = json_util.get_float(v, key) {
+        return f
+    }
+    if let some(i) = json_util.get_int(v, key) {
+        return float(i)
+    }
+    return 0.0
+}
+
+fn resolve_opt_group(fdb: db.FloraDb, group_id_or_name: str?) -> Result[db.RoomGroupRecord?] {
+    let raw = match group_id_or_name {
+        some(s) => s.trim()
+        none    => return ok(none)
+    }
+    if raw.is_empty() {
+        return ok(none)
+    }
+    if let some(g) = fdb.get_room_group(raw)? {
+        return ok(some(g))
+    }
+    if let some(g) = fdb.get_room_group_by_name(raw)? {
+        return ok(some(g))
+    }
+    return err("room group not found: {raw}")
+}
+
+fn group_usage_summary(fdb: db.FloraDb, group_id: str) -> Result[(int, float, float)] {
+    let rows = fdb.raw().query(
+        """
+            SELECT m.usage_json
+            FROM messages m
+            LEFT JOIN threads t ON t.id = m.thread_id
+            JOIN rooms r ON r.id = COALESCE(m.room_id, t.room_id)
+            WHERE r.group_id = ?
+              AND m.usage_json IS NOT NULL
+              AND m.usage_json != ''
+            """,
+        [.Str(group_id)],
+    )?
+
+    let mut input_tokens = 0
+    let mut cache_read = 0
+    let mut cache_write = 0
+    let mut output_tokens = 0
+    let mut estimated_usd = 0.0
+
+    for r in rows {
+        let raw = r.get_str("usage_json")?
+        let parsed = match json.parse(raw) {
+            ok(v)  => v
+            err(_) => continue
+        }
+        input_tokens += json_util.get_int(parsed, "input_tokens") or 0
+        cache_read += json_util.get_int(parsed, "cache_read_tokens") or 0
+        cache_write += json_util.get_int(parsed, "cache_write_tokens") or 0
+        output_tokens += json_util.get_int(parsed, "output_tokens") or 0
+        estimated_usd += parse_usage_float(parsed, "estimated_usd")
+    }
+
+    let total_in = input_tokens + cache_read + cache_write
+    let total_tokens = total_in + output_tokens
+    let hit_pct = if total_in > 0 {
+        (float(cache_read) * 100.0) / float(total_in)
+    } else {
+        0.0
+    }
+    return ok((total_tokens, hit_pct, estimated_usd))
+}
+
+/// Generates an executive Markdown standup digest across one group or all active groups.
+pub fn generate_standup(fdb: db.FloraDb, group_id_or_name: str?) -> Result[StandupReport] {
+    let target_group = resolve_opt_group(fdb, group_id_or_name)?
+    let group_name_opt: str? = match target_group {
+        some(g) => some(g.name)
+        none    => none
+    }
+    let gid_opt: str? = match target_group {
+        some(g) => some(g.id)
+        none    => none
+    }
+
+    let groups = match target_group {
+        some(g) => [g]
+        none    => fdb.list_room_groups()?
+    }
+    let group_names_by_id = Map[str, str]()
+    for g in groups {
+        group_names_by_id[g.id] = g.name
+    }
+
+    let bot_names_by_id = Map[str, str]()
+    for b in fdb.list_bots()? {
+        bot_names_by_id[b.id] = b.name
+    }
+
+    let rooms = fdb.list_rooms(gid_opt)?
+    let room_ids = Set[str]()
+    let paused_rooms: List[db.RoomRecord] = []
+    for r in rooms {
+        room_ids.add(r.id)
+        if r.paused {
+            paused_rooms.push(r)
+        }
+    }
+
+    let tasks = fdb.list_tasks(gid_opt, none)?
+    let mut done_n = 0
+    let mut in_prog_n = 0
+    let mut in_rev_n = 0
+    let mut blocked_n = 0
+    let mut backlog_n = 0
+
+    let done_items: List[db.TaskRecord] = []
+    let active_items: List[db.TaskRecord] = []
+    let blocked_items: List[db.TaskRecord] = []
+
+    for t in tasks {
+        match t.status {
+            "done" => {
+                done_n += 1
+                done_items.push(t)
+            }
+            "in_progress" => {
+                in_prog_n += 1
+                active_items.push(t)
+            }
+            "in_review" => {
+                in_rev_n += 1
+                active_items.push(t)
+            }
+            "blocked" => {
+                blocked_n += 1
+                blocked_items.push(t)
+            }
+            _ => backlog_n += 1
+        }
+    }
+
+    let all_approvals = fdb.list_approvals(some("pending"))?
+    let scoped_approvals: List[db.ApprovalRow] = []
+    for a in all_approvals {
+        if gid_opt.is_none() {
+            scoped_approvals.push(a)
+        } else if let some(rid) = a.room_id {
+            if room_ids.contains(rid) {
+                scoped_approvals.push(a)
+            }
+        }
+    }
+
+    let all_drafts = fdb.list_drafts(some("pending"))?
+    let scoped_drafts: List[db.DraftRow] = []
+    for d in all_drafts {
+        if gid_opt.is_none() {
+            scoped_drafts.push(d)
+        } else if let some(rid) = d.room_id {
+            if room_ids.contains(rid) {
+                scoped_drafts.push(d)
+            }
+        }
+    }
+
+    let (total_tokens, cache_hit_pct, estimated_usd) = match target_group {
+        some(g) => group_usage_summary(fdb, g.id)?
+        none => {
+            let st = fdb.get_usage_stats(none)?
+            let tot = st.input_tokens +
+                st.cache_read_tokens +
+                st.cache_write_tokens +
+                st.output_tokens
+            (tot, st.cache_hit_pct, st.estimated_usd)
+        }
+    }
+
+    let sb = StrBuilder()
+    match target_group {
+        some(g) => {
+            sb.push("# Standup — {g.name}\n\n")
+        }
+        none => {
+            sb.push("# Standup — All Groups ({groups.len()})\n\n")
+        }
+    }
+
+    sb.push("## Tasks\n")
+    sb.push(
+        "- Done: {done_n} | In Progress: {in_prog_n} | In Review: {in_rev_n} | Blocked: {blocked_n} | Backlog: {backlog_n}\n",
+    )
+
+    if !done_items.is_empty() {
+        sb.push("- Shipped:\n")
+        let limit = if done_items.len() > 5 { 5 } else { done_items.len() }
+        for idx in 0..limit {
+            let t = done_items[idx]
+            sb.push("  - [{t.id}] {t.title}\n")
+        }
+    }
+    if !active_items.is_empty() {
+        sb.push("- Active:\n")
+        let limit = if active_items.len() > 5 { 5 } else { active_items.len() }
+        for idx in 0..limit {
+            let t = active_items[idx]
+            let who = match t.assignee_bot_id {
+                some(bid) => bot_names_by_id.get(bid) or bid
+                none      => "unassigned"
+            }
+            sb.push("  - [{t.id}] {t.title} ({t.status}, @{who})\n")
+        }
+    }
+    if !blocked_items.is_empty() {
+        sb.push("- Blocked:\n")
+        for t in blocked_items {
+            sb.push("  - [{t.id}] {t.title}\n")
+        }
+    }
+
+    sb.push("\n## Rooms\n")
+    sb.push("- Total: {rooms.len()} | Paused: {paused_rooms.len()}\n")
+    for r in paused_rooms {
+        let g_prefix = match r.group_id {
+            some(gid) => match group_names_by_id.get(gid) {
+                some(gn) => "{gn}/"
+                none     => ""
+            }
+            none => ""
+        }
+        sb.push("  - Paused: {g_prefix}#{r.name} ({r.id})\n")
+    }
+
+    sb.push("\n## Needs Attention\n")
+    sb.push(
+        "- Pending Approvals: {scoped_approvals.len()} | Pending Drafts: {scoped_drafts.len()}\n",
+    )
+    if !scoped_approvals.is_empty() {
+        let limit = if scoped_approvals.len() > 5 { 5 } else { scoped_approvals.len() }
+        for idx in 0..limit {
+            let a = scoped_approvals[idx]
+            sb.push("  - Approval [{a.id}] {a.tool_name}: {a.action_summary}\n")
+        }
+    }
+    if !scoped_drafts.is_empty() {
+        let limit = if scoped_drafts.len() > 5 { 5 } else { scoped_drafts.len() }
+        for idx in 0..limit {
+            let d = scoped_drafts[idx]
+            sb.push("  - Draft [{d.id}] ({d.kind}): {d.title}\n")
+        }
+    }
+
+    let hit_str = format_fixed(cache_hit_pct, 1)
+    let usd_str = format_fixed(estimated_usd, 4)
+    sb.push("\n## Usage & Spend\n")
+    sb.push(
+        "- Tokens: {total_tokens} | Cache Hit: {hit_str}% | Estimated Spend: ${usd_str}\n",
+    )
+
+    return ok(
+        StandupReport {
+            group_name: group_name_opt,
+            markdown: sb.to_str(),
+            tasks_done: done_n,
+            tasks_in_progress: in_prog_n,
+            tasks_blocked: blocked_n,
+            pending_approvals: scoped_approvals.len(),
+            pending_drafts: scoped_drafts.len(),
+            total_tokens: total_tokens,
+            cache_hit_pct: cache_hit_pct,
+            estimated_usd: estimated_usd,
+        },
+    )
+}

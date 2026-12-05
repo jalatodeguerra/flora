@@ -1,0 +1,700 @@
+/// Built-in and custom TOML Room Blueprints for one-command multi-bot team spawning.
+import fs
+import json
+import path
+import toml
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import core.types
+import orchestrator.blackboard
+import providers.registry
+import storage.db
+
+const FULLSTACK_SQUAD_TOML = """
+name = "fullstack-squad"
+description = "Full-stack engineering squad with #coord, #backend, #frontend, and #qa"
+
+[[rooms]]
+name = "coord"
+purpose = "Cross-team coordination, planning, and escalation"
+lead = "chief"
+max_hops = 12
+
+[[rooms.members]]
+bot = "chief"
+role = "coordinator"
+toolset = "coordinator"
+is_coordinator = true
+
+[[rooms]]
+name = "backend"
+purpose = "Backend APIs, data layer, and server reliability"
+lead = "api-dev"
+max_hops = 12
+
+[[rooms.members]]
+bot = "api-dev"
+role = "implementer"
+toolset = "coding"
+
+[[rooms.members]]
+bot = "db-dev"
+role = "implementer"
+toolset = "coding"
+
+[[rooms.members]]
+bot = "be-reviewer"
+role = "reviewer"
+toolset = "readonly"
+
+[[rooms]]
+name = "frontend"
+purpose = "UI engineering, state management, and client integration"
+lead = "ui-dev"
+max_hops = 12
+
+[[rooms.members]]
+bot = "ui-dev"
+role = "implementer"
+toolset = "coding"
+
+[[rooms.members]]
+bot = "fe-reviewer"
+role = "reviewer"
+toolset = "readonly"
+
+[[rooms]]
+name = "qa"
+purpose = "Integration testing, regression checks, and release verification"
+lead = "qa-bot"
+max_hops = 12
+
+[[rooms.members]]
+bot = "qa-bot"
+role = "tester"
+toolset = "coding"
+
+[[blackboard]]
+name = "PROJECT.md"
+locked = false
+content = "# Project Overview\\n\\nShared workspace goals, architecture notes, and milestone checklist.\\n"
+
+[[blackboard]]
+name = "API_CONTRACT.md"
+locked = true
+content = "# API Contract\\n\\nLocked canonical API schema shared between #backend, #frontend, and #qa.\\n"
+"""
+
+const RESEARCH_DESK_TOML = """
+name = "research-desk"
+description = "Research and editorial desk with #coord, #research, and #writing"
+
+[[rooms]]
+name = "coord"
+purpose = "Editorial coordination, scope, and deliverables"
+lead = "chief"
+max_hops = 12
+
+[[rooms.members]]
+bot = "chief"
+role = "coordinator"
+toolset = "coordinator"
+is_coordinator = true
+
+[[rooms]]
+name = "research"
+purpose = "Primary investigation, synthesis, and source verification"
+lead = "lead-researcher"
+max_hops = 12
+
+[[rooms.members]]
+bot = "lead-researcher"
+role = "researcher"
+toolset = "research"
+
+[[rooms.members]]
+bot = "fact-checker"
+role = "reviewer"
+toolset = "readonly"
+
+[[rooms]]
+name = "writing"
+purpose = "Drafting, structuring, and copy-editing deliverables"
+lead = "writer"
+max_hops = 12
+
+[[rooms.members]]
+bot = "writer"
+role = "implementer"
+toolset = "coding"
+
+[[rooms.members]]
+bot = "editor"
+role = "reviewer"
+toolset = "readonly"
+
+[[blackboard]]
+name = "BRIEF.md"
+locked = false
+content = "# Research Brief\\n\\nQuestions to answer, target audience, and key references.\\n"
+"""
+
+const SECURITY_AUDIT_TOML = """
+name = "security-audit"
+description = "Security review squad with #coord, #triage, and #audit"
+
+[[rooms]]
+name = "coord"
+purpose = "Security review coordination and remediation tracking"
+lead = "chief"
+max_hops = 12
+
+[[rooms.members]]
+bot = "chief"
+role = "coordinator"
+toolset = "coordinator"
+is_coordinator = true
+
+[[rooms]]
+name = "triage"
+purpose = "Attack-surface scoping, severity triage, and risk classification"
+lead = "sec-lead"
+max_hops = 12
+
+[[rooms.members]]
+bot = "sec-lead"
+role = "lead"
+toolset = "coding"
+
+[[rooms]]
+name = "audit"
+purpose = "Static code audit, PoC validation, and security testing"
+lead = "code-auditor"
+max_hops = 12
+
+[[rooms.members]]
+bot = "code-auditor"
+role = "reviewer"
+toolset = "readonly"
+
+[[rooms.members]]
+bot = "pentest-bot"
+role = "tester"
+toolset = "coding"
+
+[[blackboard]]
+name = "THREAT_MODEL.md"
+locked = true
+content = "# Threat Model\\n\\nLocked trust boundaries, assets, and high-risk invariants.\\n"
+"""
+
+class BlueprintMemberSpec {
+    pub bot: str
+    pub display_name: str? = none
+    pub role: str = "implementer"
+    pub toolset: str? = none
+    pub model: str? = none
+    pub is_coordinator: bool = false
+}
+
+class BlueprintRoomSpec {
+    pub name: str
+    pub purpose: str = ""
+    pub lead: str? = none
+    pub max_hops: int = 12
+    pub budget_usd_limit: float? = none
+    pub members: List[BlueprintMemberSpec] = []
+}
+
+class BlueprintDocSpec {
+    pub name: str
+    pub content: str = ""
+    pub locked: bool = false
+}
+
+class BlueprintSpec {
+    pub name: str
+    pub description: str = ""
+    pub rooms: List[BlueprintRoomSpec] = []
+    pub blackboard: List[BlueprintDocSpec] = []
+}
+
+/// Summary report returned after spawning a `RoomGroup` from a TOML blueprint.
+pub struct SpawnReport {
+    pub group: db.RoomGroupRecord
+    pub blueprint: str
+    pub rooms: List[db.RoomRecord]
+    pub bots_created: List[db.BotRecord]
+    pub bots_reused: List[db.BotRecord]
+    pub blackboard_docs: List[db.BlackboardDocRecord]
+}
+
+fn builtin_blueprint_toml(name: str) -> str? {
+    return match name {
+        "fullstack-squad" => some(FULLSTACK_SQUAD_TOML)
+        "research-desk"   => some(RESEARCH_DESK_TOML)
+        "security-audit"  => some(SECURITY_AUDIT_TOML)
+        _                 => none
+    }
+}
+
+fn is_safe_slug(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t == "." || t == ".." {
+        return false
+    }
+    if t.contains("/") || t.contains("\\") || t.contains("..") {
+        return false
+    }
+    for c in t.chars() {
+        let ok_ch = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok_ch {
+            return false
+        }
+    }
+    return true
+}
+
+fn strip_room_hash(raw: str) -> str {
+    let mut s = raw.trim()
+    while s.starts_with("#") {
+        s = s[1..s.len()].trim()
+    }
+    return s
+}
+
+fn default_toolset_for_role(role: str) -> str {
+    return match role.trim().to_lower() {
+        "coordinator" => "coordinator"
+        "researcher"  => "research"
+        "reviewer"    => "readonly"
+        "observer"    => "readonly"
+        _             => "coding"
+    }
+}
+
+fn opt_nonempty_str(v: json.Value, key: str) -> str? {
+    if let some(s) = json_util.get_str(v, key) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return some(t)
+        }
+    }
+    return none
+}
+
+fn opt_float_val(v: json.Value, key: str) -> float? {
+    if let some(f) = json_util.get_float(v, key) {
+        return some(f)
+    }
+    if let some(i) = json_util.get_int(v, key) {
+        return some(float(i))
+    }
+    return none
+}
+
+fn parse_member_item(item: json.Value, lead_opt: str?) -> Result[BlueprintMemberSpec] {
+    if let some(bot_str) = item.as_str() {
+        let bname = bot_str.trim()
+        if bname.is_empty() {
+            return err("blueprint room member name must not be empty")
+        }
+        let is_coord = bname == "chief"
+        let role = if is_coord {
+            "coordinator"
+        } else if lead_opt == some(bname) {
+            "lead"
+        } else {
+            "implementer"
+        }
+        return ok(
+            BlueprintMemberSpec {
+                bot: bname,
+                role: role,
+                is_coordinator: is_coord,
+            },
+        )
+    }
+
+    let bot_name = match opt_nonempty_str(item, "bot") or opt_nonempty_str(item, "name") {
+        some(b) => b
+        none    => return err("blueprint [[rooms.members]] entry requires 'bot' or 'name'")
+    }
+    let role = (opt_nonempty_str(item, "role") or "implementer").to_lower()
+    if types.BotRole.from_str(role).is_none() {
+        return err("invalid bot role '{role}' in blueprint")
+    }
+    let is_coord = (json_util.get_bool(item, "is_coordinator") or false) || role == "coordinator"
+    return ok(
+        BlueprintMemberSpec {
+            bot: bot_name,
+            display_name: opt_nonempty_str(item, "display_name"),
+            role: role,
+            toolset: opt_nonempty_str(item, "toolset"),
+            model: opt_nonempty_str(item, "model"),
+            is_coordinator: is_coord,
+        },
+    )
+}
+
+fn parse_blueprint_toml(bp_name: str, raw_toml: str) -> Result[BlueprintSpec] {
+    let root = toml.parse(raw_toml)?
+    let name = opt_nonempty_str(root, "name") or bp_name
+    let description = (json_util.get_str(root, "description") or "").trim()
+
+    let rooms_spec: List[BlueprintRoomSpec] = []
+    if let some(rooms_list) = json_util.get_list(root, "rooms") {
+        for rval in rooms_list {
+            let rname_raw = match opt_nonempty_str(rval, "name") {
+                some(s) => strip_room_hash(s)
+                none    => return err("blueprint [[rooms]] entry requires 'name'")
+            }
+            if rname_raw.is_empty() {
+                return err("blueprint room name must not be empty")
+            }
+            let purpose = (json_util.get_str(rval, "purpose") or "").trim()
+            let lead_opt = opt_nonempty_str(rval, "lead") or opt_nonempty_str(rval, "lead_bot")
+            let max_hops = json_util.get_int(rval, "max_hops") or 12
+            let budget_usd = opt_float_val(rval, "budget_usd_limit")
+
+            let members_spec: List[BlueprintMemberSpec] = []
+            if let some(m_list) = json_util.get_list(rval, "members") {
+                for mval in m_list {
+                    members_spec.push(parse_member_item(mval, lead_opt)?)
+                }
+            }
+
+            if let some(lbot) = lead_opt {
+                let mut has_lead = false
+                for m in members_spec {
+                    if m.bot == lbot {
+                        has_lead = true
+                        break
+                    }
+                }
+                if !has_lead {
+                    let is_c = lbot == "chief"
+                    members_spec.push(
+                        BlueprintMemberSpec {
+                            bot: lbot,
+                            role: if is_c { "coordinator" } else { "lead" },
+                            is_coordinator: is_c,
+                        },
+                    )
+                }
+            }
+
+            rooms_spec.push(
+                BlueprintRoomSpec {
+                    name: rname_raw,
+                    purpose: purpose,
+                    lead: lead_opt,
+                    max_hops: max_hops,
+                    budget_usd_limit: budget_usd,
+                    members: members_spec,
+                },
+            )
+        }
+    }
+
+    let docs_spec: List[BlueprintDocSpec] = []
+    let doc_list_opt = json_util.get_list(root, "blackboard")
+        or json_util.get_list(root, "blackboard_docs")
+    if let some(dlist) = doc_list_opt {
+        for dval in dlist {
+            let dname = match opt_nonempty_str(dval, "name") {
+                some(s) => s
+                none    => return err("blueprint [[blackboard]] entry requires 'name'")
+            }
+            let content = json_util.get_str(dval, "content") or ""
+            let locked = json_util.get_bool(dval, "locked") or false
+            docs_spec.push(BlueprintDocSpec { name: dname, content: content, locked: locked })
+        }
+    }
+
+    return ok(
+        BlueprintSpec {
+            name: name,
+            description: description,
+            rooms: rooms_spec,
+            blackboard: docs_spec,
+        },
+    )
+}
+
+fn load_blueprint(home: str, blueprint_name: str) -> Result[BlueprintSpec] {
+    let clean = blueprint_name.trim()
+    if !is_safe_slug(clean) {
+        return err("invalid blueprint name '{blueprint_name}'")
+    }
+
+    let custom_path = path.join(path.join(home, "blueprints"), "{clean}.toml")
+    if fs.is_file(custom_path) {
+        let raw = fs.read(custom_path)?
+        return parse_blueprint_toml(clean, raw)
+    }
+
+    if let some(builtin_raw) = builtin_blueprint_toml(clean) {
+        return parse_blueprint_toml(clean, builtin_raw)
+    }
+
+    return err("blueprint not found: {clean}")
+}
+
+/// Lists all available blueprint names (built-ins plus custom `<home>/blueprints/*.toml` files).
+pub fn list_available_blueprints(home: str) -> Result[List[str]] {
+    let seen = Set[str]()
+    for b in ["fullstack-squad", "research-desk", "security-audit"] {
+        seen.add(b)
+    }
+
+    let bp_dir = path.join(home, "blueprints")
+    if fs.is_dir(bp_dir) {
+        let entries = fs.list(bp_dir)?
+        for entry in entries {
+            if entry.ends_with(".toml") && entry.len() > 5 {
+                let full = path.join(bp_dir, entry)
+                if fs.is_file(full) {
+                    let bp_name = entry[0..(entry.len() - 5)]
+                    if !bp_name.is_empty() {
+                        seen.add(bp_name)
+                    }
+                }
+            }
+        }
+    }
+
+    let out: List[str] = []
+    for name in seen {
+        out.push(name)
+    }
+    out.sort()
+    return ok(out)
+}
+
+fn resolve_actual_bot_name(
+    group_slug: str,
+    cfg: config.FloraConfig,
+    raw_bot: str,
+    is_coord: bool,
+) -> str {
+    let trimmed = raw_bot.trim()
+    let coord_name = if cfg.coordinator_bot.trim().is_empty() {
+        "chief"
+    } else {
+        cfg.coordinator_bot.trim()
+    }
+    if is_coord || trimmed == "chief" || trimmed == coord_name {
+        if trimmed == "chief" {
+            return coord_name
+        }
+        return trimmed
+    }
+    if trimmed.starts_with("{group_slug}-") {
+        return trimmed
+    }
+    return "{group_slug}-{trimmed}"
+}
+
+fn ensure_blueprint_bot(
+    home: str,
+    cfg: config.FloraConfig,
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    actual_name: str,
+    spec: BlueprintMemberSpec,
+    repo_path: str?,
+    created_ids: Set[str],
+    reused_ids: Set[str],
+    bots_created: List[db.BotRecord],
+    bots_reused: List[db.BotRecord],
+) -> Result[db.BotRecord] {
+    if let some(existing) = fdb.get_bot_by_name(actual_name)? {
+        if !created_ids.contains(existing.id) && !reused_ids.contains(existing.id) {
+            reused_ids.add(existing.id)
+            bots_reused.push(existing)
+        }
+        return ok(existing)
+    }
+
+    let role = spec.role.trim().to_lower()
+    let is_coord = spec.is_coordinator || role == "coordinator"
+    let raw_model = spec.model or (cfg.role_models.get(role) or cfg.default_model)
+    let resolved_model = config.resolve_alias(cfg, raw_model)
+    let (parsed_pid, _) = registry.parse_model_ref(resolved_model)
+    let provider_id = if !parsed_pid.is_empty() {
+        parsed_pid
+    } else {
+        let (dp, _) = registry.parse_model_ref(cfg.default_model)
+        if dp.is_empty() { "opencode-go" } else { dp }
+    }
+    let toolset = spec.toolset or default_toolset_for_role(role)
+    let display_name = spec.display_name or actual_name
+    let profile_dir = memory.ensure_bot_profile(home, actual_name, role, is_coord)?
+
+    let workspace_opt: str? = if is_coord { none } else { repo_path }
+    let created = fdb.create_bot(
+        db.BotRecord {
+            name: actual_name,
+            display_name: display_name,
+            role: role,
+            is_coordinator: is_coord,
+            profile_dir: profile_dir,
+            engine: "native",
+            provider_id: provider_id,
+            model: resolved_model,
+            toolset: toolset,
+            workspace_path: workspace_opt,
+            approval_policy: "balanced",
+        },
+    )?
+
+    created_ids.add(created.id)
+    bots_created.push(created)
+
+    let ep = json_util.obj()
+    ep.set_str("id", created.id)
+    ep.set_str("name", created.name)
+    ep.set_str("role", created.role)
+    ep.set_str("model", created.model)
+    let _ = bus.publish("bot_created", some(created.id), none, none, ep.to_stable_json())
+
+    return ok(created)
+}
+
+/// Spawns a new `RoomGroup`, role-tiered bots with `SOUL.md`/`MEMORY.md` profiles,
+/// rooms & memberships, and initial (optionally locked) Blackboard docs from a TOML blueprint,
+/// then publishes `group_spawned` on `EventBus`.
+pub fn spawn_group_from_blueprint(
+    home: str,
+    cfg: config.FloraConfig,
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    bb: blackboard.BlackboardManager,
+    group_name: str,
+    blueprint_name: str,
+    repo_path: str? = none,
+) -> Result[SpawnReport] {
+    let gname = group_name.trim()
+    if !is_safe_slug(gname) {
+        return err("invalid group name '{group_name}': use alphanumeric characters, '-' or '_'")
+    }
+    if fdb.get_room_group_by_name(gname)?.is_some() {
+        return err("room group '{gname}' already exists")
+    }
+
+    let bp = load_blueprint(home, blueprint_name)?
+    let clean_repo: str? = match repo_path {
+        some(rp) => {
+            let t = rp.trim()
+            if t.is_empty() { none } else { some(t) }
+        }
+        none => none
+    }
+
+    let group = fdb.create_room_group(
+        db.RoomGroupRecord {
+            name: gname,
+            description: bp.description,
+            repo_path: clean_repo,
+            blueprint: some(bp.name),
+        },
+    )?
+
+    let created_ids = Set[str]()
+    let reused_ids = Set[str]()
+    let bots_created: List[db.BotRecord] = []
+    let bots_reused: List[db.BotRecord] = []
+    let rooms_out: List[db.RoomRecord] = []
+    let docs_out: List[db.BlackboardDocRecord] = []
+
+    for rspec in bp.rooms {
+        let member_bots: List[(db.BotRecord, str)] = []
+        let mut lead_bot_id: str? = none
+
+        for mspec in rspec.members {
+            let actual_name = resolve_actual_bot_name(
+                gname,
+                cfg,
+                mspec.bot,
+                mspec.is_coordinator || mspec.role == "coordinator",
+            )
+            let bot = ensure_blueprint_bot(
+                home,
+                cfg,
+                fdb,
+                bus,
+                actual_name,
+                mspec,
+                clean_repo,
+                created_ids,
+                reused_ids,
+                bots_created,
+                bots_reused,
+            )?
+            member_bots.push((bot, mspec.role))
+            if let some(lref) = rspec.lead {
+                if lref == mspec.bot {
+                    lead_bot_id = some(bot.id)
+                }
+            }
+        }
+
+        let created_room = fdb.create_room(
+            db.RoomRecord {
+                group_id: some(group.id),
+                name: rspec.name,
+                purpose: rspec.purpose,
+                lead_bot_id: lead_bot_id,
+                max_hops: rspec.max_hops,
+                budget_usd_limit: rspec.budget_usd_limit,
+            },
+        )?
+        for (bot, mrole) in member_bots {
+            let _ = fdb.add_room_member(created_room.id, bot.id, mrole)?
+        }
+        rooms_out.push(created_room)
+    }
+
+    for dspec in bp.blackboard {
+        let mut stored_doc = bb.write_doc(
+            group.id,
+            dspec.name,
+            dspec.content,
+            "blueprint:{bp.name}",
+            false,
+        )?
+        if dspec.locked {
+            stored_doc = bb.set_locked(group.id, dspec.name, true, "blueprint:{bp.name}")?
+        }
+        docs_out.push(stored_doc)
+    }
+
+    let ev = json_util.obj()
+    ev.set_str("group_id", group.id)
+    ev.set_str("group_name", group.name)
+    ev.set_str("blueprint", bp.name)
+    ev.set_str_opt("repo_path", group.repo_path)
+    ev.set_int("rooms_count", rooms_out.len())
+    ev.set_int("bots_created_count", bots_created.len())
+    ev.set_int("bots_reused_count", bots_reused.len())
+    ev.set_int("blackboard_docs_count", docs_out.len())
+    let _ = bus.publish("group_spawned", none, none, none, ev.to_stable_json())
+
+    return ok(
+        SpawnReport {
+            group: group,
+            blueprint: bp.name,
+            rooms: rooms_out,
+            bots_created: bots_created,
+            bots_reused: bots_reused,
+            blackboard_docs: docs_out,
+        },
+    )
+}
