@@ -92,6 +92,12 @@ fn known_value_opts() -> Set[str] {
         "secret",
         "secret-env",
         "hosts",
+        "url",
+        "caps",
+        "group",
+        "message",
+        "file",
+        "body",
     ] {
         s.add(k)
     }
@@ -318,6 +324,18 @@ Egress Vault:
   egress list                                          List surrogate egress credentials (no secrets)
   egress add <name> (--secret S|--secret-env E) --hosts <h1,h2> [--allow-http]
 
+Custom Connectors:
+  connector list                                       List declarative custom connectors
+  connector add <slug> --file <path.toml>              Register a connector from TOML
+  connector invoke <slug> <op_id> [--body <json>]      Invoke a connector operation
+
+Peer Federation:
+  peer list                                            List registered federation peers
+  peer add <name> --url <url> (--token T|--token-env E) [--caps c1,c2]
+  peer remove <name>                                   Remove a federation peer
+  peer ping <name>                                     Check federation peer health
+  peer relay <name> --group <g> --room <r> --message <msg> [--bot B]
+
 Remotes:
   remote add <name> <url> [--token T] [--token-env E]  Save a remote florad profile
   remote use <name>                                    Switch active remote profile
@@ -354,6 +372,38 @@ Options:
   --secret-env <VAR>    Read credential secret from environment variable VAR
   --hosts <h1,h2>       Comma-separated allowlisted hostnames (e.g. api.github.com,*.example.com)
   --allow-http          Allow plain HTTP in addition to HTTPS (default: HTTPS required)
+  --home <dir>          Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn peer_help_text() -> str {
+    return """Usage:
+  flora peer list [--home <dir>]
+  flora peer add <name> --url <url> (--token <tok> | --token-env <ENV>) [--caps <c1,c2>] [--home <dir>]
+  flora peer remove <name> [--home <dir>]
+  flora peer ping <name> [--home <dir>]
+  flora peer relay <name> --group <g> --room <r> --message <msg> [--bot <name>] [--home <dir>]
+
+Options:
+  --url <url>           Base URL of the remote peer florad daemon
+  --token <tok>         Bearer token for authenticating to the peer
+  --token-env <ENV>     Environment variable containing the peer bearer token
+  --caps <c1,c2>        Comma-separated capability tags advertised by this peer
+  --group <g>           Target room group name for relay
+  --room <r>            Target room name for relay
+  --message <msg>       Message content to relay to the peer room
+  --bot <name>          Sender bot name (default: user)
+  --home <dir>          Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn connector_help_text() -> str {
+    return """Usage:
+  flora connector list [--home <dir>]
+  flora connector add <slug> --file <path.toml> [--home <dir>]
+  flora connector invoke <slug> <op_id> [--body <json>] [--home <dir>]
+
+Options:
+  --file <path.toml>    Path to a declarative connector TOML specification
+  --body <json>         Optional request body payload string for POST/PUT/PATCH operations
   --home <dir>          Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
 }
 
@@ -2349,6 +2399,385 @@ fn cmd_egress(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn cmd_peer(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(peer_help_text())
+        return ok(())
+    }
+
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora peer list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let peers = c.list_peers()?
+            if peers.is_empty() {
+                emit("No federation peers configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for p in peers {
+                let name = json_util.get_str(p, "name") or ""
+                let purl = json_util.get_str(p, "url") or (json_util.get_str(p, "peer_url") or "")
+                let status = json_util.get_str(p, "status") or (
+                    if json_util.get_bool(p, "enabled") or true {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                )
+                let caps: List[str] = []
+                if let some(clist) = json_util.get_list(p, "capabilities") {
+                    for cv in clist {
+                        if let some(cs) = cv.as_str() {
+                            let ct = cs.trim()
+                            if !ct.is_empty() {
+                                caps.push(ct)
+                            }
+                        }
+                    }
+                }
+                let caps_str = if caps.is_empty() { "-" } else { caps.join(", ") }
+                let last_seen = json_util.get_str(p, "last_seen_at")
+                    or (json_util.get_str(p, "last_ping_at") or "-")
+                rows.push([name, purl, status, caps_str, last_seen])
+            }
+            emit(
+                format.render_table(
+                    ["NAME", "URL", "STATUS", "CAPABILITIES", "LAST_SEEN"],
+                    rows,
+                ),
+            )
+            return ok(())
+        }
+        "add" => {
+            validate_options(parsed, [], ["url", "token", "token-env", "caps"])?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora peer add <name> --url <url> (--token <tok>|--token-env <ENV>) [--caps <c1,c2>]",
+                    ),
+                )
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("peer name must not be empty"))
+            }
+            let peer_url = match parsed.get_opt("url") {
+                some(u) => {
+                    let ut = u.trim()
+                    if ut.is_empty() {
+                        return err(error("--url must not be empty"))
+                    }
+                    ut
+                }
+                none => return err(error("--url <url> is required"))
+            }
+
+            let tok_opt = parsed.get_opt("token")
+            let tok_env_opt = parsed.get_opt("token-env")
+            if tok_opt.is_some() && tok_env_opt.is_some() {
+                return err(error("specify either --token or --token-env, not both"))
+            }
+            let token_val = match tok_opt {
+                some(t) => {
+                    let tt = t.trim()
+                    if tt.is_empty() {
+                        return err(error("--token must not be empty"))
+                    }
+                    tt
+                }
+                none => match tok_env_opt {
+                    some(env_name) => {
+                        let clean_env = env_name.trim()
+                        if clean_env.is_empty() {
+                            return err(error("--token-env must not be empty"))
+                        }
+                        match os.env(clean_env) {
+                            some(v) => {
+                                let vt = v.trim()
+                                if vt.is_empty() {
+                                    return err(
+                                        error("environment variable '{clean_env}' is empty"),
+                                    )
+                                }
+                                vt
+                            }
+                            none => return err(
+                                error("environment variable '{clean_env}' is not set"),
+                            )
+                        }
+                    }
+                    none => return err(
+                        error("either --token <tok> or --token-env <ENV> is required"),
+                    )
+                }
+            }
+
+            let caps: List[str] = []
+            if let some(raw_caps) = parsed.get_opt("caps") {
+                for part in raw_caps.split(",") {
+                    let pt = part.trim()
+                    if !pt.is_empty() {
+                        caps.push(pt)
+                    }
+                }
+            }
+
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.add_peer(name, peer_url, token_val, caps)?
+            emit(
+                format.green(
+                    "Added federation peer '{name}' -> {peer_url} (token={mask_secret(token_val)})",
+                ),
+            )
+            return ok(())
+        }
+        "remove" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora peer remove <name>"))
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("peer name must not be empty"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.remove_peer(name)?
+            emit(format.yellow("Removed federation peer '{name}'."))
+            return ok(())
+        }
+        "ping" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora peer ping <name>"))
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("peer name must not be empty"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let res = c.ping_peer(name)?
+            let reachable = match json_util.get_bool(res, "reachable") {
+                some(b) => b
+                none    => json_util.get_bool(res, "ok") or true
+            }
+            if !reachable {
+                let err_msg = json_util.get_str(res, "error") or "unreachable"
+                return err(error("peer '{name}' is unreachable: {err_msg}"))
+            }
+            let ver = json_util.get_str(res, "version") or ""
+            let mode = json_util.get_str(res, "mode") or ""
+            let status = json_util.get_str(res, "status") or "ok"
+            if let some(lat) = json_util.get_int(res, "latency_ms") {
+                emit(format.green("Peer '{name}' is reachable (status={status}, latency={lat}ms)"))
+            } else if !ver.is_empty() || !mode.is_empty() {
+                emit(
+                    format.green(
+                        "Peer '{name}' is reachable (status={status}, version={ver}, mode={mode})",
+                    ),
+                )
+            } else {
+                emit(format.green("Peer '{name}' is reachable (status={status})"))
+            }
+            return ok(())
+        }
+        "relay" => {
+            validate_options(parsed, [], ["group", "room", "message", "bot"])?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora peer relay <name> --group <g> --room <r> --message <msg> [--bot <name>]",
+                    ),
+                )
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("peer name must not be empty"))
+            }
+            let group = match parsed.get_opt("group") {
+                some(g) => {
+                    let gt = g.trim()
+                    if gt.is_empty() {
+                        return err(error("--group must not be empty"))
+                    }
+                    gt
+                }
+                none => return err(error("--group <g> is required"))
+            }
+            let room = match parsed.get_opt("room") {
+                some(r) => {
+                    let rt = r.trim()
+                    if rt.is_empty() {
+                        return err(error("--room must not be empty"))
+                    }
+                    rt
+                }
+                none => return err(error("--room <r> is required"))
+            }
+            let msg = match parsed.get_opt("message") {
+                some(m) => {
+                    if m.trim().is_empty() {
+                        return err(error("--message must not be empty"))
+                    }
+                    m
+                }
+                none => return err(error("--message <msg> is required"))
+            }
+            let bot = (parsed.get_opt("bot") or "user").trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.relay_to_peer(name, group, room, bot, msg)?
+            let status = json_util.get_str(res, "status") or (
+                if json_util.get_bool(res, "accepted") or true {
+                    "accepted"
+                } else {
+                    "rejected"
+                }
+            )
+            if let some(mid) = json_util.get_str(res, "message_id") {
+                emit(
+                    format.green(
+                        "Relayed message to peer '{name}' ({group}/{room}, status={status}, message_id={mid})",
+                    ),
+                )
+            } else {
+                emit(
+                    format.green(
+                        "Relayed message to peer '{name}' ({group}/{room}, status={status})",
+                    ),
+                )
+            }
+            return ok(())
+        }
+        _ => return err(
+            error("unknown peer subcommand '{sub}' (expected list|add|remove|ping|relay)"),
+        )
+    }
+}
+
+fn cmd_connector(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(connector_help_text())
+        return ok(())
+    }
+
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora connector list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let items = c.list_connectors()?
+            if items.is_empty() {
+                emit("No custom connectors configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for item in items {
+                let slug = json_util.get_str(item, "slug") or ""
+                let name = json_util.get_str(item, "name") or ""
+                let base_url = json_util.get_str(item, "base_url") or ""
+                let auth_name = json_util.get_str(item, "auth_surrogate_name") or "-"
+                let op_ids: List[str] = []
+                if let some(ops) = json_util.get_list(item, "operations") {
+                    for op in ops {
+                        if let some(oid) = json_util.get_str(op, "id") {
+                            op_ids.push(oid)
+                        }
+                    }
+                }
+                let ops_str = if op_ids.is_empty() {
+                    "-"
+                } else {
+                    format.truncate(op_ids.join(", "), 48)
+                }
+                rows.push([slug, name, base_url, auth_name, ops_str])
+            }
+            emit(format.render_table(["SLUG", "NAME", "BASE_URL", "AUTH", "OPS"], rows))
+            return ok(())
+        }
+        "add" => {
+            validate_options(parsed, [], ["file"])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora connector add <slug> --file <path.toml>"))
+            }
+            let slug = parsed.positionals[2].trim()
+            if slug.is_empty() {
+                return err(error("connector slug must not be empty"))
+            }
+            let file_path = match parsed.get_opt("file") {
+                some(f) => {
+                    let ft = f.trim()
+                    if ft.is_empty() {
+                        return err(error("--file must not be empty"))
+                    }
+                    path.from_native(ft)
+                }
+                none => return err(error("--file <path.toml> is required"))
+            }
+            if !fs.is_file(file_path) {
+                return err(error("connector TOML file not found: {file_path}"))
+            }
+            let raw_toml = fs.read(file_path)?
+            let c = client.FloraClient.from_home(home)?
+            let saved = c.save_connector(slug, raw_toml)?
+            let saved_slug = json_util.get_str(saved, "slug") or slug
+            let base_url = json_util.get_str(saved, "base_url") or ""
+            let ops_count = match json_util.get_list(saved, "operations") {
+                some(xs) => xs.len()
+                none     => 0
+            }
+            emit(
+                format.green(
+                    "Saved connector '{saved_slug}' (base_url={base_url}, ops={ops_count})",
+                ),
+            )
+            return ok(())
+        }
+        "invoke" => {
+            validate_options(parsed, [], ["body"])?
+            if parsed.positionals.len() != 4 {
+                return err(
+                    error("usage: flora connector invoke <slug> <op_id> [--body <json>]"),
+                )
+            }
+            let slug = parsed.positionals[2].trim()
+            let op_id = parsed.positionals[3].trim()
+            if slug.is_empty() || op_id.is_empty() {
+                return err(error("connector slug and operation id must not be empty"))
+            }
+            let body_str = parsed.get_opt("body") or ""
+            let c = client.FloraClient.from_home(home)?
+            let res = c.invoke_connector(slug, op_id, Map[str, str](), body_str)?
+            let status = json_util.get_int(res, "status") or 0
+            let scrubbed = json_util.get_bool(res, "scrubbed") or false
+            let resp_body = json_util.get_str(res, "body") or ""
+            let scrub_tag = if scrubbed { " [scrubbed]" } else { "" }
+            emit(format.green("HTTP {status}{scrub_tag}"))
+            if !resp_body.is_empty() {
+                emit(resp_body)
+            }
+            return ok(())
+        }
+        _ => return err(
+            error("unknown connector subcommand '{sub}' (expected list|add|invoke)"),
+        )
+    }
+}
+
 /// Runs the Flora CLI for `argv`, emitting lines via `emit`.
 pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     let parsed = parse_argv(argv)?
@@ -2368,7 +2797,11 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         emit(top_help_text())
         return ok(())
     }
-    if parsed.has_help() && cmd != "daemon" && cmd != "egress" {
+    if parsed.has_help()
+        && cmd != "daemon"
+        && cmd != "egress"
+        && cmd != "peer"
+        && cmd != "connector" {
         emit(top_help_text())
         return ok(())
     }
@@ -2388,6 +2821,8 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "routine"    => cmd_routine(parsed, emit)
         "hook"       => cmd_hook(parsed, emit)
         "egress"     => cmd_egress(parsed, emit)
+        "connector"  => cmd_connector(parsed, emit)
+        "peer"       => cmd_peer(parsed, emit)
         "approvals"  => cmd_approvals(parsed, emit)
         "approve"    => cmd_approve(parsed, emit)
         "deny"       => cmd_deny(parsed, emit)

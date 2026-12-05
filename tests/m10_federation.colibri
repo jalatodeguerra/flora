@@ -1,0 +1,698 @@
+/// Milestone 10 / Wave 4A tests for hybrid local + cloud peer federation:
+/// PeerRegistry TOML persistence & validation, RelayDeduplicator, live two-daemon
+/// health ping + relay + @mention wakeup + EventBus + dedup, loop circuit breaker, and auth.
+import fs
+import http
+import httpd
+import json
+import path
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import orchestrator.federation
+import storage.db
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn mock_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    mode: str = "local",
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, mode, "0.1.0")
+}
+
+// ============================================================================
+// Test 1: PeerRegistry persistence, validation, masking, and RelayDeduplicator
+// ============================================================================
+
+test "M10 1: PeerRegistry persistence, validation, summary masking, and RelayDeduplicator bounded dedup" {
+    let tmp = fs.make_temp_dir("flora_m10_reg_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    // Missing peers.toml returns empty list
+    let empty_peers = federation.load_peers(tmp).expect("load empty peers")
+    assert_eq(empty_peers.len(), 0)
+
+    // Validation: reject invalid names
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "",
+                    url: "https://cloud.example.com",
+                    bearer_token: "tok-1",
+                },
+            )
+            .is_err(),
+    )
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "bad/peer",
+                    url: "https://cloud.example.com",
+                    bearer_token: "tok-1",
+                },
+            )
+            .is_err(),
+    )
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "bad@peer",
+                    url: "https://cloud.example.com",
+                    bearer_token: "tok-1",
+                },
+            )
+            .is_err(),
+    )
+
+    // Validation: reject non-HTTP(S) URLs and @ userinfo host spoofing
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "cloud",
+                    url: "ftp://cloud.example.com",
+                    bearer_token: "tok-1",
+                },
+            )
+            .is_err(),
+    )
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "cloud",
+                    url: "https://allowed.com@evil.com/v1",
+                    bearer_token: "tok-1",
+                },
+            )
+            .is_err(),
+    )
+
+    // Validation: reject empty bearer_token
+    assert(
+        federation
+            .upsert_peer(
+                tmp,
+                federation.PeerRecord {
+                    name: "cloud",
+                    url: "https://cloud.example.com",
+                    bearer_token: "   ",
+                },
+            )
+            .is_err(),
+    )
+
+    // Upsert peers out of alphabetical order with trailing slashes
+    let saved_z = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "zeta",
+                url: "https://zeta.example.com///",
+                bearer_token: "secret-zeta-token",
+                capabilities: ["rooms", "tasks", "rooms"],
+                enabled: false,
+            },
+        )
+        .expect("upsert zeta")
+    assert_eq(saved_z.url, "https://zeta.example.com")
+    assert_eq(saved_z.capabilities.len(), 2)
+    assert_eq(saved_z.enabled, false)
+
+    let reg = federation.PeerRegistry.new(tmp)
+    let alpha_peer = federation.PeerRecord {
+        name: "alpha.prod",
+        url: "http://127.0.0.1:7420/",
+        bearer_token: "secret-alpha-token",
+        capabilities: ["rooms"],
+        enabled: true,
+    }
+    let saved_a = reg.upsert(alpha_peer).expect("upsert alpha.prod")
+    assert_eq(saved_a.url, "http://127.0.0.1:7420")
+
+    let toml_path = path.join(tmp, "peers.toml")
+    assert(fs.is_file(toml_path), "expected peers.toml on disk")
+
+    // Deterministic sorted load
+    let loaded = federation.load_peers(tmp).expect("load peers")
+    assert_eq(loaded.len(), 2)
+    assert_eq(loaded[0].name, "alpha.prod")
+    assert_eq(loaded[0].bearer_token, "secret-alpha-token")
+    assert_eq(loaded[1].name, "zeta")
+    assert_eq(loaded[1].enabled, false)
+
+    // Summary masking (PeerSummary struct has no bearer_token field)
+    let summaries = federation.list_summaries(tmp).expect("list summaries")
+    assert_eq(summaries.len(), 2)
+    assert_eq(summaries[0].name, "alpha.prod")
+    assert_eq(summaries[0].url, "http://127.0.0.1:7420")
+    assert_eq(summaries[0].enabled, true)
+    assert_eq(summaries[1].name, "zeta")
+    assert_eq(summaries[1].enabled, false)
+
+    // get_peer + remove_peer
+    let fetched = federation.get_peer(tmp, "alpha.prod").expect("get_peer").expect("exists")
+    assert_eq(fetched.url, "http://127.0.0.1:7420")
+    assert_eq(federation.remove_peer(tmp, "alpha.prod").expect("remove"), true)
+    assert_eq(federation.remove_peer(tmp, "alpha.prod").expect("remove missing"), false)
+    assert(federation.get_peer(tmp, "alpha.prod").expect("get removed").is_none())
+
+    // RelayDeduplicator bounded memory eviction
+    let dedup = federation.RelayDeduplicator.new(3)
+    assert_eq(dedup.check_and_mark(""), false)
+    assert_eq(dedup.check_and_mark("   "), false)
+    assert_eq(dedup.len(), 0)
+
+    assert_eq(dedup.check_and_mark("msg-1"), false)
+    assert_eq(dedup.check_and_mark("msg-1"), true)
+    assert_eq(dedup.check_and_mark("msg-2"), false)
+    assert_eq(dedup.check_and_mark("msg-3"), false)
+    assert_eq(dedup.len(), 3)
+
+    // Adding msg-4 evicts oldest ("msg-1") while preserving msg-2 and msg-3
+    assert_eq(dedup.check_and_mark("msg-4"), false)
+    assert_eq(dedup.len(), 3)
+    assert_eq(dedup.check_and_mark("msg-2"), true)
+    assert_eq(dedup.check_and_mark("msg-3"), true)
+    assert_eq(dedup.check_and_mark("msg-4"), true)
+    assert_eq(dedup.check_and_mark("msg-1"), false)
+}
+
+// ============================================================================
+// Test 2: Live two-daemon federation (local_srv <-> cloud_srv)
+// ============================================================================
+
+fn client_test2_live_two_daemon_federation(
+    local_base: str,
+    local_token: str,
+    local_ctx: context.DaemonContext,
+    local_srv: httpd.Server,
+    cloud_base: str,
+    cloud_token: str,
+    cloud_ctx: context.DaemonContext,
+    cloud_srv: httpd.Server,
+) {
+    defer {
+        local_ctx.bus.close_all()
+        cloud_ctx.bus.close_all()
+        local_srv.stop(0.0)
+        cloud_srv.stop(0.0)
+    }
+
+    let local_hdrs = auth_headers(local_token)
+    let cloud_hdrs = auth_headers(cloud_token)
+
+    // 1. Register cloud peer on local_srv
+    let reg_b = json_util.obj()
+    reg_b.set_str("name", "cloud")
+    reg_b.set_str("url", "{cloud_base}/")
+    reg_b.set_str("bearer_token", cloud_token)
+    reg_b.set_list(
+        "capabilities",
+        [json.Value.str("rooms"), json.Value.str("tasks")],
+    )
+    reg_b.set_bool("enabled", true)
+
+    let reg_resp = http
+        .request("POST", "{local_base}/v1/federation/peers", local_hdrs, reg_b.to_stable_json())
+        .expect("POST /v1/federation/peers")
+    assert_eq(reg_resp.status, 201)
+    assert(!reg_resp.body.contains(cloud_token), "POST peer response leaked bearer_token")
+    let reg_j = json.parse(reg_resp.body).expect("parse reg")
+    assert_eq(json_util.get_str(reg_j, "name"), some("cloud"))
+    assert_eq(json_util.get_str(reg_j, "url"), some(cloud_base))
+    assert_eq(json_util.get_bool(reg_j, "enabled"), some(true))
+
+    // Verify GET /v1/federation/peers never contains bearer_token
+    let list_resp = http
+        .request("GET", "{local_base}/v1/federation/peers", local_hdrs, "")
+        .expect("GET /v1/federation/peers")
+    assert_eq(list_resp.status, 200)
+    assert(!list_resp.body.contains(cloud_token), "GET peers response leaked bearer_token")
+    let peers_list = json_util
+        .get_list(json.parse(list_resp.body).expect("parse list"), "peers")
+        .expect("peers")
+    assert_eq(peers_list.len(), 1)
+    assert(peers_list[0].get("bearer_token").is_none(), "peer summary must not have bearer_token")
+
+    // Verify GET /v1/audit on local_srv has peer_registered and never contains bearer_token
+    let audit_resp = http
+        .request("GET", "{local_base}/v1/audit?limit=50", local_hdrs, "")
+        .expect("GET /v1/audit")
+    assert_eq(audit_resp.status, 200)
+    assert(!audit_resp.body.contains(cloud_token), "audit log leaked bearer_token")
+    assert(audit_resp.body.contains("peer_registered"), "expected peer_registered in audit log")
+
+    // 2. Live ping against cloud_srv /v1/health
+    let ping_resp = http
+        .request("POST", "{local_base}/v1/federation/peers/cloud/ping", local_hdrs, "")
+        .expect("POST /v1/federation/peers/cloud/ping")
+    assert_eq(ping_resp.status, 200)
+    let ping_j = json.parse(ping_resp.body).expect("parse ping")
+    assert_eq(json_util.get_bool(ping_j, "reachable"), some(true))
+    assert_eq(json_util.get_str(ping_j, "mode"), some("cloud"))
+    assert_eq(json_util.get_str(ping_j, "version"), some("0.1.0"))
+
+    // 3. Create group `payments` + room `#backend` with `@backend-bot` on cloud_srv
+    let grp_b = json_util.obj()
+    grp_b.set_str("name", "payments")
+    assert_eq(
+        http
+            .request("POST", "{cloud_base}/v1/groups", cloud_hdrs, grp_b.to_stable_json())
+            .expect("cloud POST group").status,
+        201,
+    )
+
+    let bot_b = json_util.obj()
+    bot_b.set_str("name", "backend-bot")
+    bot_b.set_str("role", "implementer")
+    bot_b.set_str("model", "deepseek/deepseek-chat")
+    assert_eq(
+        http
+            .request("POST", "{cloud_base}/v1/bots", cloud_hdrs, bot_b.to_stable_json())
+            .expect("cloud POST bot").status,
+        201,
+    )
+
+    let rm_b = json_util.obj()
+    rm_b.set_str("name", "backend")
+    rm_b.set_str("group", "payments")
+    rm_b.set_str("purpose", "Cloud payments backend")
+    let rm_resp = http
+        .request("POST", "{cloud_base}/v1/rooms", cloud_hdrs, rm_b.to_stable_json())
+        .expect("cloud POST room")
+    assert_eq(rm_resp.status, 201)
+    let cloud_room_id = json_util
+        .get_str(json.parse(rm_resp.body).expect("parse room").get("room").expect("r"), "id")
+        .expect("cloud_room_id")
+
+    let mem_b = json_util.obj()
+    mem_b.set_str("bot", "backend-bot")
+    assert_eq(
+        http
+            .request(
+                "POST",
+                "{cloud_base}/v1/rooms/{cloud_room_id}/members",
+                cloud_hdrs,
+                mem_b.to_stable_json(),
+            )
+            .expect("add backend-bot to room").status,
+        201,
+    )
+
+    // Subscribe to cloud EventBus before relaying
+    let (_sub_id, cloud_ch) = cloud_ctx.bus.subscribe()
+
+    // 4. Outbound relay from local_srv -> cloud_srv with @backend-bot mention + secret to scrub
+    let relay_b = json_util.obj()
+    relay_b.set_str("source_peer", "local-dev")
+    relay_b.set_str("group_name", "payments")
+    relay_b.set_str("room_name", "backend")
+    relay_b.set_str("sender_bot", "chief")
+    relay_b.set_str(
+        "content",
+        "@backend-bot please verify invoice webhook with key sk-ant-leaked999999",
+    )
+    relay_b.set_str("origin_message_id", "orig-msg-001")
+
+    let relay_resp = http
+        .request(
+            "POST",
+            "{local_base}/v1/federation/peers/cloud/relay",
+            local_hdrs,
+            relay_b.to_stable_json(),
+        )
+        .expect("POST outbound relay")
+    assert_eq(relay_resp.status, 200)
+    let rj = json.parse(relay_resp.body).expect("parse relay resp")
+    assert_eq(json_util.get_bool(rj, "accepted"), some(true))
+    assert_eq(json_util.get_bool(rj, "deduplicated"), some(false))
+    assert_eq(json_util.get_str(rj, "room_id"), some(cloud_room_id))
+    assert_eq(json_util.get_int(rj, "hop_count"), some(1))
+    let wakeups = json_util.get_int(rj, "wakeups") or 0
+    assert(wakeups >= 1, "expected wakeups >= 1 for @backend-bot, got {wakeups}")
+
+    // Verify message persisted in cloud_srv room and secret was scrubbed
+    let msgs_resp = http
+        .request("GET", "{cloud_base}/v1/rooms/{cloud_room_id}/messages?limit=20", cloud_hdrs, "")
+        .expect("GET cloud room messages")
+    assert_eq(msgs_resp.status, 200)
+    let cloud_msgs = json_util
+        .get_list(json.parse(msgs_resp.body).expect("parse cloud msgs"), "messages")
+        .expect("messages")
+    assert_eq(cloud_msgs.len(), 1)
+    let msg_content = json_util.get_str(cloud_msgs[0], "content") or ""
+    assert(msg_content.contains("[peer:local-dev/chief]"), "expected peer sender prefix")
+    assert(msg_content.contains("@backend-bot"), "expected mention preserved")
+    assert(!msg_content.contains("sk-ant-leaked999999"), "expected secret scrubbed")
+    assert(msg_content.contains("[REDACTED:API_KEY]"), "expected API_KEY redaction marker")
+
+    // Verify federation_relay event fired on cloud EventBus
+    let mut saw_fed_ev = false
+    for _ in 0..5 {
+        if let some((_, some(ev))) = task.select([cloud_ch], timeout: 0.2) {
+            if ev.event_type == "federation_relay" {
+                assert_eq(ev.room_id, some(cloud_room_id))
+                assert(ev.payload_json.contains("local-dev"))
+                saw_fed_ev = true
+                break
+            }
+        } else {
+            break
+        }
+    }
+    assert(saw_fed_ev, "expected federation_relay event on cloud EventBus")
+
+    // 5. Re-sending the same origin_message_id deduplicates without duplicating room message
+    let dup_resp = http
+        .request(
+            "POST",
+            "{local_base}/v1/federation/peers/cloud/relay",
+            local_hdrs,
+            relay_b.to_stable_json(),
+        )
+        .expect("POST duplicate relay")
+    assert_eq(dup_resp.status, 200)
+    let dup_j = json.parse(dup_resp.body).expect("parse dup")
+    assert_eq(json_util.get_bool(dup_j, "accepted"), some(true))
+    assert_eq(json_util.get_bool(dup_j, "deduplicated"), some(true))
+    assert_eq(json_util.get_str(dup_j, "origin_message_id"), some("orig-msg-001"))
+
+    let msgs_after_dup = json_util
+        .get_list(
+            json
+                .parse(
+                    http
+                        .request(
+                            "GET",
+                            "{cloud_base}/v1/rooms/{cloud_room_id}/messages?limit=20",
+                            cloud_hdrs,
+                            "",
+                        )
+                        .expect("GET cloud room messages after dup").body,
+                )
+                .expect("parse msgs after dup"),
+            "messages",
+        )
+        .expect("messages")
+    assert_eq(msgs_after_dup.len(), 1)
+
+    // 6. Delete peer cleanup
+    let del_resp = http
+        .request("DELETE", "{local_base}/v1/federation/peers/cloud", local_hdrs, "")
+        .expect("DELETE peer")
+    assert_eq(del_resp.status, 200)
+    assert_eq(
+        json_util.get_bool(json.parse(del_resp.body).expect("parse del"), "removed"),
+        some(true),
+    )
+
+    let del_missing = http
+        .request("DELETE", "{local_base}/v1/federation/peers/cloud", local_hdrs, "")
+        .expect("DELETE missing peer")
+    assert_eq(del_missing.status, 404)
+}
+
+test "M10 2: live two-daemon federation peer registration, ping, relay, wakeups, EventBus, and dedup" {
+    let tmp_local = fs.make_temp_dir("flora_m10_local_").expect("tmp local")
+    let tmp_cloud = fs.make_temp_dir("flora_m10_cloud_").expect("tmp cloud")
+    defer {
+        let _ = fs.remove_tree(tmp_local)
+        let _ = fs.remove_tree(tmp_cloud)
+    }
+
+    let local_token = "m10-local-bearer-token"
+    let cloud_token = "m10-cloud-secret-bearer-token-999"
+
+    let local_ctx = new_test_context(tmp_local, local_token, "local")
+    let cloud_ctx = new_test_context(tmp_cloud, cloud_token, "cloud")
+    defer {
+        let _ = local_ctx.db.close()
+        let _ = cloud_ctx.db.close()
+    }
+
+    let local_srv = server.start_server(local_ctx, "127.0.0.1", 0).expect("start local_srv")
+    let cloud_srv = server.start_server(cloud_ctx, "127.0.0.1", 0).expect("start cloud_srv")
+    let local_base = "http://{local_srv.addr()}"
+    let cloud_base = "http://{cloud_srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(local_srv, server.build_handler(local_ctx)))
+    g.go(serve_handler(cloud_srv, server.build_handler(cloud_ctx)))
+    g.go(server_guard(local_srv, local_ctx.bus, 12.0))
+    g.go(server_guard(cloud_srv, cloud_ctx.bus, 12.0))
+    g.go(
+        client_test2_live_two_daemon_federation(
+            local_base,
+            local_token,
+            local_ctx,
+            local_srv,
+            cloud_base,
+            cloud_token,
+            cloud_ctx,
+            cloud_srv,
+        ),
+    )
+    g.join_all()
+}
+
+// ============================================================================
+// Test 3: Federation loop circuit breaker & auth enforcement
+// ============================================================================
+
+class MockHitCounter {
+    hits: int
+}
+
+fn client_test3_circuit_breaker_and_auth(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+    mock_base: str,
+    mock_srv: httpd.Server,
+    counter: MockHitCounter,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. All federation routes enforce bearer authentication (401 when unauthenticated)
+    assert_eq(
+        http
+            .request("GET", "{base}/v1/federation/peers", {:}, "")
+            .expect("unauth GET peers").status,
+        401,
+    )
+    assert_eq(
+        http
+            .request(
+                "POST",
+                "{base}/v1/federation/peers",
+                {:},
+                r#"{"name":"x","url":"http://127.0.0.1:1","bearer_token":"t"}"#,
+            )
+            .expect("unauth POST peers").status,
+        401,
+    )
+    assert_eq(
+        http
+            .request("DELETE", "{base}/v1/federation/peers/x", {:}, "")
+            .expect("unauth DELETE peer").status,
+        401,
+    )
+    assert_eq(
+        http
+            .request("POST", "{base}/v1/federation/peers/x/ping", {:}, "")
+            .expect("unauth POST ping").status,
+        401,
+    )
+    assert_eq(
+        http
+            .request(
+                "POST",
+                "{base}/v1/federation/peers/x/relay",
+                {:},
+                r#"{"room_name":"r","content":"hi"}"#,
+            )
+            .expect("unauth POST peer relay").status,
+        401,
+    )
+    assert_eq(
+        http
+            .request(
+                "POST",
+                "{base}/v1/federation/relay",
+                {"content-type": "application/json"},
+                r#"{"source_peer":"p","room_name":"r","content":"hi"}"#,
+            )
+            .expect("unauth POST inbound relay").status,
+        401,
+    )
+
+    // 2. Inbound POST /v1/federation/relay with hop_count > max_hops returns HTTP 429
+    let over_hop = json_util.obj()
+    over_hop.set_str("source_peer", "cloud")
+    over_hop.set_str("group_name", "payments")
+    over_hop.set_str("room_name", "backend")
+    over_hop.set_str("sender_bot", "bot")
+    over_hop.set_str("content", "looping message")
+    over_hop.set_int("hop_count", 5)
+    over_hop.set_int("max_hops", 4)
+    let over_resp = http
+        .request("POST", "{base}/v1/federation/relay", hdrs, over_hop.to_stable_json())
+        .expect("POST inbound over hop")
+    assert_eq(over_resp.status, 429)
+
+    // 3. send_relay refuses BEFORE making any HTTP call when hop_count >= max_hops
+    let peer = federation.PeerRecord {
+        name: "mock-peer",
+        url: mock_base,
+        bearer_token: "super-secret-mock-token",
+        capabilities: ["rooms"],
+        enabled: true,
+    }
+    let blocked = federation.send_relay(
+        peer,
+        federation.RelayMessage {
+            source_peer: "local",
+            group_name: "payments",
+            room_name: "backend",
+            sender_bot: "chief",
+            content: "should not hit network",
+            hop_count: 4,
+            max_hops: 4,
+        },
+    )
+    assert(blocked.is_err(), "expected send_relay to fail at hop limit")
+    assert(blocked.err().expect("err").message().contains("hop limit"))
+    assert_eq(counter.hits, 0)
+
+    // Also verify outbound route returns 429 when hop_count >= max_hops
+    let reg_b = json_util.obj()
+    reg_b.set_str("name", "mock-peer")
+    reg_b.set_str("url", mock_base)
+    reg_b.set_str("bearer_token", "super-secret-mock-token")
+    assert_eq(
+        http
+            .request("POST", "{base}/v1/federation/peers", hdrs, reg_b.to_stable_json())
+            .expect("register mock-peer").status,
+        201,
+    )
+
+    let out_over = json_util.obj()
+    out_over.set_str("room_name", "backend")
+    out_over.set_str("content", "looping outbound")
+    out_over.set_int("hop_count", 4)
+    out_over.set_int("max_hops", 4)
+    let out_over_resp = http
+        .request(
+            "POST",
+            "{base}/v1/federation/peers/mock-peer/relay",
+            hdrs,
+            out_over.to_stable_json(),
+        )
+        .expect("POST outbound over hop")
+    assert_eq(out_over_resp.status, 429)
+    assert_eq(counter.hits, 0)
+
+    // 4. probe_peer never leaks bearer_token when peer returns error status
+    let bad_status = federation.probe_peer(peer)
+    assert_eq(bad_status.reachable, false)
+    let err_txt = bad_status.error or ""
+    assert(!err_txt.contains("super-secret-mock-token"), "probe_peer error leaked bearer_token")
+}
+
+test "M10 3: federation loop circuit breaker (429), zero-HTTP send_relay guard, and 401 auth enforcement" {
+    let tmp = fs.make_temp_dir("flora_m10_cb_").expect("tmp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let counter = MockHitCounter { hits: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/federation/relay",
+        fn(_req) {
+            counter.hits += 1
+            return ok(httpd.text(200, r#"{"accepted":true}"#))
+        },
+    )
+    mock_router.get(
+        "/v1/health",
+        fn(_req) => ok(httpd.text(500, "internal error")),
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let mock_base = "http://{mock_srv.addr()}"
+
+    let token = "m10-cb-token"
+    let ctx = new_test_context(tmp, token, "local")
+    defer {
+        let _ = ctx.db.close()
+    }
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon")
+    let base = "http://{srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(serve_handler(srv, server.build_handler(ctx)))
+    g.go(mock_guard(mock_srv, 10.0))
+    g.go(server_guard(srv, ctx.bus, 10.0))
+    g.go(
+        client_test3_circuit_breaker_and_auth(
+            base,
+            token,
+            ctx,
+            srv,
+            mock_base,
+            mock_srv,
+            counter,
+        ),
+    )
+    g.join_all()
+}

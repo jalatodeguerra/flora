@@ -2,10 +2,12 @@
 import fs
 import httpd
 import json
+import os
 import path
 import str
 import toml
 import core.config
+import core.connectors
 import core.egress
 import core.events
 import core.json_util
@@ -472,6 +474,210 @@ fn handle_register_egress_credential(
     return ok(ctx.json_created(egress_summary_to_json(summary)))
 }
 
+fn connector_op_to_json(op: connectors.ConnectorOp) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("id", op.id)
+    b.set_str("method", op.method)
+    b.set_str("path_template", op.path_template)
+    b.set_str("description", op.description)
+    b.set_str("risk_level", op.risk_level)
+    return b.build()
+}
+
+fn connector_spec_to_json(spec: connectors.ConnectorSpec) -> json.Value {
+    let host_vals: List[json.Value] = []
+    for h in spec.allowed_hosts {
+        host_vals.push(json.Value.str(h))
+    }
+    let op_vals: List[json.Value] = []
+    for op in spec.operations {
+        op_vals.push(connector_op_to_json(op))
+    }
+    let b = json_util.obj()
+    b.set_str("slug", spec.slug)
+    b.set_str("name", spec.name)
+    b.set_str("description", spec.description)
+    b.set_str("base_url", spec.base_url)
+    b.set_str("auth_header", spec.auth_header)
+    b.set_str("auth_prefix", spec.auth_prefix)
+    b.set_str_opt("auth_surrogate_name", spec.auth_surrogate_name)
+    b.set_list("allowed_hosts", host_vals)
+    b.set_list("operations", op_vals)
+    return b.build()
+}
+
+fn handle_list_connectors(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let specs = connectors.list_connectors(ctx.home)?
+    let items: List[json.Value] = []
+    for spec in specs {
+        items.push(connector_spec_to_json(spec))
+    }
+    let out = json_util.obj()
+    out.set_list("connectors", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_save_connector(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let slug = match json_util.get_str(body, "slug") {
+        some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                return err(httpd.fail(400, "field 'slug' must not be empty"))
+            }
+            t
+        }
+        none => return err(httpd.fail(400, "missing required string field 'slug'"))
+    }
+    let raw_toml = match json_util.get_str(body, "toml") {
+        some(t) => {
+            if t.trim().is_empty() {
+                return err(httpd.fail(400, "field 'toml' must not be empty"))
+            }
+            t
+        }
+        none => return err(httpd.fail(400, "missing required string field 'toml'"))
+    }
+
+    let spec = match connectors.save_connector_toml(ctx.home, slug, raw_toml) {
+        ok(s)  => s
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("slug", spec.slug)
+    audit_detail.set_str("base_url", spec.base_url)
+    audit_detail.set_int("operations_count", spec.operations.len())
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "connector_saved",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    return ok(ctx.json_created(connector_spec_to_json(spec)))
+}
+
+fn handle_invoke_connector(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let slug = req.param("slug").expect("route param slug")
+    let spec = match connectors.load_connector(ctx.home, slug) {
+        ok(some(s)) => s
+        ok(none)    => return err(httpd.fail(404, "connector not found: {slug}"))
+        err(e)      => return err(httpd.fail(400, e.message()))
+    }
+
+    let body = ctx.parse_json_body(req)?
+    let operation = match json_util.get_str(body, "operation") {
+        some(op) => {
+            let t = op.trim()
+            if t.is_empty() {
+                return err(httpd.fail(400, "field 'operation' must not be empty"))
+            }
+            t
+        }
+        none => return err(httpd.fail(400, "missing required string field 'operation'"))
+    }
+
+    let params = Map[str, str]()
+    if let some(pval) = body.get("params") {
+        if pval.kind() != "null" {
+            let pmap = match pval.as_map() {
+                some(m) => m
+                none    => return err(httpd.fail(400, "field 'params' must be a JSON object"))
+            }
+            for (pk, pv) in pmap {
+                if let some(s) = pv.as_str() {
+                    params[pk] = s
+                } else if let some(n) = pv.as_int() {
+                    params[pk] = n.to_str()
+                } else if let some(b) = pv.as_bool() {
+                    params[pk] = if b { "true" } else { "false" }
+                } else {
+                    return err(
+                        httpd.fail(400, "param '{pk}' must be a string, integer, or boolean"),
+                    )
+                }
+            }
+        }
+    }
+
+    let req_body = match body.get("body") {
+        some(bval) => if bval.kind() == "null" {
+            ""
+        } else {
+            match bval.as_str() {
+                some(s) => s
+                none    => return err(httpd.fail(400, "field 'body' must be a string"))
+            }
+        }
+        none => ""
+    }
+
+    let req_allow_private = match body.get("allow_private_egress") {
+        some(aval) => if aval.kind() == "null" {
+            false
+        } else {
+            match aval.as_bool() {
+                some(b) => b
+                none => return err(
+                    httpd.fail(400, "field 'allow_private_egress' must be a boolean"),
+                )
+            }
+        }
+        none => false
+    }
+    let env_allow = (os.env("FLORA_ALLOW_PRIVATE_CONNECTORS") or "").trim() == "1"
+    let allow_private = req_allow_private && env_allow
+
+    let res = match connectors.invoke_connector(
+        spec,
+        operation,
+        params,
+        req_body,
+        ctx.vault,
+        some(ctx.bus),
+        none,
+        allow_private,
+    ) {
+        ok(r)  => r
+        err(e) => return err(httpd.fail(400, ctx.vault.scrub_response(e.message())))
+    }
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("slug", spec.slug)
+    audit_detail.set_str("operation", operation)
+    audit_detail.set_int("status", res.status)
+    audit_detail.set_bool("scrubbed", res.scrubbed)
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "connector_invoked",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    let out = json_util.obj()
+    out.set_int("status", res.status)
+    out.set_str("body", res.body)
+    out.set_bool("scrubbed", res.scrubbed)
+    return ok(ctx.json_ok(out.build()))
+}
+
 /// Registers all operational, catalog, rules, telemetry, audit, and SSE event routes on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/health", fn(req) => handle_health(ctx, req))
@@ -485,5 +691,8 @@ pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.post("/v1/models/refresh", fn(req) => handle_refresh_models(ctx, req))
     router.get("/v1/egress/credentials", fn(req) => handle_list_egress_credentials(ctx, req))
     router.post("/v1/egress/credentials", fn(req) => handle_register_egress_credential(ctx, req))
+    router.get("/v1/connectors", fn(req) => handle_list_connectors(ctx, req))
+    router.post("/v1/connectors", fn(req) => handle_save_connector(ctx, req))
+    router.post("/v1/connectors/:slug/invoke", fn(req) => handle_invoke_connector(ctx, req))
     router.get("/v1/events", fn(req) => handle_events_sse(ctx, req))
 }

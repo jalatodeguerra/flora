@@ -1,0 +1,768 @@
+/// Persistent `egress.toml` loader and declarative custom API connectors (`<home>/connectors/<slug>.toml`).
+import fs
+import http
+import log
+import os
+import path
+import str
+import toml
+import url
+import core.egress
+import core.events
+import core.json_util
+import core.redaction
+
+/// Single HTTP operation exposed by a declarative `ConnectorSpec`.
+pub struct ConnectorOp {
+    pub id: str
+    pub method: str
+    pub path_template: str
+    pub description: str
+    pub risk_level: str = "readonly"
+}
+
+/// Declarative custom HTTP/REST connector specification loaded from `<home>/connectors/<slug>.toml`.
+pub struct ConnectorSpec {
+    pub slug: str
+    pub name: str
+    pub description: str
+    pub base_url: str
+    pub auth_header: str = "Authorization"
+    pub auth_prefix: str = "Bearer "
+    pub auth_surrogate_name: str? = none
+    pub allowed_hosts: List[str]
+    pub operations: List[ConnectorOp]
+}
+
+/// Result returned by `invoke_connector` after SurrogateVault substitution and response scrubbing.
+pub struct ConnectorResult {
+    pub status: int
+    pub body: str
+    pub scrubbed: bool
+}
+
+fn trim_trailing_slashes(raw: str) -> str {
+    let mut s = raw.trim()
+    while s.ends_with("/") && s.len() > 1 {
+        s = s[0..(s.len() - 1)]
+    }
+    return s
+}
+
+fn is_ascii_digit(c: char) -> bool => c >= '0' && c <= '9'
+
+fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if !is_ascii_digit(c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_hex_segment(s: str) -> bool {
+    if !s.starts_with("0x") || s.len() <= 2 {
+        return false
+    }
+    for c in s[2..s.len()].chars() {
+        let ok_hex = is_ascii_digit(c) || (c >= 'a' && c <= 'f')
+        if !ok_hex {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_all_zero_hex(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if c != '0' {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_ipv6_loopback_or_unspecified(h: str) -> bool {
+    if h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::" || h == "0:0:0:0:0:0:0:0" {
+        return true
+    }
+    let parts = h.split(":")
+    if parts.len() < 3 {
+        return false
+    }
+    let last_idx = parts.len() - 1
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue
+        }
+        if i == last_idx && (part == "1" || part == "01" || part == "001" || part == "0001") {
+            continue
+        }
+        if !is_all_zero_hex(part) {
+            return false
+        }
+    }
+    return true
+}
+
+fn parse_ipv4_octets(h: str) -> List[int]? {
+    let parts = h.split(".")
+    if parts.len() != 4 {
+        return none
+    }
+    let octets: List[int] = []
+    for p in parts {
+        if !is_all_digits(p) || p.len() > 3 {
+            return none
+        }
+        let val = match str.parse_int(p) {
+            ok(n)  => n
+            err(_) => return none
+        }
+        if val < 0 || val > 255 {
+            return none
+        }
+        octets.push(val)
+    }
+    return some(octets)
+}
+
+fn is_numeric_shorthand_ipv4(h: str) -> bool {
+    let parts = h.split(".")
+    if parts.is_empty() || parts.len() > 4 {
+        return false
+    }
+    for p in parts {
+        if !(is_all_digits(p) || is_hex_segment(p)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Returns `true` if `host` refers to localhost, link-local/cloud metadata,
+/// RFC1918/CGNAT private IPv4, or loopback/unspecified/ULA/link-local IPv6.
+pub fn is_blocked_ssrf_host(host: str) -> bool {
+    let mut h = host.trim().to_lower()
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = h[1..(h.len() - 1)]
+    }
+    while h.ends_with(".") && h.len() > 1 {
+        h = h[0..(h.len() - 1)]
+    }
+    if let some(pct) = h.find("%") {
+        h = h[0..pct]
+    }
+    if h.is_empty() {
+        return true
+    }
+
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal") {
+        return true
+    }
+
+    if h.contains(":") {
+        if h.starts_with("::ffff:") {
+            return is_blocked_ssrf_host(h[7..h.len()])
+        }
+        if is_ipv6_loopback_or_unspecified(h) {
+            return true
+        }
+        if h.starts_with("fc") || h.starts_with("fd") {
+            return true
+        }
+        if h.starts_with("fe8")
+            || h.starts_with("fe9")
+            || h.starts_with("fea")
+            || h.starts_with("feb") {
+            return true
+        }
+        return false
+    }
+
+    if let some(octets) = parse_ipv4_octets(h) {
+        let a = octets[0]
+        let b = octets[1]
+        if a == 127 || a == 0 || a == 10 {
+            return true
+        }
+        if a == 169 && b == 254 {
+            return true
+        }
+        if a == 192 && b == 168 {
+            return true
+        }
+        if a == 172 && b >= 16 && b <= 31 {
+            return true
+        }
+        if a == 100 && b >= 64 && b <= 127 {
+            return true
+        }
+        return false
+    }
+
+    if is_numeric_shorthand_ipv4(h) {
+        return true
+    }
+
+    return false
+}
+
+/// Loads env-backed surrogate credentials from optional `<home>/egress.toml` into `vault`.
+/// Rejects any entry containing a plaintext `secret` key, and skips unset/empty env vars gracefully.
+pub fn load_egress_config_into_vault(home: str, vault: egress.SurrogateVault) -> Result[int] {
+    let cfg_path = path.join(home, "egress.toml")
+    if !fs.exists(cfg_path) {
+        return ok(0)
+    }
+
+    let raw = fs.read(cfg_path)?
+    let root = toml.parse(raw)?
+    if root.get("secret").is_some() {
+        return err("egress.toml must not contain plaintext 'secret'; use 'env_var' instead")
+    }
+
+    let creds_val = match root.get("credentials") {
+        some(v) => v
+        none    => return ok(0)
+    }
+    let creds_list = match creds_val.as_list() {
+        some(xs) => xs
+        none     => return err("egress.toml 'credentials' must be an array of tables")
+    }
+
+    let mut loaded = 0
+    for entry in creds_list {
+        if entry.kind() != "map" {
+            return err("egress.toml [[credentials]] entries must be tables")
+        }
+        if entry.get("secret").is_some() {
+            let err_name = (json_util.get_str(entry, "name") or "").trim()
+            if err_name.is_empty() {
+                return err(
+                    "egress.toml credential must not contain plaintext 'secret'; use 'env_var' instead",
+                )
+            }
+            return err(
+                "egress.toml credential '{err_name}' must not contain plaintext 'secret'; use 'env_var' instead",
+            )
+        }
+
+        let name = (json_util.get_str(entry, "name") or "").trim()
+        if name.is_empty() {
+            return err("egress.toml [[credentials]] entry missing required 'name'")
+        }
+        let env_var = (json_util.get_str(entry, "env_var") or "").trim()
+        if env_var.is_empty() {
+            return err("egress.toml credential '{name}' missing required 'env_var'")
+        }
+
+        let raw_hosts = match json_util.get_list(entry, "allowed_hosts") {
+            some(xs) => xs
+            none => return err(
+                "egress.toml credential '{name}' missing required 'allowed_hosts'",
+            )
+        }
+        let allowed_hosts: List[str] = []
+        for hval in raw_hosts {
+            match hval.as_str() {
+                some(hs) => allowed_hosts.push(hs)
+                none => return err(
+                    "egress.toml credential '{name}' allowed_hosts items must be strings",
+                )
+            }
+        }
+
+        let require_https = match entry.get("require_https") {
+            some(v) => match v.as_bool() {
+                some(b) => b
+                none => return err(
+                    "egress.toml credential '{name}' require_https must be a boolean",
+                )
+            }
+            none => true
+        }
+
+        let env_val = match os.env(env_var) {
+            some(v) => v.trim()
+            none    => ""
+        }
+        if env_val.is_empty() {
+            log.warn_with(
+                "skipping egress credential with unset or empty environment variable",
+                {"name": name, "env_var": env_var},
+            )
+            continue
+        }
+
+        let _ = vault.register(name, env_val, allowed_hosts, require_https)?
+        loaded += 1
+    }
+
+    return ok(loaded)
+}
+
+/// Sanitizes a connector slug into lowercase `[a-z0-9-]` and rejects traversal tokens (`/`, `\`, `..`, `\0`).
+pub fn sanitize_connector_slug(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.contains("..")
+        || trimmed.contains("/")
+        || trimmed.contains("\\")
+        || trimmed.contains("\0") {
+        return ""
+    }
+
+    let sb = StrBuilder()
+    let mut prev_dash = false
+    for c in trimmed.to_lower().chars() {
+        let is_ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if is_ok {
+            sb.push_char(c)
+            prev_dash = false
+        } else if !prev_dash {
+            sb.push_char('-')
+            prev_dash = true
+        }
+    }
+
+    let mut out = sb.to_str()
+    while out.starts_with("-") {
+        out = out[1..out.len()]
+    }
+    while out.ends_with("-") {
+        out = out[0..(out.len() - 1)]
+    }
+    return out
+}
+
+fn is_supported_method(method: str) -> bool {
+    return match method {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" => true
+        _                                                    => false
+    }
+}
+
+/// Parses and validates a declarative connector TOML definition.
+/// Scans `raw_toml` with `redaction.scan_memory_write`, checks `base_url` against `allowed_hosts`,
+/// and enforces `risk_level = "external"` on all non-`GET`/`HEAD` operations.
+pub fn parse_connector_toml(slug: str, raw_toml: str) -> Result[ConnectorSpec] {
+    let clean_slug = sanitize_connector_slug(slug)
+    if clean_slug.is_empty() {
+        return err("invalid connector slug '{slug}'")
+    }
+
+    let scan = redaction.scan_memory_write(raw_toml)
+    if !scan.safe {
+        let reason = scan.reason or "suspicious content detected"
+        return err("connector TOML rejected by security scan: {reason}")
+    }
+
+    let root = toml.parse(raw_toml)?
+    let name_raw = (json_util.get_str(root, "name") or "").trim()
+    let name = if name_raw.is_empty() { clean_slug } else { name_raw }
+    let description = (json_util.get_str(root, "description") or "").trim()
+
+    let raw_base_url = (json_util.get_str(root, "base_url") or "").trim()
+    if raw_base_url.is_empty() {
+        return err("connector '{clean_slug}' missing required 'base_url'")
+    }
+    let clean_base_url = trim_trailing_slashes(raw_base_url)
+    let (base_host, _base_scheme) = egress.extract_host_and_scheme(clean_base_url)?
+
+    let raw_hosts = match json_util.get_list(root, "allowed_hosts") {
+        some(xs) => xs
+        none     => return err("connector '{clean_slug}' missing required 'allowed_hosts'")
+    }
+    if raw_hosts.is_empty() {
+        return err("connector '{clean_slug}' must specify at least one allowed host")
+    }
+    let allowed_hosts: List[str] = []
+    for hval in raw_hosts {
+        let h = match hval.as_str() {
+            some(s) => s.trim().to_lower()
+            none    => return err("connector '{clean_slug}' allowed_hosts items must be strings")
+        }
+        if h.is_empty()
+            || h.contains("://")
+            || h.contains("/")
+            || h.contains("@")
+            || h.contains("\\") {
+            return err("connector '{clean_slug}' has invalid allowed host '{h}'")
+        }
+        if !allowed_hosts.contains(h) {
+            allowed_hosts.push(h)
+        }
+    }
+
+    let mut base_allowed = false
+    for pat in allowed_hosts {
+        if egress.host_matches(base_host, pat) {
+            base_allowed = true
+            break
+        }
+    }
+    if !base_allowed {
+        return err(
+            "connector '{clean_slug}' base_url host '{base_host}' does not match allowed_hosts",
+        )
+    }
+
+    let auth_header = match root.get("auth_header") {
+        some(v) => match v.as_str() {
+            some(s) => {
+                let t = s.trim()
+                if t.is_empty() { "Authorization" } else { t }
+            }
+            none => return err("connector '{clean_slug}' field 'auth_header' must be a string")
+        }
+        none => "Authorization"
+    }
+
+    let auth_prefix = match root.get("auth_prefix") {
+        some(v) => match v.as_str() {
+            some(s) => s
+            none    => return err("connector '{clean_slug}' field 'auth_prefix' must be a string")
+        }
+        none => "Bearer "
+    }
+
+    let auth_surrogate_name: str? = match root.get("auth_surrogate_name") {
+        some(v) => match v.as_str() {
+            some(s) => {
+                let t = s.trim()
+                if t.is_empty() { none } else { some(t) }
+            }
+            none => return err(
+                "connector '{clean_slug}' field 'auth_surrogate_name' must be a string",
+            )
+        }
+        none => none
+    }
+
+    let operations: List[ConnectorOp] = []
+    if let some(ops_val) = root.get("operations") {
+        let ops_list = match ops_val.as_list() {
+            some(xs) => xs
+            none     => return err("connector '{clean_slug}' field 'operations' must be an array")
+        }
+        let seen_ids = Set[str]()
+        for item in ops_list {
+            if item.kind() != "map" {
+                return err("connector '{clean_slug}' [[operations]] entries must be tables")
+            }
+            let op_id = (json_util.get_str(item, "id") or "").trim()
+            if op_id.is_empty() {
+                return err("connector '{clean_slug}' [[operations]] entry missing required 'id'")
+            }
+            if seen_ids.contains(op_id) {
+                return err("connector '{clean_slug}' has duplicate operation id '{op_id}'")
+            }
+            seen_ids.add(op_id)
+
+            let method = (json_util.get_str(item, "method") or "GET").trim().to_upper()
+            if !is_supported_method(method) {
+                return err(
+                    "connector '{clean_slug}' operation '{op_id}' has unsupported method '{method}'",
+                )
+            }
+
+            let path_template = (json_util.get_str(item, "path_template") or "").trim()
+            if path_template.is_empty() || !path_template.starts_with("/") {
+                return err(
+                    "connector '{clean_slug}' operation '{op_id}' path_template must start with '/'",
+                )
+            }
+            if path_template.contains("..")
+                || path_template.contains("\\")
+                || path_template.contains("\0")
+                || path_template.contains("://") {
+                return err(
+                    "connector '{clean_slug}' operation '{op_id}' path_template contains forbidden characters",
+                )
+            }
+
+            let op_desc = (json_util.get_str(item, "description") or "").trim()
+            let raw_risk = (json_util.get_str(item, "risk_level") or "readonly").trim().to_lower()
+            let risk_level = if method != "GET" && method != "HEAD" {
+                "external"
+            } else if raw_risk.is_empty() {
+                "readonly"
+            } else {
+                raw_risk
+            }
+
+            operations.push(
+                ConnectorOp {
+                    id: op_id,
+                    method: method,
+                    path_template: path_template,
+                    description: op_desc,
+                    risk_level: risk_level,
+                },
+            )
+        }
+    }
+
+    return ok(
+        ConnectorSpec {
+            slug: clean_slug,
+            name: name,
+            description: description,
+            base_url: clean_base_url,
+            auth_header: auth_header,
+            auth_prefix: auth_prefix,
+            auth_surrogate_name: auth_surrogate_name,
+            allowed_hosts: allowed_hosts,
+            operations: operations,
+        },
+    )
+}
+
+/// Validates and saves a connector TOML file strictly under `<home>/connectors/<slug>.toml`.
+pub fn save_connector_toml(home: str, slug: str, raw_toml: str) -> Result[ConnectorSpec] {
+    let clean_slug = sanitize_connector_slug(slug)
+    if clean_slug.is_empty() {
+        return err("invalid connector slug '{slug}'")
+    }
+
+    let spec = parse_connector_toml(clean_slug, raw_toml)?
+
+    let connectors_root = path.normalize(path.join(home, "connectors"))
+    let target = path.normalize(path.join(connectors_root, "{clean_slug}.toml"))
+    if path.parent(target) != some(connectors_root) {
+        return err("access denied: connector path escapes '{connectors_root}'")
+    }
+
+    fs.create_dir(connectors_root)?
+    fs.write(target, raw_toml)?
+    return ok(spec)
+}
+
+/// Loads and validates a connector from `<home>/connectors/<slug>.toml`, returning `none` if absent.
+pub fn load_connector(home: str, slug: str) -> Result[ConnectorSpec?] {
+    let clean_slug = sanitize_connector_slug(slug)
+    if clean_slug.is_empty() {
+        return err("invalid connector slug '{slug}'")
+    }
+
+    let connectors_root = path.normalize(path.join(home, "connectors"))
+    let target = path.normalize(path.join(connectors_root, "{clean_slug}.toml"))
+    if path.parent(target) != some(connectors_root) {
+        return err("access denied: connector path escapes '{connectors_root}'")
+    }
+    if !fs.is_file(target) {
+        return ok(none)
+    }
+
+    let raw = fs.read(target)?
+    let spec = parse_connector_toml(clean_slug, raw)?
+    return ok(some(spec))
+}
+
+/// Lists all valid connectors under `<home>/connectors/*.toml`, sorted deterministically by `slug`.
+pub fn list_connectors(home: str) -> Result[List[ConnectorSpec]] {
+    let connectors_root = path.normalize(path.join(home, "connectors"))
+    if !fs.is_dir(connectors_root) {
+        return ok([])
+    }
+
+    let entries = fs.list(connectors_root)?
+    entries.sort()
+    let specs: List[ConnectorSpec] = []
+    for entry in entries {
+        if !entry.ends_with(".toml") || entry.len() <= 5 {
+            continue
+        }
+        let stem = entry[0..(entry.len() - 5)]
+        let clean_slug = sanitize_connector_slug(stem)
+        if clean_slug.is_empty() {
+            continue
+        }
+        let target = path.normalize(path.join(connectors_root, entry))
+        if path.parent(target) != some(connectors_root) || !fs.is_file(target) {
+            continue
+        }
+        let raw = fs.read(target)?
+        specs.push(parse_connector_toml(clean_slug, raw)?)
+    }
+
+    let mut i = 0
+    while i < specs.len() {
+        let mut j = i + 1
+        while j < specs.len() {
+            if specs[j].slug < specs[i].slug {
+                let tmp = specs[i]
+                specs[i] = specs[j]
+                specs[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    return ok(specs)
+}
+
+/// Expands `{key}` placeholders in `template` using URL-encoded `params` values,
+/// rejecting traversal characters (`..`, `/`, `\`, `\0`) and unreplaced placeholders.
+pub fn expand_path_template(template: str, params: Map[str, str]) -> Result[str] {
+    let tmpl = template.trim()
+    if tmpl.is_empty() {
+        return err("path_template must not be empty")
+    }
+    if !tmpl.starts_with("/") {
+        return err("path_template must start with '/'")
+    }
+
+    let sb = StrBuilder()
+    let mut rest = tmpl
+    while !rest.is_empty() {
+        match rest.find(r"{") {
+            none => {
+                if rest.contains(r"}") {
+                    return err("unmatched '}}' in path_template '{template}'")
+                }
+                sb.push(rest)
+                break
+            }
+            some(open_idx) => {
+                let prefix = rest[0..open_idx]
+                if prefix.contains(r"}") {
+                    return err("unmatched '}}' in path_template '{template}'")
+                }
+                sb.push(prefix)
+                let after_open = rest[(open_idx + 1)..rest.len()]
+                let close_idx = match after_open.find(r"}") {
+                    some(ci) => ci
+                    none => return err(
+                        "unclosed '{{' placeholder in path_template '{template}'",
+                    )
+                }
+                let key = after_open[0..close_idx].trim()
+                if key.is_empty() || key.contains(r"{") {
+                    return err("invalid placeholder '{{{key}}}' in path_template '{template}'")
+                }
+                let raw_val = match params.get(key) {
+                    some(v) => v
+                    none => return err(
+                        "missing path parameter '{key}' for path_template '{template}'",
+                    )
+                }
+                if raw_val.contains("..")
+                    || raw_val.contains("/")
+                    || raw_val.contains("\\")
+                    || raw_val.contains("\0") {
+                    return err(
+                        "invalid path parameter '{key}': traversal tokens are not allowed",
+                    )
+                }
+                sb.push(url.encode(raw_val))
+                rest = after_open[(close_idx + 1)..after_open.len()]
+            }
+        }
+    }
+
+    let out = sb.to_str()
+    if !out.starts_with("/") {
+        return err("expanded path '{out}' must start with '/'")
+    }
+    if out.contains("..") || out.contains("\\") || out.contains("\0") {
+        return err("expanded path '{out}' contains forbidden traversal tokens")
+    }
+    if out.contains(r"{") || out.contains(r"}") {
+        return err("expanded path '{out}' contains unreplaced placeholder")
+    }
+    return ok(out)
+}
+
+/// Executes an operation on a declarative connector through `SurrogateVault`,
+/// enforcing host allowlists, SSRF private-host blocking, surrogate-only header assembly,
+/// and response secret scrubbing.
+pub fn invoke_connector(
+    spec: ConnectorSpec,
+    op_id: str,
+    params: Map[str, str],
+    body: str,
+    vault: egress.SurrogateVault,
+    bus: events.EventBus? = none,
+    bot_id: str? = none,
+    allow_private_egress: bool = false,
+) -> Result[ConnectorResult] {
+    let target_op_id = op_id.trim()
+    let mut found_op: ConnectorOp? = none
+    for op in spec.operations {
+        if op.id == target_op_id {
+            found_op = some(op)
+            break
+        }
+    }
+    let op = match found_op {
+        some(o) => o
+        none    => return err("operation '{target_op_id}' not found on connector '{spec.slug}'")
+    }
+
+    let rel_path = expand_path_template(op.path_template, params)?
+    let full_url = "{trim_trailing_slashes(spec.base_url)}{rel_path}"
+
+    let (host, _scheme) = egress.extract_host_and_scheme(full_url)?
+    let mut host_allowed = false
+    for pat in spec.allowed_hosts {
+        if egress.host_matches(host, pat) {
+            host_allowed = true
+            break
+        }
+    }
+    if !host_allowed {
+        return err("connector '{spec.slug}' host '{host}' is not in allowed_hosts")
+    }
+
+    if !allow_private_egress && is_blocked_ssrf_host(host) {
+        return err(
+            "blocked SSRF request to private/local host '{host}' for connector '{spec.slug}'",
+        )
+    }
+
+    let headers = Map[str, str]()
+    if !body.is_empty() {
+        headers["content-type"] = "application/json"
+    }
+    if let some(cred_name) = spec.auth_surrogate_name {
+        let clean_cred = cred_name.trim()
+        if !clean_cred.is_empty() {
+            let surrogate = match vault.surrogate_for(clean_cred) {
+                some(s) => s
+                none => return err(
+                    "egress credential '{clean_cred}' is not registered in vault",
+                )
+            }
+            headers[spec.auth_header] = "{spec.auth_prefix}{surrogate}"
+        }
+    }
+
+    let prepared = vault.prepare_outbound(full_url, headers, body, bus, bot_id)?
+    let resp = match http.request(op.method, prepared.url, prepared.headers, prepared.body) {
+        ok(r)  => r
+        err(e) => return err("connector request failed: {vault.scrub_response(e.message())}")
+    }
+
+    let scrubbed_body = vault.scrub_response(resp.body)
+    let was_scrubbed = scrubbed_body != resp.body
+    return ok(
+        ConnectorResult {
+            status: resp.status,
+            body: scrubbed_body,
+            scrubbed: was_scrubbed,
+        },
+    )
+}

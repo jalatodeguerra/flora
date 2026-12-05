@@ -7,6 +7,7 @@ import os
 import path
 import str
 import core.config
+import core.connectors
 import core.events
 import core.json_util
 import core.memory
@@ -142,7 +143,15 @@ pub fn init_daemon_context(
 
     let bus = events.EventBus.new()
     let mode = if is_remote { "remote" } else { "local" }
-    return ok(context.DaemonContext.new(home, cfg, fdb, bus, token, mode, version))
+    let ctx = context.DaemonContext.new(home, cfg, fdb, bus, token, mode, version)
+    let loaded_egress = connectors.load_egress_config_into_vault(home, ctx.vault)?
+    if loaded_egress > 0 {
+        log.info_with(
+            "loaded egress credentials from egress.toml",
+            {"count": loaded_egress.to_str()},
+        )
+    }
+    return ok(ctx)
 }
 
 fn perform_shutdown(

@@ -3,6 +3,7 @@ import httpd
 import daemon.context
 import daemon.routes_bots
 import daemon.routes_chat
+import daemon.routes_federation
 import daemon.routes_hooks
 import daemon.routes_ops
 import daemon.routes_rooms
@@ -33,6 +34,7 @@ pub fn build_router(ctx: context.DaemonContext) -> httpd.Router {
     routes_chat.register(router, ctx)
     routes_rooms.register(router, ctx)
     routes_hooks.register(router, ctx)
+    routes_federation.register(router, ctx)
     routes_ui.register(router, ctx)
     return router
 }

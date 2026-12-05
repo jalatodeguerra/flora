@@ -1,0 +1,433 @@
+/// HTTP daemon routes for hybrid local + cloud peer federation registry,
+/// health probing, and hop-bounded / deduplicated cross-daemon message relay.
+import httpd
+import json
+import core.json_util
+import core.redaction
+import daemon.context
+import orchestrator.federation
+import storage.db
+
+fn peer_summary_to_json(s: federation.PeerSummary) -> json.Value {
+    let caps: List[json.Value] = []
+    for c in s.capabilities {
+        caps.push(json.Value.str(c))
+    }
+    let b = json_util.obj()
+    b.set_str("name", s.name)
+    b.set_str("url", s.url)
+    b.set_list("capabilities", caps)
+    b.set_bool("enabled", s.enabled)
+    return b.build()
+}
+
+fn peer_status_to_json(s: federation.PeerStatus) -> json.Value {
+    let caps: List[json.Value] = []
+    for c in s.capabilities {
+        caps.push(json.Value.str(c))
+    }
+    let b = json_util.obj()
+    b.set_str("name", s.name)
+    b.set_str("url", s.url)
+    b.set_bool("reachable", s.reachable)
+    b.set_str("version", s.version)
+    b.set_str("mode", s.mode)
+    b.set_list("capabilities", caps)
+    b.set_str_opt("error", s.error)
+    return b.build()
+}
+
+fn opt_str_param(body: json.Value, key: str) -> Result[str?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(s) = val.as_str() {
+            let t = s.trim()
+            if t.is_empty() {
+                return ok(none)
+            }
+            return ok(some(t))
+        }
+        return err(httpd.fail(400, "field '{key}' must be a string or null"))
+    }
+    return ok(none)
+}
+
+fn req_str_param(body: json.Value, key: str) -> Result[str] {
+    match opt_str_param(body, key)? {
+        some(s) => return ok(s)
+        none    => return err(httpd.fail(400, "missing required string field '{key}'"))
+    }
+}
+
+fn opt_int_param(body: json.Value, key: str, default_val: int) -> Result[int] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(default_val)
+        }
+        if let some(i) = val.as_int() {
+            return ok(i)
+        }
+        return err(httpd.fail(400, "field '{key}' must be an integer"))
+    }
+    return ok(default_val)
+}
+
+fn opt_bool_param(body: json.Value, key: str, default_val: bool) -> Result[bool] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(default_val)
+        }
+        if let some(b) = val.as_bool() {
+            return ok(b)
+        }
+        return err(httpd.fail(400, "field '{key}' must be a boolean"))
+    }
+    return ok(default_val)
+}
+
+fn parse_capabilities_param(body: json.Value) -> Result[List[str]] {
+    let val = match body.get("capabilities") {
+        some(v) => v
+        none    => return ok([])
+    }
+    if val.kind() == "null" {
+        return ok([])
+    }
+    let items = match val.as_list() {
+        some(xs) => xs
+        none     => return err(httpd.fail(400, "field 'capabilities' must be an array of strings"))
+    }
+    let out: List[str] = []
+    for item in items {
+        match item.as_str() {
+            some(s) => {
+                let t = s.trim()
+                if !t.is_empty() && !out.contains(t) {
+                    out.push(t)
+                }
+            }
+            none => return err(httpd.fail(400, "field 'capabilities' items must be strings"))
+        }
+    }
+    return ok(out)
+}
+
+fn resolve_federation_room(
+    ctx: context.DaemonContext,
+    group_name: str,
+    room_name: str,
+) -> Result[db.RoomRecord] {
+    let raw_room = room_name.trim()
+    let clean_room = if raw_room.starts_with("#") {
+        raw_room[1..raw_room.len()].trim()
+    } else {
+        raw_room
+    }
+    if clean_room.is_empty() {
+        return err(httpd.fail(400, "field 'room_name' must not be empty"))
+    }
+
+    let clean_group = group_name.trim()
+    if !clean_group.is_empty() {
+        let grp = match ctx.db.get_room_group_by_name(clean_group)? {
+            some(g) => g
+            none    => return err(httpd.fail(404, "room group not found: {clean_group}"))
+        }
+        match ctx.db.get_room_by_name(some(grp.id), clean_room)? {
+            some(r) => return ok(r)
+            none    => return err(httpd.fail(404, "room not found: {clean_group}/{clean_room}"))
+        }
+    }
+
+    match ctx.db.get_room_by_name(none, clean_room)? {
+        some(r) => return ok(r)
+        none    => return err(httpd.fail(404, "room not found: {clean_room}"))
+    }
+}
+
+fn handle_list_peers(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let summaries = federation.list_summaries(ctx.home)?
+    let items: List[json.Value] = []
+    for s in summaries {
+        items.push(peer_summary_to_json(s))
+    }
+    let out = json_util.obj()
+    out.set_list("peers", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_upsert_peer(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let name = req_str_param(body, "name")?
+    let url = req_str_param(body, "url")?
+    let bearer_token = req_str_param(body, "bearer_token")?
+    let capabilities = parse_capabilities_param(body)?
+    let enabled = opt_bool_param(body, "enabled", true)?
+
+    let saved = match federation.upsert_peer(
+        ctx.home,
+        federation.PeerRecord {
+            name: name,
+            url: url,
+            bearer_token: bearer_token,
+            capabilities: capabilities,
+            enabled: enabled,
+        },
+    ) {
+        ok(p)  => p
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+
+    let summary = federation.to_summary(saved)
+
+    // SECURITY: never log bearer_token in audit details.
+    let audit_caps: List[json.Value] = []
+    for c in summary.capabilities {
+        audit_caps.push(json.Value.str(c))
+    }
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("name", summary.name)
+    audit_detail.set_str("url", summary.url)
+    audit_detail.set_list("capabilities", audit_caps)
+    audit_detail.set_bool("enabled", summary.enabled)
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "peer_registered",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    return ok(ctx.json_created(peer_summary_to_json(summary)))
+}
+
+fn handle_delete_peer(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let name = req.param("name").expect("route param name").trim()
+    let removed = federation.remove_peer(ctx.home, name)?
+    if !removed {
+        return err(httpd.fail(404, "peer not found: {name}"))
+    }
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("name", name)
+    audit_detail.set_bool("removed", true)
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "peer_removed",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    let out = json_util.obj()
+    out.set_bool("removed", true)
+    out.set_str("name", name)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_ping_peer(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let name = req.param("name").expect("route param name").trim()
+    let peer = match federation.get_peer(ctx.home, name)? {
+        some(p) => p
+        none    => return err(httpd.fail(404, "peer not found: {name}"))
+    }
+    let status = federation.probe_peer(peer)
+    return ok(ctx.json_ok(peer_status_to_json(status)))
+}
+
+fn handle_inbound_relay(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+    dedup: federation.RelayDeduplicator,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let source_peer = req_str_param(body, "source_peer")?
+    let group_name = (opt_str_param(body, "group_name")?) or ""
+    let room_name = req_str_param(body, "room_name")?
+    let sender_bot = (opt_str_param(body, "sender_bot")?) or "remote"
+    let raw_content = match json_util.get_str(body, "content") {
+        some(s) => if s.trim().is_empty() {
+            return err(httpd.fail(400, "field 'content' must not be empty"))
+        } else {
+            s
+        }
+        none => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+
+    let hop_count = opt_int_param(body, "hop_count", 1)?
+    if hop_count < 0 {
+        return err(httpd.fail(400, "field 'hop_count' must be non-negative"))
+    }
+    let mut max_hops = opt_int_param(body, "max_hops", 4)?
+    if max_hops > 16 {
+        max_hops = 16
+    }
+
+    if hop_count > max_hops {
+        return err(httpd.fail(429, "federation hop limit exceeded ({hop_count}/{max_hops})"))
+    }
+
+    let origin_message_id = (opt_str_param(body, "origin_message_id")?) or ""
+    if dedup.check_and_mark(origin_message_id) {
+        let dup_out = json_util.obj()
+        dup_out.set_bool("accepted", true)
+        dup_out.set_bool("deduplicated", true)
+        dup_out.set_str("origin_message_id", origin_message_id)
+        return ok(ctx.json_ok(dup_out.build()))
+    }
+
+    let clean_content = redaction.scrub_text(raw_content).text
+    let room = resolve_federation_room(ctx, group_name, room_name)?
+
+    let formatted = "[peer:{source_peer}/{sender_bot}] {clean_content}"
+    let post_res = ctx.orchestrator.rooms.post_message(
+        room.id,
+        "bot",
+        none,
+        none,
+        formatted,
+        hop_count,
+        true,
+    )?
+
+    let detail = json_util.obj()
+    detail.set_str("source_peer", source_peer)
+    detail.set_str("group_name", group_name)
+    detail.set_str("room_name", room.name)
+    detail.set_str("room_id", room.id)
+    detail.set_str("sender_bot", sender_bot)
+    detail.set_str("message_id", post_res.message.id)
+    detail.set_int("hop_count", hop_count)
+    detail.set_int("wakeups", post_res.wakeups.len())
+    if !origin_message_id.is_empty() {
+        detail.set_str("origin_message_id", origin_message_id)
+    }
+    let detail_json = detail.to_stable_json()
+
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        some(room.id),
+        "federation_relay_received",
+        "peer:{source_peer}",
+        detail_json,
+    )?
+    let _ = ctx.bus.publish(
+        "federation_relay",
+        none,
+        none,
+        some(room.id),
+        detail_json,
+    )
+
+    let out = json_util.obj()
+    out.set_bool("accepted", true)
+    out.set_bool("deduplicated", false)
+    out.set_str("room_id", room.id)
+    out.set_str("message_id", post_res.message.id)
+    out.set_int("hop_count", hop_count)
+    out.set_int("wakeups", post_res.wakeups.len())
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_outbound_relay(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let name = req.param("name").expect("route param name").trim()
+    let peer = match federation.get_peer(ctx.home, name)? {
+        some(p) => p
+        none    => return err(httpd.fail(404, "peer not found: {name}"))
+    }
+
+    let body = ctx.parse_json_body(req)?
+    let source_peer = (opt_str_param(body, "source_peer")?) or "local"
+    let group_name = (opt_str_param(body, "group_name")?) or (opt_str_param(body, "group")?) or ""
+    let room_name = match (opt_str_param(body, "room_name")?) or (opt_str_param(body, "room")?) {
+        some(r) => r
+        none    => return err(httpd.fail(400, "missing required string field 'room_name'"))
+    }
+    let sender_bot = (opt_str_param(body, "sender_bot")?) or "local"
+    let content = match json_util.get_str(body, "content") {
+        some(s) => if s.trim().is_empty() {
+            return err(httpd.fail(400, "field 'content' must not be empty"))
+        } else {
+            s
+        }
+        none => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    let hop_count = opt_int_param(body, "hop_count", 0)?
+    if hop_count < 0 {
+        return err(httpd.fail(400, "field 'hop_count' must be non-negative"))
+    }
+    let mut max_hops = opt_int_param(body, "max_hops", 4)?
+    if max_hops > 16 {
+        max_hops = 16
+    }
+    let origin_message_id = (opt_str_param(body, "origin_message_id")?) or ""
+
+    let msg = federation.RelayMessage {
+        source_peer: source_peer,
+        group_name: group_name,
+        room_name: room_name,
+        sender_bot: sender_bot,
+        content: content,
+        hop_count: hop_count,
+        max_hops: max_hops,
+        origin_message_id: origin_message_id,
+    }
+
+    let resp_json = match federation.send_relay(peer, msg) {
+        ok(v) => v
+        err(e) => {
+            let em = e.message()
+            if em.contains("hop limit") || em.contains("HTTP 429") {
+                return err(httpd.fail(429, em))
+            }
+            return err(httpd.fail(502, em))
+        }
+    }
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("peer_name", peer.name)
+    audit_detail.set_str("source_peer", source_peer)
+    audit_detail.set_str("group_name", group_name)
+    audit_detail.set_str("room_name", room_name)
+    audit_detail.set_str("sender_bot", sender_bot)
+    audit_detail.set_int("hop_count", hop_count)
+    if !origin_message_id.is_empty() {
+        audit_detail.set_str("origin_message_id", origin_message_id)
+    }
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "federation_relay_sent",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    return ok(ctx.json_ok(resp_json))
+}
+
+/// Registers `/v1/federation/peers` and `/v1/federation/relay` routes on `router`
+/// with a per-router `RelayDeduplicator` instance.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    let dedup = federation.RelayDeduplicator.new()
+
+    router.get("/v1/federation/peers", fn(req) => handle_list_peers(ctx, req))
+    router.post("/v1/federation/peers", fn(req) => handle_upsert_peer(ctx, req))
+    router.delete("/v1/federation/peers/:name", fn(req) => handle_delete_peer(ctx, req))
+    router.post("/v1/federation/peers/:name/ping", fn(req) => handle_ping_peer(ctx, req))
+    router.post("/v1/federation/peers/:name/relay", fn(req) => handle_outbound_relay(ctx, req))
+    router.post("/v1/federation/relay", fn(req) => handle_inbound_relay(ctx, req, dedup))
+}

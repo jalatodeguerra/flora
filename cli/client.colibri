@@ -1510,6 +1510,118 @@ impl FloraClient {
         }
         return json.parse(trimmed)
     }
+
+    // ---- Peer Federation & Custom Connectors (/v1) ----
+
+    /// `GET /v1/federation/peers`
+    pub fn list_peers(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/federation/peers")?
+        return ok(extract_list(doc, ["peers", "items"]))
+    }
+
+    /// `POST /v1/federation/peers`
+    pub fn add_peer(
+        self,
+        name: str,
+        peer_url: str,
+        bearer_token: str,
+        capabilities: List[str] = [],
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("name", name.trim())
+        b.set_str("url", peer_url.trim())
+        b.set_str("bearer_token", bearer_token)
+        let cap_vals: List[json.Value] = []
+        for cap in capabilities {
+            let ct = cap.trim()
+            if !ct.is_empty() {
+                cap_vals.push(json.Value.str(ct))
+            }
+        }
+        b.set_list("capabilities", cap_vals)
+        return self.post_json("/v1/federation/peers", some(b.build()))
+    }
+
+    /// `DELETE /v1/federation/peers/:name`
+    pub fn remove_peer(self, name: str) -> Result[json.Value] => self.delete_json(
+        "/v1/federation/peers/{url.encode(name.trim())}",
+    )
+
+    /// `POST /v1/federation/peers/:name/ping`
+    pub fn ping_peer(self, name: str) -> Result[json.Value] => self.post_json(
+        "/v1/federation/peers/{url.encode(name.trim())}/ping",
+        none,
+    )
+
+    /// `POST /v1/federation/peers/:name/relay`
+    pub fn relay_to_peer(
+        self,
+        name: str,
+        group_name: str,
+        room_name: str,
+        sender_bot: str,
+        content: str,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("group_name", group_name.trim())
+        b.set_str("room_name", room_name.trim())
+        if !sender_bot.trim().is_empty() {
+            b.set_str("sender_bot", sender_bot.trim())
+        }
+        b.set_str("content", content)
+        return self.post_json(
+            "/v1/federation/peers/{url.encode(name.trim())}/relay",
+            some(b.build()),
+        )
+    }
+
+    /// `GET /v1/connectors`
+    pub fn list_connectors(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/connectors")?
+        return ok(extract_list(doc, ["connectors", "items"]))
+    }
+
+    /// `POST /v1/connectors`
+    pub fn save_connector(self, slug: str, raw_toml: str) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("slug", slug.trim())
+        b.set_str("toml", raw_toml)
+        return self.post_json("/v1/connectors", some(b.build()))
+    }
+
+    /// `POST /v1/connectors/:slug/invoke`
+    pub fn invoke_connector(
+        self,
+        slug: str,
+        operation: str,
+        params: Map[str, str] = Map[str, str](),
+        body: str = "",
+        allow_private_egress: bool = false,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("operation", operation.trim())
+        if !params.is_empty() {
+            let pb = json_util.obj()
+            let ks = params.keys()
+            ks.sort()
+            for k in ks {
+                if let some(v) = params.get(k) {
+                    pb.set_str(k, v)
+                }
+            }
+            b.set_val("params", pb.build())
+        }
+        if !body.is_empty() {
+            b.set_str("body", body)
+        }
+        if allow_private_egress {
+            b.set_bool("allow_private_egress", true)
+        }
+        return self.post_json(
+            "/v1/connectors/{url.encode(slug.trim())}/invoke",
+            some(b.build()),
+        )
+    }
 }
 
 fn read_linux_cmdline() -> List[str] {

@@ -1,0 +1,527 @@
+/// Hybrid local + cloud peer federation registry, health probing,
+/// outbound relay with hop circuit-breaker, and bounded message deduplication.
+import fs
+import http
+import json
+import path
+import toml
+import core.egress
+import core.json_util
+import core.redaction
+
+/// Registered federation peer record persisted in `<home>/peers.toml`.
+pub struct PeerRecord {
+    pub name: str
+    pub url: str
+    pub bearer_token: str
+    pub capabilities: List[str] = []
+    pub enabled: bool = true
+}
+
+/// Public peer summary (NEVER includes `bearer_token`).
+pub struct PeerSummary {
+    pub name: str
+    pub url: str
+    pub capabilities: List[str] = []
+    pub enabled: bool = true
+}
+
+/// Live reachability and health status for a federation peer.
+pub struct PeerStatus {
+    pub name: str
+    pub url: str
+    pub reachable: bool
+    pub version: str = ""
+    pub mode: str = ""
+    pub capabilities: List[str] = []
+    pub error: str? = none
+}
+
+/// Cross-daemon federation relay payload.
+pub struct RelayMessage {
+    pub source_peer: str
+    pub group_name: str
+    pub room_name: str
+    pub sender_bot: str
+    pub content: str
+    pub hop_count: int = 0
+    pub max_hops: int = 4
+    pub origin_message_id: str = ""
+}
+
+fn is_valid_peer_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for c in name.chars() {
+        let ok_ch = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if !ok_ch {
+            return false
+        }
+    }
+    return true
+}
+
+fn strip_trailing_slashes(raw_url: str) -> str {
+    let mut u = raw_url.trim()
+    while u.ends_with("/") && u.len() > 1 {
+        u = u[0..u.len() - 1]
+    }
+    return u
+}
+
+fn normalize_capabilities(caps: List[str]) -> List[str] {
+    let out: List[str] = []
+    for raw in caps {
+        let c = raw.trim()
+        if !c.is_empty() && !out.contains(c) {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+fn validate_and_normalize_peer(peer: PeerRecord) -> Result[PeerRecord] {
+    let clean_name = peer.name.trim()
+    if !is_valid_peer_name(clean_name) {
+        return err(
+            "invalid peer name '{peer.name}': expected non-empty [a-zA-Z0-9._-]",
+        )
+    }
+
+    let raw_url = peer.url.trim()
+    let _ = egress.extract_host_and_scheme(raw_url)?
+    let clean_url = strip_trailing_slashes(raw_url)
+
+    let clean_token = peer.bearer_token.trim()
+    if clean_token.is_empty() {
+        return err("peer '{clean_name}' bearer_token must not be empty")
+    }
+
+    return ok(
+        PeerRecord {
+            name: clean_name,
+            url: clean_url,
+            bearer_token: clean_token,
+            capabilities: normalize_capabilities(peer.capabilities),
+            enabled: peer.enabled,
+        },
+    )
+}
+
+fn is_bare_toml_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    for c in k.chars() {
+        let ok_char = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok_char {
+            return false
+        }
+    }
+    return true
+}
+
+fn toml_str(s: str) -> str {
+    return json.Value.str(s).to_json() or "\"\""
+}
+
+fn toml_key(k: str) -> str {
+    if is_bare_toml_key(k) {
+        return k
+    }
+    return toml_str(k)
+}
+
+fn sanitize_error_message(msg: str, secret_token: str) -> str {
+    let mut cur = msg
+    if !secret_token.is_empty() && cur.contains(secret_token) {
+        cur = cur.replace(secret_token, "[REDACTED]")
+    }
+    return redaction.scrub_text(cur).text
+}
+
+fn parse_peer_value(fallback_name: str, pval: json.Value) -> PeerRecord? {
+    let name = (json_util.get_str(pval, "name") or fallback_name).trim()
+    let url = strip_trailing_slashes(json_util.get_str(pval, "url") or "")
+    let token = (json_util.get_str(pval, "bearer_token") or "").trim()
+    if name.is_empty() || url.is_empty() {
+        return none
+    }
+    let caps: List[str] = []
+    if let some(items) = json_util.get_list(pval, "capabilities") {
+        for item in items {
+            if let some(s) = item.as_str() {
+                let t = s.trim()
+                if !t.is_empty() && !caps.contains(t) {
+                    caps.push(t)
+                }
+            }
+        }
+    }
+    let enabled = json_util.get_bool(pval, "enabled") or true
+    return some(
+        PeerRecord {
+            name: name,
+            url: url,
+            bearer_token: token,
+            capabilities: caps,
+            enabled: enabled,
+        },
+    )
+}
+
+/// Converts a `PeerRecord` to a safe `PeerSummary` without `bearer_token`.
+pub fn to_summary(peer: PeerRecord) -> PeerSummary {
+    return PeerSummary {
+        name: peer.name,
+        url: peer.url,
+        capabilities: peer.capabilities.clone(),
+        enabled: peer.enabled,
+    }
+}
+
+/// Loads all configured federation peers from `<home>/peers.toml`, sorted by `name`.
+/// Returns an empty list if `<home>/peers.toml` does not exist.
+pub fn load_peers(home: str) -> Result[List[PeerRecord]] {
+    let peers_path = path.join(home, "peers.toml")
+    if !fs.exists(peers_path) {
+        return ok([])
+    }
+
+    let raw = fs.read(peers_path)?
+    if raw.trim().is_empty() {
+        return ok([])
+    }
+    let root = toml.parse(raw)?
+    let out: List[PeerRecord] = []
+
+    if let some(peer_map) = json_util.get_obj(root, "peers") {
+        let keys = peer_map.keys()
+        keys.sort()
+        for k in keys {
+            if let some(pval) = peer_map.get(k) {
+                if let some(rec) = parse_peer_value(k, pval) {
+                    out.push(rec)
+                }
+            }
+        }
+    } else if let some(peer_list) = json_util.get_list(root, "peers") {
+        for pval in peer_list {
+            if let some(rec) = parse_peer_value("", pval) {
+                out.push(rec)
+            }
+        }
+    }
+
+    out.sort_by(fn(a, b) => a.name.cmp(b.name))
+    return ok(out)
+}
+
+/// Writes `peers` to `<home>/peers.toml` sorted deterministically by `name`.
+pub fn save_peers(home: str, peers: List[PeerRecord]) -> Result[()] {
+    fs.create_dir(home)?
+
+    let sorted = peers.clone()
+    sorted.sort_by(fn(a, b) => a.name.cmp(b.name))
+
+    let sb = StrBuilder()
+    sb.push("# Flora federation peers\n")
+    for p in sorted {
+        sb.push("\n[peers.{toml_key(p.name)}]\n")
+        sb.push("name = {toml_str(p.name)}\n")
+        sb.push("url = {toml_str(strip_trailing_slashes(p.url))}\n")
+        sb.push("bearer_token = {toml_str(p.bearer_token)}\n")
+        let cap_strs: List[str] = []
+        for c in normalize_capabilities(p.capabilities) {
+            cap_strs.push(toml_str(c))
+        }
+        sb.push("capabilities = [{cap_strs.join(", ")}]\n")
+        sb.push("enabled = {p.enabled}\n")
+    }
+
+    fs.write(path.join(home, "peers.toml"), sb.to_str())?
+    return ok(())
+}
+
+/// Validates, normalizes, and persists a federation peer in `<home>/peers.toml`.
+pub fn upsert_peer(home: str, peer: PeerRecord) -> Result[PeerRecord] {
+    let clean = validate_and_normalize_peer(peer)?
+    let existing = load_peers(home)?
+    let next: List[PeerRecord] = []
+    for p in existing {
+        if p.name != clean.name {
+            next.push(p)
+        }
+    }
+    next.push(clean)
+    save_peers(home, next)?
+    return ok(clean)
+}
+
+/// Removes the named peer from `<home>/peers.toml`. Returns `true` if a peer was removed.
+pub fn remove_peer(home: str, name: str) -> Result[bool] {
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        return ok(false)
+    }
+    let existing = load_peers(home)?
+    let next: List[PeerRecord] = []
+    let mut removed = false
+    for p in existing {
+        if p.name == clean_name {
+            removed = true
+        } else {
+            next.push(p)
+        }
+    }
+    if removed {
+        save_peers(home, next)?
+    }
+    return ok(removed)
+}
+
+/// Looks up a peer by `name` in `<home>/peers.toml`.
+pub fn get_peer(home: str, name: str) -> Result[PeerRecord?] {
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        return ok(none)
+    }
+    let peers = load_peers(home)?
+    for p in peers {
+        if p.name == clean_name {
+            return ok(some(p))
+        }
+    }
+    return ok(none)
+}
+
+/// Lists all peers as `PeerSummary` values (never exposes `bearer_token`).
+pub fn list_summaries(home: str) -> Result[List[PeerSummary]] {
+    let peers = load_peers(home)?
+    let out: List[PeerSummary] = []
+    for p in peers {
+        out.push(to_summary(p))
+    }
+    return ok(out)
+}
+
+/// File-backed federation peer registry at `<home>/peers.toml`.
+pub class PeerRegistry {
+    pub home: str
+}
+
+impl PeerRegistry {
+    /// Creates a `PeerRegistry` rooted at `home`.
+    pub fn new(home: str) -> PeerRegistry => PeerRegistry { home: home }
+
+    /// Static helper delegating to `load_peers`.
+    pub fn load_peers(home: str) -> Result[List[PeerRecord]] => load_peers(home)
+
+    /// Static helper delegating to `save_peers`.
+    pub fn save_peers(home: str, peers: List[PeerRecord]) -> Result[()] => save_peers(home, peers)
+
+    /// Static helper delegating to `upsert_peer`.
+    pub fn upsert_peer(home: str, peer: PeerRecord) -> Result[PeerRecord] => upsert_peer(home, peer)
+
+    /// Static helper delegating to `remove_peer`.
+    pub fn remove_peer(home: str, name: str) -> Result[bool] => remove_peer(home, name)
+
+    /// Static helper delegating to `get_peer`.
+    pub fn get_peer(home: str, name: str) -> Result[PeerRecord?] => get_peer(home, name)
+
+    /// Static helper delegating to `list_summaries`.
+    pub fn list_summaries(home: str) -> Result[List[PeerSummary]] => list_summaries(home)
+
+    /// Instance method loading all peers.
+    pub fn load(self) -> Result[List[PeerRecord]] => load_peers(self.home)
+
+    /// Instance method saving all peers.
+    pub fn save(self, peers: List[PeerRecord]) -> Result[()] => save_peers(self.home, peers)
+
+    /// Instance method upserting a peer.
+    pub fn upsert(self, peer: PeerRecord) -> Result[PeerRecord] => upsert_peer(self.home, peer)
+
+    /// Instance method removing a peer.
+    pub fn remove(self, name: str) -> Result[bool] => remove_peer(self.home, name)
+
+    /// Instance method fetching a peer by name.
+    pub fn get(self, name: str) -> Result[PeerRecord?] => get_peer(self.home, name)
+
+    /// Instance method listing safe summaries.
+    pub fn summaries(self) -> Result[List[PeerSummary]] => list_summaries(self.home)
+}
+
+/// Probes `GET {peer.url}/v1/health` with Bearer auth and returns a `PeerStatus`.
+/// Never exposes `peer.bearer_token` in any error message.
+pub fn probe_peer(peer: PeerRecord) -> PeerStatus {
+    let base = strip_trailing_slashes(peer.url)
+    let hdrs: Map[str, str] = {
+        "authorization": "Bearer {peer.bearer_token}",
+    }
+    let resp = match http.request("GET", "{base}/v1/health", hdrs, "") {
+        ok(r) => r
+        err(e) => {
+            return PeerStatus {
+                name: peer.name,
+                url: base,
+                reachable: false,
+                capabilities: peer.capabilities.clone(),
+                error: some(sanitize_error_message(e.message(), peer.bearer_token)),
+            }
+        }
+    }
+
+    if resp.status != 200 {
+        return PeerStatus {
+            name: peer.name,
+            url: base,
+            reachable: false,
+            capabilities: peer.capabilities.clone(),
+            error: some("health check failed with HTTP {resp.status}"),
+        }
+    }
+
+    let parsed = match json.parse(resp.body) {
+        ok(v) => v
+        err(e) => {
+            return PeerStatus {
+                name: peer.name,
+                url: base,
+                reachable: false,
+                capabilities: peer.capabilities.clone(),
+                error: some(
+                    sanitize_error_message(
+                        "invalid health response JSON: {e.message()}",
+                        peer.bearer_token,
+                    ),
+                ),
+            }
+        }
+    }
+
+    return PeerStatus {
+        name: peer.name,
+        url: base,
+        reachable: true,
+        version: json_util.get_str(parsed, "version") or "",
+        mode: json_util.get_str(parsed, "mode") or "",
+        capabilities: peer.capabilities.clone(),
+        error: none,
+    }
+}
+
+/// Sends a cross-daemon relay message to `peer` after enforcing the hop circuit-breaker
+/// and redacting sensitive content.
+pub fn send_relay(peer: PeerRecord, msg: RelayMessage) -> Result[json.Value] {
+    if msg.hop_count >= msg.max_hops {
+        return err("federation hop limit reached ({msg.hop_count}/{msg.max_hops})")
+    }
+    if !peer.enabled {
+        return err("federation peer '{peer.name}' is disabled")
+    }
+
+    let clean_content = redaction.scrub_text(msg.content).text
+    let base = strip_trailing_slashes(peer.url)
+
+    let body = json_util.obj()
+    body.set_str("source_peer", msg.source_peer)
+    body.set_str("group_name", msg.group_name)
+    body.set_str("room_name", msg.room_name)
+    body.set_str("sender_bot", msg.sender_bot)
+    body.set_str("content", clean_content)
+    body.set_int("hop_count", msg.hop_count + 1)
+    body.set_int("max_hops", msg.max_hops)
+    body.set_str("origin_message_id", msg.origin_message_id)
+
+    let hdrs: Map[str, str] = {
+        "authorization": "Bearer {peer.bearer_token}",
+        "content-type": "application/json",
+    }
+
+    let resp = match http.request(
+        "POST",
+        "{base}/v1/federation/relay",
+        hdrs,
+        body.to_stable_json(),
+    ) {
+        ok(r)  => r
+        err(e) => return err(sanitize_error_message(e.message(), peer.bearer_token))
+    }
+
+    if resp.status < 200 || resp.status >= 300 {
+        let mut detail = ""
+        if let ok(err_json) = json.parse(resp.body) {
+            if let some(err_msg) = json_util.get_str(err_json, "error") {
+                detail = err_msg
+            }
+        }
+        if detail.is_empty() {
+            detail = resp.body.trim()
+        }
+        let safe_detail = sanitize_error_message(detail, peer.bearer_token)
+        if safe_detail.is_empty() {
+            return err("federation relay to '{peer.name}' failed with HTTP {resp.status}")
+        }
+        return err(
+            "federation relay to '{peer.name}' failed with HTTP {resp.status}: {safe_detail}",
+        )
+    }
+
+    let parsed = match json.parse(resp.body) {
+        ok(v)  => v
+        err(e) => return err("invalid relay response JSON from '{peer.name}': {e.message()}")
+    }
+    return ok(parsed)
+}
+
+/// Bounded in-memory deduplicator for inbound `origin_message_id` relay tracking.
+pub class RelayDeduplicator {
+    seen: Map[str, bool]
+    order: List[str]
+    max_entries: int
+}
+
+impl RelayDeduplicator {
+    /// Creates a new `RelayDeduplicator` bounded to `max_entries` (default 2048).
+    pub fn new(max_entries: int = 2048) -> RelayDeduplicator {
+        let cap = if max_entries < 1 { 1 } else { max_entries }
+        return RelayDeduplicator {
+            seen: Map[str, bool](),
+            order: [],
+            max_entries: cap,
+        }
+    }
+
+    /// Returns `true` if `origin_id` is non-empty and was already seen;
+    /// otherwise records it (evicting oldest entries past `max_entries`) and returns `false`.
+    pub fn check_and_mark(self, origin_id: str) -> bool {
+        let key = origin_id.trim()
+        if key.is_empty() {
+            return false
+        }
+        if self.seen.contains_key(key) {
+            return true
+        }
+        while self.order.len() >= self.max_entries {
+            let oldest = self.order[0]
+            let _ = self.order.remove(0)
+            let _ = self.seen.remove(oldest)
+        }
+        self.seen[key] = true
+        self.order.push(key)
+        return false
+    }
+
+    /// Returns the number of tracked `origin_message_id` entries.
+    pub fn len(self) -> int => self.seen.len()
+}
