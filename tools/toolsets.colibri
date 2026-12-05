@@ -1,6 +1,8 @@
 /// Named toolset filtering, MCP allowlist matching, and unified built-in tool registry & dispatch.
 import json
 import providers.provider
+import tools.browser_tool
+import tools.connector_tools
 import tools.fs_tools
 import tools.http_tool
 import tools.memory_tools
@@ -33,6 +35,11 @@ const CODING_TOOLS = [
     "grep",
     "run_shell",
     "http_fetch",
+    "connector_list",
+    "connector_call",
+    "browser_open",
+    "browser_snapshot",
+    "browser_act",
     "memory_read",
     "memory_update",
     "recall_history",
@@ -47,6 +54,11 @@ const RESEARCH_TOOLS = [
     "glob",
     "grep",
     "http_fetch",
+    "connector_list",
+    "connector_call",
+    "browser_open",
+    "browser_snapshot",
+    "browser_act",
     "memory_read",
     "memory_update",
     "recall_history",
@@ -56,11 +68,13 @@ const RESEARCH_TOOLS = [
 ]
 
 const COORDINATOR_EXTRA_TOOLS = [
+    "list_peers",
     "manage_bot",
     "manage_group",
     "manage_room",
     "manage_task",
     "post_to_room",
+    "relay_to_peer",
     "summarize_group",
 ]
 
@@ -399,9 +413,40 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
             },
             risk_level: "readonly",
         },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "list_peers",
+                description: "Coordinator-only: list registered federated peer florad instances (names, URLs, capabilities, enabled status; never bearer tokens).",
+                input_schema: tool.object_schema(Map[str, json.Value](), []),
+            },
+            risk_level: "readonly",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "relay_to_peer",
+                description: "Coordinator-only: relay a message from this daemon to a room on a federated peer florad instance.",
+                input_schema: tool.object_schema(
+                    {
+                        "peer_name": tool.str_prop("Target federated peer name"),
+                        "group_name": tool.str_prop("Optional target group name on the peer"),
+                        "room_name": tool.str_prop("Target room name on the peer"),
+                        "content": tool.str_prop("Message content to relay to the peer room"),
+                        "sender_bot": tool.str_prop("Optional sender bot name"),
+                        "origin_message_id": tool.str_prop(
+                            "Optional origin message ID for deduplication",
+                        ),
+                    },
+                    ["peer_name", "room_name", "content"],
+                ),
+            },
+            risk_level: "external",
+        },
     ]
     return sort_tool_specs(specs)
 }
+
+/// Alias for `orchestrator_tool_specs()` including coordinator-only orchestration and federation specs.
+pub fn coordinator_tool_specs() -> List[tool.ToolSpec] => orchestrator_tool_specs()
 
 /// Returns all built-in tool specifications sorted deterministically by name.
 pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
@@ -418,10 +463,17 @@ pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
     return sort_tool_specs(all)
 }
 
-/// Returns all built-in tool specifications (including `http_fetch`), optionally including orchestrator tools.
+/// Returns all built-in tool specifications (including `http_fetch`, connectors, and browser tools),
+/// optionally including orchestrator tools.
 pub fn all_tool_specs(include_orchestrator: bool = true) -> List[tool.ToolSpec] {
     let all = all_builtin_tool_specs()
     for s in http_tool.http_tool_specs() {
+        all.push(s)
+    }
+    for s in connector_tools.connector_tool_specs() {
+        all.push(s)
+    }
+    for s in browser_tool.browser_tool_specs() {
         all.push(s)
     }
     if include_orchestrator {
@@ -444,6 +496,12 @@ pub fn execute_builtin_tool(
         }
         "run_shell"  => shell_tool.execute_shell_tool(name, args, ctx)
         "http_fetch" => http_tool.execute_http_tool(name, args, ctx)
+        "connector_list" | "connector_call" => {
+            connector_tools.execute_connector_tool(name, args, ctx)
+        }
+        "browser_open" | "browser_snapshot" | "browser_act" => {
+            browser_tool.execute_browser_tool(name, args, ctx)
+        }
         "memory_read" | "memory_update" | "recall_history" | "skill_save" | "draft_create" | "request_handoff" => {
             memory_tools.execute_memory_tool(name, args, ctx)
         }

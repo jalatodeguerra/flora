@@ -3,6 +3,7 @@
 import datetime
 import fs
 import json
+import os
 import path
 import core.approvals
 import core.config
@@ -16,6 +17,7 @@ import providers.cache_policy
 import providers.provider
 import providers.registry
 import storage.db
+import tools.connector_tools
 import tools.mcp_client
 import tools.tool
 import tools.toolsets
@@ -788,6 +790,7 @@ fn mark_thread_tainted(fdb: db.FloraDb, thread_id: str) -> Result[()] {
 }
 
 fn effective_tool_risk_level(
+    ctx: harness.LoopContext,
     spec: tool.ToolSpec,
     tool_name: str,
     args_val: json.Value,
@@ -798,6 +801,17 @@ fn effective_tool_risk_level(
             return "readonly"
         }
         return "external"
+    }
+    if tool_name == "connector_call" {
+        return connector_tools.resolve_connector_risk_level(ctx.home, args_val)
+    }
+    if tool_name == "browser_act" {
+        return "external"
+    }
+    if tool_name == "browser_open"
+        || tool_name == "browser_snapshot"
+        || tool_name == "connector_list" {
+        return "readonly"
     }
     return spec.risk_level
 }
@@ -1222,7 +1236,7 @@ pub fn run_native_turn(
             }
 
             let latest_thread = ctx.db.get_thread(thread_id)?.expect("thread exists")
-            let risk_level = effective_tool_risk_level(spec, tc.name, args_val)
+            let risk_level = effective_tool_risk_level(ctx, spec, tc.name, args_val)
             let static_dec = ctx.gatekeeper.evaluate_static(
                 bot_policy,
                 rules,
@@ -1326,6 +1340,7 @@ pub fn run_native_turn(
                 Allow => {}
             }
 
+            let allow_private = (os.env("FLORA_ALLOW_PRIVATE_CONNECTORS") or "").trim() == "1"
             let tctx = tool.ToolContext {
                 home: ctx.home,
                 bot_id: bot.id,
@@ -1339,6 +1354,7 @@ pub fn run_native_turn(
                 rules: rules,
                 vault: ctx.vault,
                 bus: some(ctx.bus),
+                allow_private_egress: allow_private,
             }
 
             let mut extra_res_opt: Result[tool.ToolOutput]? = none

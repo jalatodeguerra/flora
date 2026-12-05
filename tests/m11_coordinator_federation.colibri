@@ -1,0 +1,643 @@
+/// Milestone 11 / Wave 5B tests for Coordinator Peer Federation tools
+/// (`list_peers`, `relay_to_peer`) and live multi-daemon Coordinator orchestration.
+import fs
+import http
+import httpd
+import json
+import path
+import core.approvals
+import core.config
+import core.drafts
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.harness
+import harness.native_loop
+import orchestrator.coordinator
+import orchestrator.federation
+import storage.db
+import tools.tool
+import tools.toolsets
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn mock_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn create_test_bot(
+    tmp: str,
+    fdb: db.FloraDb,
+    name: str,
+    role: str,
+    is_coordinator: bool = false,
+    toolset: str = "coding",
+) -> db.BotRecord {
+    let profile_dir = memory
+        .ensure_bot_profile(tmp, name, role, is_coordinator)
+        .expect("bot profile")
+    return fdb
+        .create_bot(
+            db.BotRecord {
+                name: name,
+                display_name: name,
+                role: role,
+                is_coordinator: is_coordinator,
+                profile_dir: profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                toolset: toolset,
+            },
+        )
+        .expect("create bot")
+}
+
+fn make_tool_ctx(
+    tmp: str,
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    bot: db.BotRecord,
+    room_id: str?,
+    thread_id: str = "thr_test",
+) -> tool.ToolContext {
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+    let store = drafts.DraftStore.new(fdb, bus)
+    let ws = path.join(bot.profile_dir, "workspace")
+    fs.create_dir(ws).expect("mkdir ws")
+    return tool.ToolContext {
+        home: tmp,
+        bot_id: bot.id,
+        bot_name: bot.name,
+        profile_dir: bot.profile_dir,
+        workspace_dir: ws,
+        thread_id: thread_id,
+        room_id: room_id,
+        db: fdb,
+        drafts: store,
+        rules: rules,
+        bus: some(bus),
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    mode: str = "local",
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, mode, "0.1.0")
+}
+
+// ============================================================================
+// Test 1: Non-coordinator rejection & coordinator list_peers masking
+// ============================================================================
+
+test "M11 1: non-coordinator bot calling list_peers or relay_to_peer is rejected cleanly" {
+    let tmp = fs.make_temp_dir("flora_m11_auth_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new()
+
+    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator")
+    let worker = create_test_bot(tmp, fdb, "worker", "implementer", false, "coding")
+
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "cloud",
+                url: "https://cloud.example.com",
+                bearer_token: "super-secret-cloud-token",
+                capabilities: ["rooms", "tasks"],
+                enabled: true,
+            },
+        )
+        .expect("upsert peer")
+
+    let cfg = config.FloraConfig.default()
+    let orch = coordinator.Orchestrator.new(tmp, cfg, fdb, bus)
+    let exec = orch.build_extra_tool_executor()
+
+    let worker_ctx = make_tool_ctx(tmp, fdb, bus, worker, none)
+
+    let list_denied = exec("list_peers", json_util.obj().build(), worker_ctx)
+        .expect("list_peers handled")
+        .expect("list_peers result")
+    assert(list_denied.is_error, "worker must be rejected from list_peers")
+    assert(list_denied.content.contains("not a coordinator"))
+    assert(!list_denied.content.contains("super-secret-cloud-token"))
+
+    let relay_args = json_util.obj()
+    relay_args.set_str("peer_name", "cloud")
+    relay_args.set_str("room_name", "backend")
+    relay_args.set_str("content", "Hello from worker")
+    let relay_denied = exec("relay_to_peer", relay_args.build(), worker_ctx)
+        .expect("relay_to_peer handled")
+        .expect("relay_to_peer result")
+    assert(relay_denied.is_error, "worker must be rejected from relay_to_peer")
+    assert(relay_denied.content.contains("not a coordinator"))
+    assert(!relay_denied.content.contains("super-secret-cloud-token"))
+
+    // Layer 1 tool filtering also excludes list_peers and relay_to_peer from worker's coding toolset
+    let all_tools = toolsets.all_tool_specs(true)
+    let worker_tools = toolsets.filter_tools_for_bot(all_tools, worker.toolset, [])
+    let worker_names = worker_tools.map(fn(s) => s.def.name)
+    assert(!worker_names.contains("list_peers"))
+    assert(!worker_names.contains("relay_to_peer"))
+
+    // Coordinator chief can call list_peers and gets masked peer summary (no bearer_token)
+    let chief_ctx = make_tool_ctx(tmp, fdb, bus, chief, none)
+    let list_ok = exec("list_peers", json_util.obj().build(), chief_ctx)
+        .expect("list_peers handled")
+        .expect("list_peers result")
+    assert(!list_ok.is_error, "chief list_peers should succeed: {list_ok.content}")
+    assert(!list_ok.content.contains("super-secret-cloud-token"), "bearer_token leaked!")
+    let parsed = json.parse(list_ok.content).expect("parse list_peers")
+    let peers = json_util.get_list(parsed, "peers").expect("peers list")
+    assert_eq(peers.len(), 1)
+    assert_eq(json_util.get_str(peers[0], "name"), some("cloud"))
+    assert_eq(json_util.get_str(peers[0], "url"), some("https://cloud.example.com"))
+    assert_eq(json_util.get_bool(peers[0], "enabled"), some(true))
+    assert(peers[0].get("bearer_token").is_none(), "peer item must not contain bearer_token")
+}
+
+// ============================================================================
+// Test 2: Live two-daemon Coordinator native_loop federation (list_peers + relay_to_peer)
+// ============================================================================
+
+class MockTurnState {
+    step: int
+}
+
+fn client_test2_live_coord_federation(
+    local_ctx: context.DaemonContext,
+    local_srv: httpd.Server,
+    cloud_base: str,
+    cloud_token: str,
+    cloud_ctx: context.DaemonContext,
+    cloud_srv: httpd.Server,
+    mock_addr: str,
+    mock_srv: httpd.Server,
+) {
+    defer {
+        local_ctx.bus.close_all()
+        cloud_ctx.bus.close_all()
+        local_srv.stop(0.0)
+        cloud_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let cloud_hdrs = auth_headers(cloud_token)
+
+    // 1. Register `cloud` peer on `local`
+    let _ = federation
+        .upsert_peer(
+            local_ctx.home,
+            federation.PeerRecord {
+                name: "cloud",
+                url: cloud_base,
+                bearer_token: cloud_token,
+                capabilities: ["rooms", "tasks"],
+                enabled: true,
+            },
+        )
+        .expect("upsert cloud peer on local")
+
+    // 2. Create group `payments` + bot `api-bot` + room `#backend` on `cloud`
+    let grp_b = json_util.obj()
+    grp_b.set_str("name", "payments")
+    assert_eq(
+        http
+            .request("POST", "{cloud_base}/v1/groups", cloud_hdrs, grp_b.to_stable_json())
+            .expect("cloud POST group").status,
+        201,
+    )
+
+    let bot_b = json_util.obj()
+    bot_b.set_str("name", "api-bot")
+    bot_b.set_str("role", "implementer")
+    bot_b.set_str("model", "deepseek/deepseek-chat")
+    assert_eq(
+        http
+            .request("POST", "{cloud_base}/v1/bots", cloud_hdrs, bot_b.to_stable_json())
+            .expect("cloud POST api-bot").status,
+        201,
+    )
+
+    let rm_b = json_util.obj()
+    rm_b.set_str("name", "backend")
+    rm_b.set_str("group", "payments")
+    rm_b.set_str("purpose", "Payments API backend")
+    let rm_resp = http
+        .request("POST", "{cloud_base}/v1/rooms", cloud_hdrs, rm_b.to_stable_json())
+        .expect("cloud POST room")
+    assert_eq(rm_resp.status, 201)
+    let cloud_room_id = json_util
+        .get_str(json.parse(rm_resp.body).expect("parse room").get("room").expect("r"), "id")
+        .expect("cloud_room_id")
+
+    let mem_b = json_util.obj()
+    mem_b.set_str("bot", "api-bot")
+    assert_eq(
+        http
+            .request(
+                "POST",
+                "{cloud_base}/v1/rooms/{cloud_room_id}/members",
+                cloud_hdrs,
+                mem_b.to_stable_json(),
+            )
+            .expect("add api-bot to room").status,
+        201,
+    )
+
+    // Subscribe to local EventBus to observe federation_relay_sent and approve external relay_to_peer
+    let (_sub_id, local_ch) = local_ctx.bus.subscribe()
+    let (_app_sub_id, app_ch) = local_ctx.bus.subscribe()
+    go fn() {
+        while let some(ev) = app_ch.recv() {
+            if ev.event_type == "approval_required" {
+                if let ok(pj) = json.parse(ev.payload_json) {
+                    if let some(aid) = json_util.get_str(pj, "approval_id") {
+                        let _ = local_ctx.gatekeeper.resolve(aid, true, "once", none, "user")
+                    }
+                }
+            }
+        }
+    }()
+
+    // 3. Configure `chief` on `local` to use the mock LLM and run native_loop.run_native_turn
+    let chief_base = local_ctx.db
+        .get_bot_by_name("chief")
+        .expect("get chief")
+        .expect("chief exists")
+    let _ = local_ctx.db
+        .update_bot_model(chief_base.id, "deepseek/deepseek-chat", some("deepseek"))
+        .expect("set chief mock model")
+    let chief = local_ctx.db.get_bot_by_id(chief_base.id).expect("reload chief").expect("exists")
+
+    let base_cfg = local_ctx.config
+    let mock_cfg = config.FloraConfig {
+        default_model: base_cfg.default_model,
+        coordinator_bot: base_cfg.coordinator_bot,
+        daemon_host: base_cfg.daemon_host,
+        daemon_port: base_cfg.daemon_port,
+        aliases: base_cfg.aliases,
+        role_models: base_cfg.role_models,
+        providers: {
+            "deepseek": config.ProviderEntry {
+                id: "deepseek",
+                base_url: "http://{mock_addr}/v1",
+                wire: "openai",
+                api_key_env: "DEEPSEEK_API_KEY",
+                api_key: some("mock-key"),
+                enabled: true,
+            },
+        },
+        remotes: base_cfg.remotes,
+        active_remote: base_cfg.active_remote,
+    }
+    let orch = coordinator.Orchestrator.new(local_ctx.home, mock_cfg, local_ctx.db, local_ctx.bus)
+    let loop_ctx = harness.LoopContext {
+        home: local_ctx.home,
+        config: mock_cfg,
+        db: local_ctx.db,
+        bus: local_ctx.bus,
+        gatekeeper: local_ctx.gatekeeper,
+        drafts: local_ctx.drafts,
+        vault: some(local_ctx.vault),
+        extra_tool_executor: some(orch.build_extra_tool_executor()),
+    }
+
+    let chief_thread = local_ctx.db
+        .create_thread(db.ThreadRecord { bot_id: some(chief.id), title: "Federation Turn" })
+        .expect("create chief thread")
+
+    let outcome = native_loop
+        .run_native_turn(
+            loop_ctx,
+            chief,
+            chief_thread.id,
+            "List federation peers and ask @api-bot in cloud payments #backend to check payment webhooks.",
+            none,
+            harness.CancelFlag.new(),
+            8,
+        )
+        .expect("run_native_turn")
+    assert_eq(outcome.text, "Relayed webhook check to cloud payments #backend.")
+
+    // 4. Verify tool outputs persisted in chief_thread
+    let thread_msgs = local_ctx.db.list_messages(chief_thread.id, 100).expect("thread msgs")
+    let tool_msgs = thread_msgs.filter(fn(m) => m.role == "tool")
+    assert_eq(tool_msgs.len(), 2)
+
+    // 4a. list_peers returned cloud with NO bearer_token leaked
+    let list_json = json.parse(tool_msgs[0].content).expect("parse list_peers tool output")
+    assert(!tool_msgs[0].content.contains(cloud_token), "list_peers leaked bearer_token")
+    let peers_arr = json_util.get_list(list_json, "peers").expect("peers array")
+    assert_eq(peers_arr.len(), 1)
+    assert_eq(json_util.get_str(peers_arr[0], "name"), some("cloud"))
+    assert(peers_arr[0].get("bearer_token").is_none())
+
+    // 4b. relay_to_peer returned accepted, room_id, message_id, wakeups >= 1, peer_name
+    let relay_json = json.parse(tool_msgs[1].content).expect("parse relay_to_peer tool output")
+    assert_eq(json_util.get_bool(relay_json, "accepted"), some(true))
+    assert_eq(json_util.get_str(relay_json, "peer_name"), some("cloud"))
+    assert_eq(json_util.get_str(relay_json, "room_id"), some(cloud_room_id))
+    let relay_msg_id = json_util.get_str(relay_json, "message_id") or ""
+    assert(!relay_msg_id.is_empty(), "expected non-empty relayed message_id")
+    let wakeups = json_util.get_int(relay_json, "wakeups") or 0
+    assert(wakeups >= 1, "expected wakeups >= 1, got {wakeups}")
+
+    // 5. Verify message delivered into cloud's #backend room
+    let cloud_msgs_resp = http
+        .request("GET", "{cloud_base}/v1/rooms/{cloud_room_id}/messages?limit=20", cloud_hdrs, "")
+        .expect("GET cloud room messages")
+    assert_eq(cloud_msgs_resp.status, 200)
+    let cloud_msgs = json_util
+        .get_list(json.parse(cloud_msgs_resp.body).expect("parse cloud msgs"), "messages")
+        .expect("messages")
+    assert_eq(cloud_msgs.len(), 1)
+    let delivered = json_util.get_str(cloud_msgs[0], "content") or ""
+    assert(delivered.contains("[peer:local/chief]"), "expected peer prefix in: {delivered}")
+    assert(delivered.contains("Hey @api-bot please check payment webhooks"))
+
+    // 6. Verify coordinator_peer_relay audit log on local (no bearer_token) & federation_relay_received on cloud
+    let local_audits = local_ctx.db.list_audit_log(50).expect("local audit")
+    let coord_audits = local_audits.filter(fn(a) => a.event_type == "coordinator_peer_relay")
+    assert_eq(coord_audits.len(), 1)
+    assert(!coord_audits[0].detail_json.contains(cloud_token), "audit leaked bearer_token")
+    let ad = json.parse(coord_audits[0].detail_json).expect("parse coord audit")
+    assert_eq(json_util.get_str(ad, "peer_name"), some("cloud"))
+    assert_eq(json_util.get_str(ad, "group_name"), some("payments"))
+    assert_eq(json_util.get_str(ad, "room_name"), some("backend"))
+    assert_eq(json_util.get_str(ad, "sender_bot"), some("chief"))
+    let orig_id = json_util.get_str(ad, "origin_message_id") or ""
+    assert(!orig_id.is_empty(), "expected auto-generated origin_message_id in audit")
+
+    let cloud_audits = cloud_ctx.db.list_audit_log(50).expect("cloud audit")
+    let recv_audits = cloud_audits.filter(fn(a) => a.event_type == "federation_relay_received")
+    assert_eq(recv_audits.len(), 1)
+
+    // Verify federation_relay_sent EventBus emission on local
+    let mut saw_sent_ev = false
+    while let some(ev) = local_ch.try_recv() {
+        if ev.event_type == "federation_relay_sent" {
+            assert(ev.payload_json.contains("cloud"))
+            assert(ev.payload_json.contains("payments"))
+            assert(!ev.payload_json.contains(cloud_token))
+            saw_sent_ev = true
+            break
+        }
+    }
+    assert(saw_sent_ev, "expected federation_relay_sent on local EventBus")
+}
+
+test "M11 2: chief executes list_peers and relay_to_peer via native_loop against two live daemons" {
+    let tmp_local = fs.make_temp_dir("flora_m11_local_").expect("tmp local")
+    let tmp_cloud = fs.make_temp_dir("flora_m11_cloud_").expect("tmp cloud")
+    defer {
+        let _ = fs.remove_tree(tmp_local)
+        let _ = fs.remove_tree(tmp_cloud)
+    }
+
+    let local_token = "m11-local-token"
+    let cloud_token = "m11-cloud-secret-bearer-token-42"
+
+    let local_ctx = new_test_context(tmp_local, local_token, "local")
+    let cloud_ctx = new_test_context(tmp_cloud, cloud_token, "cloud")
+    defer {
+        let _ = local_ctx.db.close()
+        let _ = cloud_ctx.db.close()
+    }
+
+    let local_srv = server.start_server(local_ctx, "127.0.0.1", 0).expect("start local_srv")
+    let cloud_srv = server.start_server(cloud_ctx, "127.0.0.1", 0).expect("start cloud_srv")
+    let cloud_base = "http://{cloud_srv.addr()}"
+
+    let state = MockTurnState { step: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            state.step += 1
+            let idx = state.step
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 1 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_m11_1","type":"function","function":{"name":"list_peers","arguments":"{}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":80,"completion_tokens":12}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 2 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_m11_2","type":"function","function":{"name":"relay_to_peer","arguments":"{\"peer_name\":\"cloud\",\"group_name\":\"payments\",\"room_name\":\"backend\",\"content\":\"Hey @api-bot please check payment webhooks\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":28}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"Relayed webhook check to cloud payments #backend."},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":14}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let mock_addr = mock_srv.addr()
+
+    let g = CoGroup()
+    g.go(serve_handler(local_srv, server.build_handler(local_ctx)))
+    g.go(serve_handler(cloud_srv, server.build_handler(cloud_ctx)))
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(server_guard(local_srv, local_ctx.bus, 12.0))
+    g.go(server_guard(cloud_srv, cloud_ctx.bus, 12.0))
+    g.go(mock_guard(mock_srv, 12.0))
+    g.go(
+        client_test2_live_coord_federation(
+            local_ctx,
+            local_srv,
+            cloud_base,
+            cloud_token,
+            cloud_ctx,
+            cloud_srv,
+            mock_addr,
+            mock_srv,
+        ),
+    )
+    g.join_all()
+}
+
+// ============================================================================
+// Test 3: Hop-limit circuit breaker & disabled peer rejection
+// ============================================================================
+
+class MockHitCounter {
+    hits: int
+}
+
+fn client_test3_guards(
+    tmp: str,
+    mock_base: str,
+    mock_srv: httpd.Server,
+    counter: MockHitCounter,
+) {
+    defer {
+        mock_srv.stop(0.0)
+    }
+
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new()
+    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator")
+
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "active-peer",
+                url: mock_base,
+                bearer_token: "active-secret-token",
+                capabilities: ["rooms"],
+                enabled: true,
+            },
+        )
+        .expect("upsert active-peer")
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "disabled-peer",
+                url: mock_base,
+                bearer_token: "disabled-secret-token",
+                capabilities: ["rooms"],
+                enabled: false,
+            },
+        )
+        .expect("upsert disabled-peer")
+
+    let cfg = config.FloraConfig.default()
+    let orch = coordinator.Orchestrator.new(tmp, cfg, fdb, bus)
+    let exec = orch.build_extra_tool_executor()
+    let chief_ctx = make_tool_ctx(tmp, fdb, bus, chief, none)
+
+    // 1. Hop-limit circuit breaker (hop_count >= max_hops fails before any HTTP call)
+    let hop_args = json_util.obj()
+    hop_args.set_str("peer_name", "active-peer")
+    hop_args.set_str("room_name", "backend")
+    hop_args.set_str("content", "Looping relay")
+    hop_args.set_int("hop_count", 4)
+    hop_args.set_int("max_hops", 4)
+    let hop_out = exec("relay_to_peer", hop_args.build(), chief_ctx)
+        .expect("handled")
+        .expect("result")
+    assert(hop_out.is_error, "expected hop limit error")
+    assert(hop_out.content.contains("hop limit"))
+    assert(!hop_out.content.contains("active-secret-token"))
+    assert_eq(counter.hits, 0)
+
+    // 2. Disabled peer rejection (fails before any HTTP call)
+    let dis_args = json_util.obj()
+    dis_args.set_str("peer_name", "disabled-peer")
+    dis_args.set_str("room_name", "backend")
+    dis_args.set_str("content", "Should not reach disabled peer")
+    let dis_out = exec("relay_to_peer", dis_args.build(), chief_ctx)
+        .expect("handled")
+        .expect("result")
+    assert(dis_out.is_error, "expected disabled peer error")
+    assert(dis_out.content.contains("disabled"))
+    assert(!dis_out.content.contains("disabled-secret-token"))
+    assert_eq(counter.hits, 0)
+
+    // 3. Unknown peer rejection
+    let miss_args = json_util.obj()
+    miss_args.set_str("peer_name", "nonexistent")
+    miss_args.set_str("room_name", "backend")
+    miss_args.set_str("content", "Hello")
+    let miss_out = exec("relay_to_peer", miss_args.build(), chief_ctx)
+        .expect("handled")
+        .expect("result")
+    assert(miss_out.is_error, "expected missing peer error")
+    assert(miss_out.content.contains("peer not found"))
+    assert_eq(counter.hits, 0)
+}
+
+test "M11 3: coordinator relay_to_peer enforces hop-limit circuit breaker and rejects disabled peers" {
+    let tmp = fs.make_temp_dir("flora_m11_guard_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let counter = MockHitCounter { hits: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/federation/relay",
+        fn(_req) {
+            counter.hits += 1
+            return ok(httpd.text(200, r#"{"accepted":true}"#))
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let mock_base = "http://{mock_srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(mock_guard(mock_srv, 10.0))
+    g.go(client_test3_guards(tmp, mock_base, mock_srv, counter))
+    g.join_all()
+}

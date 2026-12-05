@@ -1,15 +1,26 @@
 /// Main Coordinator orchestration engine and extra_tool_executor bridge for the native loop.
+import hex
 import json
+import rand
 import core.config
 import core.events
 import core.json_util
 import core.memory
 import core.redaction
 import orchestrator.blackboard
+import orchestrator.federation
 import orchestrator.rooms
 import orchestrator.tasks
 import storage.db
 import tools.tool
+
+fn gen_fed_id(prefix: str) -> str {
+    let bb = BytesBuilder()
+    for _ in 0..8 {
+        bb.push(u8(rand.int(0, 256)))
+    }
+    return "{prefix}_{hex.encode(bb.to_bytes())}"
+}
 
 fn infer_provider_id(model_ref: str) -> str {
     let trimmed = model_ref.trim()
@@ -1176,6 +1187,164 @@ impl Orchestrator {
         return ok(tool.ok_out(out.to_stable_json()))
     }
 
+    fn run_list_peers(
+        self,
+        _args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let summaries = match federation.list_summaries(self.home) {
+            ok(s)  => s
+            err(e) => return ok(tool.err_out(redaction.scrub_text(e.message()).text))
+        }
+        let items: List[json.Value] = []
+        for s in summaries {
+            let caps: List[json.Value] = []
+            for c in s.capabilities {
+                caps.push(json.Value.str(c))
+            }
+            let item = json_util.obj()
+            item.set_str("name", s.name)
+            item.set_str("url", s.url)
+            item.set_list("capabilities", caps)
+            item.set_bool("enabled", s.enabled)
+            items.push(item.build())
+        }
+        let out = json_util.obj()
+        out.set_list("peers", items)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    fn run_relay_to_peer(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let peer_name = match json_util.get_str(args, "peer_name") {
+            some(s) => s.trim()
+            none    => return ok(tool.err_out("missing required string argument 'peer_name'"))
+        }
+        if peer_name.is_empty() {
+            return ok(tool.err_out("peer_name must not be empty"))
+        }
+        let room_name = match json_util.get_str(args, "room_name") {
+            some(s) => s.trim()
+            none    => return ok(tool.err_out("missing required string argument 'room_name'"))
+        }
+        if room_name.is_empty() {
+            return ok(tool.err_out("room_name must not be empty"))
+        }
+        let content = match json_util.get_str(args, "content") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'content'"))
+        }
+        if content.trim().is_empty() {
+            return ok(tool.err_out("content must not be empty"))
+        }
+
+        let group_name = (json_util.get_str(args, "group_name") or "").trim()
+        let raw_sender = (json_util.get_str(args, "sender_bot") or "").trim()
+        let sender_bot = if raw_sender.is_empty() { ctx.bot_name } else { raw_sender }
+        let raw_origin = (json_util.get_str(args, "origin_message_id") or "").trim()
+        let origin_message_id = if raw_origin.is_empty() {
+            gen_fed_id("fed")
+        } else {
+            raw_origin
+        }
+
+        let hop_count = json_util.get_int(args, "hop_count") or 0
+        if hop_count < 0 {
+            return ok(tool.err_out("hop_count must be non-negative"))
+        }
+        let mut max_hops = json_util.get_int(args, "max_hops") or 4
+        if max_hops > 16 {
+            max_hops = 16
+        }
+
+        let peer = match federation.get_peer(self.home, peer_name)? {
+            some(p) => p
+            none    => return ok(tool.err_out("peer not found: {peer_name}"))
+        }
+        if !peer.enabled {
+            return ok(tool.err_out("peer not found: {peer_name} (disabled)"))
+        }
+
+        let source_peer = if !self.config.active_remote.trim().is_empty() {
+            self.config.active_remote.trim()
+        } else {
+            "local"
+        }
+
+        let msg = federation.RelayMessage {
+            source_peer: source_peer,
+            group_name: group_name,
+            room_name: room_name,
+            sender_bot: sender_bot,
+            content: content,
+            hop_count: hop_count,
+            max_hops: max_hops,
+            origin_message_id: origin_message_id,
+        }
+
+        let resp_json = match federation.send_relay(peer, msg) {
+            ok(v) => v
+            err(e) => {
+                let mut em = e.message()
+                if !peer.bearer_token.is_empty() && em.contains(peer.bearer_token) {
+                    em = em.replace(peer.bearer_token, "[REDACTED]")
+                }
+                return ok(tool.err_out(redaction.scrub_text(em).text))
+            }
+        }
+
+        let audit_detail = json_util.obj()
+        audit_detail.set_str("peer_name", peer.name)
+        audit_detail.set_str("group_name", group_name)
+        audit_detail.set_str("room_name", room_name)
+        audit_detail.set_str("sender_bot", sender_bot)
+        audit_detail.set_str("origin_message_id", origin_message_id)
+        let detail_json = audit_detail.to_stable_json()
+
+        let thread_opt: str? = if ctx.thread_id.trim().is_empty() {
+            none
+        } else {
+            some(ctx.thread_id)
+        }
+        self.db.insert_audit_log(
+            some(coord.id),
+            thread_opt,
+            ctx.room_id,
+            "coordinator_peer_relay",
+            "bot:{coord.name}",
+            detail_json,
+        )?
+        let _ = self.bus.publish(
+            "federation_relay_sent",
+            some(coord.id),
+            thread_opt,
+            ctx.room_id,
+            detail_json,
+        )
+
+        let out = json_util.obj()
+        out.set_str("peer_name", peer.name)
+        out.set_bool("accepted", json_util.get_bool(resp_json, "accepted") or false)
+        out.set_bool("deduplicated", json_util.get_bool(resp_json, "deduplicated") or false)
+        out.set_str_opt("room_id", json_util.get_str(resp_json, "room_id"))
+        out.set_str_opt("message_id", json_util.get_str(resp_json, "message_id"))
+        out.set_int_opt("wakeups", json_util.get_int(resp_json, "wakeups"))
+        out.set_int_opt("hop_count", json_util.get_int(resp_json, "hop_count"))
+        out.set_str("origin_message_id", origin_message_id)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
     /// Executes an orchestrator collaboration or coordinator tool by name,
     /// returning `none` for tools not handled by the orchestrator (so built-in tools run normally).
     pub fn execute_tool(
@@ -1195,6 +1364,8 @@ impl Orchestrator {
             "manage_task"      => some(self.run_manage_task(args, ctx))
             "post_to_room"     => some(self.run_post_to_room(args, ctx))
             "summarize_group"  => some(self.run_summarize_group(args, ctx))
+            "list_peers"       => some(self.run_list_peers(args, ctx))
+            "relay_to_peer"    => some(self.run_relay_to_peer(args, ctx))
             _                  => none
         }
     }

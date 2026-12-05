@@ -1,0 +1,260 @@
+/// Native bot tools for listing and invoking declarative TOML connectors (`<home>/connectors/*.toml`)
+/// through SurrogateVault with method-aware risk resolution and UTF-8 safe truncation.
+import json
+import core.connectors
+import core.egress
+import core.json_util
+import providers.provider
+import tools.tool
+
+pub const MAX_CONNECTOR_OUTPUT_BYTES = 16384
+
+fn truncate_utf8_bytes(s: str, max_bytes: int) -> str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s
+    }
+    let sb = StrBuilder()
+    for c in s.chars() {
+        let ch_bytes = c.to_str().len()
+        if sb.len() + ch_bytes > max_bytes {
+            break
+        }
+        sb.push_char(c)
+    }
+    return sb.to_str()
+}
+
+fn parse_params_arg(args: json.Value) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    let pval = match args.get("params") {
+        some(v) => v
+        none    => return ok(out)
+    }
+    if pval.kind() == "null" {
+        return ok(out)
+    }
+    let pmap = match pval.as_map() {
+        some(m) => m
+        none    => return err("argument 'params' must be a JSON object")
+    }
+    for (k, v) in pmap {
+        if let some(s) = v.as_str() {
+            out[k] = s
+        } else if let some(n) = v.as_int() {
+            out[k] = n.to_str()
+        } else if let some(b) = v.as_bool() {
+            out[k] = if b { "true" } else { "false" }
+        } else {
+            return err("param '{k}' value must be a string")
+        }
+    }
+    return ok(out)
+}
+
+/// Returns the `ToolSpec` definition for `connector_list`.
+pub fn connector_list_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "connector_list",
+            description: "List all installed declarative API connectors and their available operations.",
+            input_schema: tool.object_schema(Map[str, json.Value](), []),
+        },
+        risk_level: "readonly",
+    }
+}
+
+/// Returns the `ToolSpec` definition for `connector_call`.
+pub fn connector_call_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "connector_call",
+            description: "Invoke an operation on an installed declarative API connector via SurrogateVault with host allowlists, SSRF protection, and secret scrubbing.",
+            input_schema: tool.object_schema(
+                {
+                    "slug": tool.str_prop("Connector slug installed under connectors/<slug>.toml"),
+                    "operation": tool.str_prop("Operation ID to invoke on the connector"),
+                    "params": tool.obj_prop(
+                        "Optional object mapping path template parameter names to string values",
+                    ),
+                    "body": tool.str_prop("Optional HTTP request body string"),
+                },
+                ["slug", "operation"],
+            ),
+        },
+        risk_level: "external",
+    }
+}
+
+/// Returns `ToolSpec` definitions for connector tools (`connector_list`, `connector_call`).
+pub fn connector_tool_specs() -> List[tool.ToolSpec] {
+    return [connector_call_spec(), connector_list_spec()]
+}
+
+/// Resolves the effective guardrail risk level for a `connector_call` invocation.
+/// Returns `"readonly"` for `GET`/`HEAD` operations and `"external"` for mutating or
+/// missing/invalid connectors or operations (fail closed).
+pub fn resolve_connector_risk_level(home: str, args: json.Value) -> str {
+    let slug = match json_util.get_str(args, "slug") {
+        some(s) => s.trim()
+        none    => return "external"
+    }
+    let op_id = match json_util.get_str(args, "operation") {
+        some(o) => o.trim()
+        none    => return "external"
+    }
+    if slug.is_empty() || op_id.is_empty() {
+        return "external"
+    }
+
+    let spec = match connectors.load_connector(home, slug) {
+        ok(some(s)) => s
+        _           => return "external"
+    }
+
+    for op in spec.operations {
+        if op.id == op_id {
+            let method = op.method.trim().to_upper()
+            let risk = op.risk_level.trim().to_lower()
+            if (method == "GET" || method == "HEAD") && risk == "readonly" {
+                return "readonly"
+            }
+            return "external"
+        }
+    }
+    return "external"
+}
+
+fn run_connector_list(_args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let specs = match connectors.list_connectors(tctx.home) {
+        ok(xs) => xs
+        err(e) => return ok(tool.err_out("failed to list connectors: {e.message()}"))
+    }
+
+    let items: List[json.Value] = []
+    for spec in specs {
+        let hosts: List[json.Value] = []
+        for h in spec.allowed_hosts {
+            hosts.push(json.Value.str(h))
+        }
+
+        let ops: List[json.Value] = []
+        for op in spec.operations {
+            let op_b = json_util.obj()
+            op_b.set_str("id", op.id)
+            op_b.set_str("method", op.method)
+            op_b.set_str("path_template", op.path_template)
+            op_b.set_str("description", op.description)
+            op_b.set_str("risk_level", op.risk_level)
+            ops.push(op_b.build())
+        }
+
+        let c_b = json_util.obj()
+        c_b.set_str("slug", spec.slug)
+        c_b.set_str("name", spec.name)
+        c_b.set_str("description", spec.description)
+        c_b.set_list("allowed_hosts", hosts)
+        c_b.set_list("operations", ops)
+        items.push(c_b.build())
+    }
+
+    let root = json_util.obj()
+    root.set_list("connectors", items)
+    return ok(tool.ok_out(root.to_stable_json()))
+}
+
+fn run_connector_call(args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let slug = match json_util.get_str(args, "slug") {
+        some(s) => s.trim()
+        none    => return ok(tool.err_out("missing required string argument 'slug'"))
+    }
+    if slug.is_empty() {
+        return ok(tool.err_out("argument 'slug' must not be empty"))
+    }
+
+    let op_id = match json_util.get_str(args, "operation") {
+        some(o) => o.trim()
+        none    => return ok(tool.err_out("missing required string argument 'operation'"))
+    }
+    if op_id.is_empty() {
+        return ok(tool.err_out("argument 'operation' must not be empty"))
+    }
+
+    let params = match parse_params_arg(args) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+
+    let req_body = match args.get("body") {
+        some(v) => if v.kind() == "null" {
+            ""
+        } else {
+            match v.as_str() {
+                some(s) => s
+                none    => return ok(tool.err_out("argument 'body' must be a string"))
+            }
+        }
+        none => ""
+    }
+
+    let spec = match connectors.load_connector(tctx.home, slug)? {
+        some(s) => s
+        none    => return ok(tool.err_out("connector '{slug}' is not installed"))
+    }
+
+    let vault = tctx.vault or egress.SurrogateVault.new()
+    let res = match connectors.invoke_connector(
+        spec,
+        op_id,
+        params,
+        req_body,
+        vault,
+        tctx.bus,
+        some(tctx.bot_id),
+        tctx.allow_private_egress,
+    ) {
+        ok(r) => r
+        err(e) => {
+            let safe_err = vault.scrub_response(e.message())
+            return ok(tool.err_out("connector call failed: {safe_err}"))
+        }
+    }
+
+    let scrubbed_body = vault.scrub_response(res.body)
+    let display_body = if scrubbed_body.len() > MAX_CONNECTOR_OUTPUT_BYTES {
+        let trunc = truncate_utf8_bytes(scrubbed_body, MAX_CONNECTOR_OUTPUT_BYTES)
+        "{trunc}\n...[output truncated at {MAX_CONNECTOR_OUTPUT_BYTES} bytes]"
+    } else {
+        scrubbed_body
+    }
+
+    let status_line = "Connector {spec.slug}.{op_id} -> HTTP {res.status}"
+    let formatted = if display_body.is_empty() {
+        status_line
+    } else {
+        "{status_line}\n\n{display_body}"
+    }
+
+    return ok(
+        tool.ToolOutput {
+            content: formatted,
+            is_error: false,
+            marks_tainted: true,
+        },
+    )
+}
+
+/// Executes declarative connector tools (`connector_list`, `connector_call`).
+pub fn execute_connector_tool(
+    name: str,
+    args: json.Value,
+    tctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "connector_list" => run_connector_list(args, tctx)
+        "connector_call" => run_connector_call(args, tctx)
+        _                => err("unknown connector tool: {name}")
+    }
+}

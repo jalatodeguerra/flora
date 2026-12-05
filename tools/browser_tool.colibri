@@ -1,0 +1,360 @@
+/// Muse-inspired accessibility-tree-first browser automation tool with SSRF protection,
+/// secret/OTP scrubbing, UTF-8 safe snapshot truncation, and automatic human handoff wall detection.
+import http
+import json
+import os
+import core.egress
+import core.json_util
+import core.redaction
+import providers.provider
+import tools.http_tool
+import tools.tool
+
+pub const MAX_BROWSER_SNAPSHOT_BYTES = 16384
+
+fn truncate_utf8_bytes(s: str, max_bytes: int) -> str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s
+    }
+    let sb = StrBuilder()
+    for c in s.chars() {
+        let ch_bytes = c.to_str().len()
+        if sb.len() + ch_bytes > max_bytes {
+            break
+        }
+        sb.push_char(c)
+    }
+    return sb.to_str()
+}
+
+fn scrub_text_or_vault(text: str, vault: egress.SurrogateVault?) -> str {
+    return match vault {
+        some(v) => v.scrub_response(text)
+        none    => redaction.scrub_text(text).text
+    }
+}
+
+fn trim_trailing_slashes(raw: str) -> str {
+    let mut s = raw.trim()
+    while s.ends_with("/") && s.len() > 1 {
+        s = s[0..(s.len() - 1)]
+    }
+    return s
+}
+
+fn is_allowed_browser_action(action: str) -> bool {
+    return match action {
+        "click" | "type" | "select" | "scroll" | "back" | "wait" => true
+        _                                                        => false
+    }
+}
+
+/// Inspects lowercased `title`, `url`, and `snapshot` for CAPTCHA, 2FA/MFA/OTP,
+/// password/SSO login, or payment checkout human-handoff walls.
+pub fn detect_handoff_signal(title: str, url: str, snapshot: str) -> str? {
+    let combined = "{title.to_lower()}\n{url.to_lower()}\n{snapshot.to_lower()}"
+    let mut reason = ""
+
+    if combined.contains("captcha")
+        || combined.contains("recaptcha")
+        || combined.contains("hcaptcha")
+        || combined.contains("turnstile")
+        || combined.contains("verify you are human")
+        || combined.contains("i'm not a robot") {
+        reason = "CAPTCHA or bot verification challenge"
+    } else if combined.contains("two-factor")
+        || combined.contains("2fa")
+        || combined.contains("enter verification code")
+        || combined.contains("one-time password")
+        || combined.contains("authenticator app") {
+        reason = "two-factor / OTP verification"
+    } else if combined.contains("credit card")
+        || combined.contains("card number")
+        || combined.contains("cvv")
+        || combined.contains("complete purchase")
+        || combined.contains("checkout") {
+        reason = "payment checkout wall"
+    } else if combined.contains("sign in to continue")
+        || combined.contains("log in to continue")
+        || (
+            combined.contains("password")
+                && (combined.contains("sign in") || combined.contains("log in"))
+        ) {
+        reason = "login / SSO authentication wall"
+    }
+
+    if reason.is_empty() {
+        return none
+    }
+    let clean_url = url.trim()
+    if clean_url.is_empty() {
+        return some("Human handoff required ({reason})")
+    }
+    return some("Human handoff required ({reason}) at {clean_url}")
+}
+
+/// Returns the `ToolSpec` definition for `browser_open`.
+pub fn browser_open_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "browser_open",
+            description: "Navigate a persistent accessibility-tree browser session to an HTTP(S) URL (SSRF-guarded) and return a compact semantic snapshot with element refs ([ref=e1]).",
+            input_schema: tool.object_schema(
+                {
+                    "url": tool.str_prop("Target HTTP(S) URL to navigate to"),
+                    "session_id": tool.str_prop(
+                        "Optional persistent browser session ID (defaults to thread ID)",
+                    ),
+                },
+                ["url"],
+            ),
+        },
+        risk_level: "readonly",
+    }
+}
+
+/// Returns the `ToolSpec` definition for `browser_snapshot`.
+pub fn browser_snapshot_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "browser_snapshot",
+            description: "Re-read the current semantic accessibility tree snapshot ([ref=e1] ...) from the browser session without navigating.",
+            input_schema: tool.object_schema(
+                {
+                    "session_id": tool.str_prop(
+                        "Optional persistent browser session ID (defaults to thread ID)",
+                    ),
+                },
+                [],
+            ),
+        },
+        risk_level: "readonly",
+    }
+}
+
+/// Returns the `ToolSpec` definition for `browser_act`.
+pub fn browser_act_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "browser_act",
+            description: "Interact with the current page in the browser session (click, type, select, scroll, back, wait) using a semantic element ref from the accessibility snapshot.",
+            input_schema: tool.object_schema(
+                {
+                    "action": tool.str_prop(
+                        "Browser action: click, type, select, scroll, back, or wait",
+                    ),
+                    "ref": tool.str_prop("Optional semantic element ref (e.g. 'e1')"),
+                    "text": tool.str_prop("Optional text value for 'type' or 'select'"),
+                    "direction": tool.str_prop(
+                        "Optional scroll direction for 'scroll' (e.g. 'up', 'down')",
+                    ),
+                    "session_id": tool.str_prop(
+                        "Optional persistent browser session ID (defaults to thread ID)",
+                    ),
+                },
+                ["action"],
+            ),
+        },
+        risk_level: "external",
+    }
+}
+
+/// Returns `ToolSpec` definitions for browser automation tools.
+pub fn browser_tool_specs() -> List[tool.ToolSpec] {
+    return [browser_act_spec(), browser_open_spec(), browser_snapshot_spec()]
+}
+
+fn resolve_session_id(args: json.Value, tctx: tool.ToolContext) -> str {
+    if let some(sid) = json_util.get_str(args, "session_id") {
+        let t = sid.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    return tctx.thread_id
+}
+
+fn call_browser_bridge(
+    endpoint: str,
+    payload: json.Value,
+    fallback_url: str,
+    tctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    let raw_bridge = match os.env("FLORA_BROWSER_BRIDGE_URL") {
+        some(u) => trim_trailing_slashes(u)
+        none    => ""
+    }
+    if raw_bridge.is_empty() {
+        return ok(
+            tool.err_out(
+                "browser bridge not configured: set FLORA_BROWSER_BRIDGE_URL to a Playwright/CDP accessibility bridge",
+            ),
+        )
+    }
+
+    let headers = Map[str, str]()
+    headers["Content-Type"] = "application/json"
+    if let some(tok) = os.env("FLORA_BROWSER_BRIDGE_TOKEN") {
+        let clean_tok = tok.trim()
+        if !clean_tok.is_empty() {
+            headers["Authorization"] = "Bearer {clean_tok}"
+        }
+    }
+
+    let req_body = json_util.stable_encode(payload)
+    let resp = match http.request("POST", "{raw_bridge}{endpoint}", headers, req_body) {
+        ok(r) => r
+        err(e) => {
+            let safe_err = scrub_text_or_vault(e.message(), tctx.vault)
+            return ok(tool.err_out("browser bridge request failed: {safe_err}"))
+        }
+    }
+
+    if resp.status < 200 || resp.status >= 300 {
+        let safe_body = scrub_text_or_vault(resp.body, tctx.vault)
+        return ok(tool.err_out("browser bridge returned HTTP {resp.status}: {safe_body}"))
+    }
+
+    let doc = match json.parse(resp.body) {
+        ok(v) => v
+        err(e) => return ok(
+            tool.err_out("invalid JSON response from browser bridge: {e.message()}"),
+        )
+    }
+    if doc.kind() != "map" {
+        return ok(tool.err_out("invalid JSON response from browser bridge: expected JSON object"))
+    }
+
+    let title = scrub_text_or_vault(json_util.get_str(doc, "title") or "", tctx.vault)
+    let page_url = scrub_text_or_vault(json_util.get_str(doc, "url") or fallback_url, tctx.vault)
+    let snapshot = scrub_text_or_vault(json_util.get_str(doc, "snapshot") or "", tctx.vault)
+
+    let sb = StrBuilder()
+    if !title.is_empty() {
+        sb.push("Title: {title}\n")
+    }
+    if !page_url.is_empty() {
+        sb.push("URL: {page_url}\n")
+    }
+    if !title.is_empty() || !page_url.is_empty() {
+        sb.push("\n")
+    }
+    sb.push(snapshot)
+
+    let raw_content = sb.to_str()
+    let formatted = if raw_content.len() > MAX_BROWSER_SNAPSHOT_BYTES {
+        let trunc = truncate_utf8_bytes(raw_content, MAX_BROWSER_SNAPSHOT_BYTES)
+        "{trunc}\n...[snapshot truncated at {MAX_BROWSER_SNAPSHOT_BYTES} bytes]"
+    } else {
+        raw_content
+    }
+
+    let mut handoff_opt = detect_handoff_signal(title, page_url, snapshot)
+    if handoff_opt.is_none() {
+        if let some(bridge_reason) = json_util.get_str(doc, "handoff_reason") {
+            let clean_reason = scrub_text_or_vault(bridge_reason.trim(), tctx.vault)
+            if !clean_reason.is_empty() {
+                if page_url.trim().is_empty() {
+                    handoff_opt = some("Human handoff required ({clean_reason})")
+                } else {
+                    handoff_opt = some(
+                        "Human handoff required ({clean_reason}) at {page_url.trim()}",
+                    )
+                }
+            }
+        }
+    }
+
+    return ok(
+        tool.ToolOutput {
+            content: formatted,
+            is_error: false,
+            marks_tainted: true,
+            handoff_requested: handoff_opt,
+        },
+    )
+}
+
+fn run_browser_open(args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_url = match json_util.get_str(args, "url") {
+        some(u) => u.trim()
+        none    => return ok(tool.err_out("missing required string argument 'url'"))
+    }
+    if raw_url.is_empty() {
+        return ok(tool.err_out("argument 'url' must not be empty"))
+    }
+
+    let (host, _scheme) = match egress.extract_host_and_scheme(raw_url) {
+        ok(pair) => pair
+        err(e)   => return ok(tool.err_out("invalid or disallowed URL: {e.message()}"))
+    }
+    if !tctx.allow_private_egress && http_tool.is_blocked_ssrf_host(host) {
+        return ok(tool.err_out("blocked SSRF request to private/local host '{host}'"))
+    }
+
+    let session_id = resolve_session_id(args, tctx)
+    let payload = json_util.obj()
+    payload.set_str("session_id", session_id)
+    payload.set_str("url", raw_url)
+    return call_browser_bridge("/open", payload.build(), raw_url, tctx)
+}
+
+fn run_browser_snapshot(args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let session_id = resolve_session_id(args, tctx)
+    let payload = json_util.obj()
+    payload.set_str("session_id", session_id)
+    return call_browser_bridge("/snapshot", payload.build(), "", tctx)
+}
+
+fn run_browser_act(args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_action = match json_util.get_str(args, "action") {
+        some(a) => a.trim().to_lower()
+        none    => return ok(tool.err_out("missing required string argument 'action'"))
+    }
+    if !is_allowed_browser_action(raw_action) {
+        return ok(
+            tool.err_out(
+                "unsupported browser action '{raw_action}': expected click, type, select, scroll, back, or wait",
+            ),
+        )
+    }
+
+    let session_id = resolve_session_id(args, tctx)
+    let payload = json_util.obj()
+    payload.set_str("session_id", session_id)
+    payload.set_str("action", raw_action)
+    if let some(r) = json_util.get_str(args, "ref") {
+        let rt = r.trim()
+        if !rt.is_empty() {
+            payload.set_str("ref", rt)
+        }
+    }
+    if let some(t) = json_util.get_str(args, "text") {
+        payload.set_str("text", t)
+    }
+    if let some(d) = json_util.get_str(args, "direction") {
+        let dt = d.trim()
+        if !dt.is_empty() {
+            payload.set_str("direction", dt)
+        }
+    }
+
+    return call_browser_bridge("/act", payload.build(), "", tctx)
+}
+
+/// Executes accessibility-tree browser tools (`browser_open`, `browser_snapshot`, `browser_act`).
+pub fn execute_browser_tool(
+    name: str,
+    args: json.Value,
+    tctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "browser_open"     => run_browser_open(args, tctx)
+        "browser_snapshot" => run_browser_snapshot(args, tctx)
+        "browser_act"      => run_browser_act(args, tctx)
+        _                  => err("unknown browser tool: {name}")
+    }
+}

@@ -1,0 +1,859 @@
+/// Milestone 11 / Wave 5A tests: Native Bot Connector Tools (`connector_list`, `connector_call`),
+/// Accessibility-Tree Browser Tool (`browser_open`, `browser_snapshot`, `browser_act`),
+/// Muse-style automatic handoff wall detection, SSRF guards, and Coordinator federation tool specs.
+import fs
+import httpd
+import json
+import os
+import path
+import core.approvals
+import core.config
+import core.connectors
+import core.drafts
+import core.egress
+import core.events
+import core.json_util
+import core.memory
+import harness.harness
+import harness.native_loop
+import storage.db
+import tools.browser_tool
+import tools.connector_tools
+import tools.tool
+import tools.toolsets
+
+fn run_http_server(srv: httpd.Server, router: httpd.Router) {
+    let _ = srv.serve(router.handler())
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+fn make_tool_ctx(
+    tmp: str,
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    vault: egress.SurrogateVault?,
+    allow_private_egress: bool,
+) -> tool.ToolContext {
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let pdir = memory.ensure_bot_profile(tmp, "tester", "researcher", false).expect("profile")
+    let ws = path.join(pdir, "workspace")
+    fs.create_dir(ws).expect("mkdir ws")
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+    return tool.ToolContext {
+        home: tmp,
+        bot_id: "bot_test",
+        bot_name: "tester",
+        profile_dir: pdir,
+        workspace_dir: ws,
+        thread_id: "thr_browser_sess",
+        db: fdb,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        rules: rules,
+        vault: vault,
+        bus: some(bus),
+        allow_private_egress: allow_private_egress,
+    }
+}
+
+// ============================================================================
+// Toolset & Risk Classification Verification
+// ============================================================================
+
+test "M11 0: toolsets preserve 13 builtin specs, expose connector/browser & federation specs deterministically, and fail closed on unknown connector risk" {
+    // Preserve all_builtin_tool_specs() at 13 specs for m2 compatibility
+    assert_eq(toolsets.all_builtin_tool_specs().len(), 13)
+
+    // READONLY_TOOLS remains strictly local/readonly
+    let all_no_orch = toolsets.all_tool_specs(false)
+    let ro_names = toolsets
+        .filter_tools_for_bot(all_no_orch, "readonly", [])
+        .map(fn(s) => s.def.name)
+    assert(!ro_names.contains("http_fetch"))
+    assert(!ro_names.contains("connector_list"))
+    assert(!ro_names.contains("connector_call"))
+    assert(!ro_names.contains("browser_open"))
+    assert(!ro_names.contains("browser_snapshot"))
+    assert(!ro_names.contains("browser_act"))
+
+    // Coding, research, ops, and coordinator include the 5 new tools sorted deterministically
+    let all_with_orch = toolsets.all_tool_specs(true)
+    for ts in ["coding", "research", "ops", "coordinator"] {
+        let selected = toolsets.filter_tools_for_bot(all_with_orch, ts, [])
+        let names = selected.map(fn(s) => s.def.name)
+        for req_tool in [
+            "connector_list",
+            "connector_call",
+            "browser_open",
+            "browser_snapshot",
+            "browser_act",
+        ] {
+            assert(names.contains(req_tool), "toolset '{ts}' must include {req_tool}")
+        }
+        let mut prev = ""
+        for n in names {
+            assert(prev <= n, "toolset '{ts}' not sorted: {prev} > {n}")
+            prev = n
+        }
+    }
+
+    // Coordinator-only federation specs (list_peers, relay_to_peer)
+    let coding_names = toolsets
+        .filter_tools_for_bot(all_with_orch, "coding", [])
+        .map(fn(s) => s.def.name)
+    assert(!coding_names.contains("list_peers"))
+    assert(!coding_names.contains("relay_to_peer"))
+
+    let coord_specs = toolsets.filter_tools_for_bot(all_with_orch, "coordinator", [])
+    let coord_map = Map[str, tool.ToolSpec]()
+    for s in coord_specs {
+        coord_map[s.def.name] = s
+    }
+    assert_eq(coord_map.get("list_peers").expect("list_peers").risk_level, "readonly")
+    assert_eq(coord_map.get("relay_to_peer").expect("relay_to_peer").risk_level, "external")
+
+    // Fail-closed resolve_connector_risk_level
+    let tmp = fs.make_temp_dir("flora_m11_risk_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let sample_toml = """
+name = "Sample API"
+base_url = "https://api.example.com"
+allowed_hosts = ["api.example.com"]
+
+[[operations]]
+id = "get_info"
+method = "GET"
+path_template = "/info"
+
+[[operations]]
+id = "mutate_info"
+method = "POST"
+path_template = "/info"
+risk_level = "readonly"
+"""
+    let _ = connectors.save_connector_toml(tmp, "sample", sample_toml).expect("save connector")
+
+    assert_eq(
+        connector_tools.resolve_connector_risk_level(
+            tmp,
+            json.parse(r#"{"slug":"sample","operation":"get_info"}"#).expect("json"),
+        ),
+        "readonly",
+    )
+    assert_eq(
+        connector_tools.resolve_connector_risk_level(
+            tmp,
+            json.parse(r#"{"slug":"sample","operation":"mutate_info"}"#).expect("json"),
+        ),
+        "external",
+    )
+    assert_eq(
+        connector_tools.resolve_connector_risk_level(
+            tmp,
+            json.parse(r#"{"slug":"sample","operation":"missing_op"}"#).expect("json"),
+        ),
+        "external",
+    )
+    assert_eq(
+        connector_tools.resolve_connector_risk_level(
+            tmp,
+            json.parse(r#"{"slug":"unknown","operation":"get_info"}"#).expect("json"),
+        ),
+        "external",
+    )
+}
+
+// ============================================================================
+// Test 1: connector_list & connector_call via live native_loop + SurrogateVault
+// ============================================================================
+
+test "M11 1: connector_list & connector_call via live native_loop gate POST, allow GET, substitute surrogate, scrub secret, and mark tainted" {
+    let tmp = fs.make_temp_dir("flora_m11_conn_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+
+    let pdir = memory.ensure_bot_profile(tmp, "conn-bot", "researcher", false).expect("profile")
+    let bot = fdb
+        .create_bot(
+            db.BotRecord {
+                name: "conn-bot",
+                display_name: "Connector Bot",
+                role: "researcher",
+                profile_dir: pdir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                toolset: "research",
+                approval_policy: "balanced",
+            },
+        )
+        .expect("create bot")
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "M11 Connector Thread" })
+        .expect("create thread")
+
+    // Live mock upstream API server
+    let captured_auth: List[str] = []
+    let captured_methods: List[str] = []
+    let captured_bodies: List[str] = []
+    let api_router = httpd.Router()
+    api_router.get(
+        "/items/:id",
+        fn(req) {
+            let auth = req.header("authorization") or ""
+            captured_auth.push(auth)
+            captured_methods.push("GET")
+            let item_id = req.param("id") or ""
+            return ok(httpd.text(200, "fetched={item_id} auth={auth}"))
+        },
+    )
+    api_router.post(
+        "/items",
+        fn(req) {
+            let auth = req.header("authorization") or ""
+            let body_txt = req.text()?
+            captured_auth.push(auth)
+            captured_methods.push("POST")
+            captured_bodies.push(body_txt)
+            return ok(httpd.text(201, "created={body_txt} auth={auth}"))
+        },
+    )
+    let api_srv = httpd.listen("127.0.0.1:0").expect("listen mock api")
+    let api_base = "http://{api_srv.addr()}"
+
+    // Register surrogate & save declarative connector TOML
+    let vault = egress.SurrogateVault.new()
+    let real_secret = "sk_live_m11_connector_secret_987654"
+    let surr = vault
+        .register("mock_api_key", real_secret, ["127.0.0.1"], false)
+        .expect("register surrogate")
+
+    let conn_toml = """
+name = "Mock Local API"
+description = "Test connector for Wave 5A"
+base_url = "{api_base}"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+auth_surrogate_name = "mock_api_key"
+allowed_hosts = ["127.0.0.1"]
+
+[[operations]]
+id = "get_item"
+method = "GET"
+path_template = "/items/{{item_id}}"
+description = "Fetch item by ID"
+
+[[operations]]
+id = "create_item"
+method = "POST"
+path_template = "/items"
+description = "Create a new item"
+risk_level = "readonly"
+"""
+    let _ = connectors.save_connector_toml(tmp, "mock-api", conn_toml).expect("save mock-api")
+
+    let prev_allow = os.env("FLORA_ALLOW_PRIVATE_CONNECTORS") or ""
+    os.set_env("FLORA_ALLOW_PRIVATE_CONNECTORS", "1")
+    defer {
+        os.set_env("FLORA_ALLOW_PRIVATE_CONNECTORS", prev_allow)
+    }
+
+    // Mock OpenAI SSE server:
+    // Step 1: connector_list
+    // Step 2: connector_call (GET get_item -> runs as readonly without approval)
+    // Step 3: connector_call (POST create_item -> gated as external, runs once approved)
+    // Step 4: final stop
+    let step_counter: List[int] = [0]
+    let llm_router = httpd.Router()
+    llm_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let _ = req.text()?
+            step_counter[0] = step_counter[0] + 1
+            let n = step_counter[0]
+            let body = if n == 1 {
+                let tc = sse_chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_list","type":"function","function":{"name":"connector_list","arguments":"{}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else if n == 2 {
+                let tc = sse_chunk(
+                    r#"{"id":"c2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_get","type":"function","function":{"name":"connector_call","arguments":"{\"slug\":\"mock-api\",\"operation\":\"get_item\",\"params\":{\"item_id\":\"42\"}}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else if n == 3 {
+                let tc = sse_chunk(
+                    r#"{"id":"c3","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_post","type":"function","function":{"name":"connector_call","arguments":"{\"slug\":\"mock-api\",\"operation\":\"create_item\",\"body\":\"{\\\"title\\\":\\\"wave5a\\\"}\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else {
+                let txt = sse_chunk(
+                    r#"{"id":"c4","choices":[{"index":0,"delta":{"content":"Connector workflow complete"},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                )
+                "{txt}{done}data: [DONE]\n\n"
+            }
+            let resp = httpd.text(200, body)
+            resp.header("content-type", "text/event-stream")
+            return ok(resp)
+        },
+    )
+    let llm_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{llm_srv.addr()}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-key"),
+        enabled: true,
+    }
+
+    let lctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        vault: some(vault),
+    }
+
+    let seen_approvals: List[str] = []
+    let group = CoGroup()
+    group.go(run_http_server(api_srv, api_router))
+    group.go(run_http_server(llm_srv, llm_router))
+    group.go(
+        (
+            fn() {
+                while true {
+                    match task.select([ev_ch], timeout: 5.0) {
+                        some((_, some(ev))) => {
+                            if ev.event_type == "approval_required" {
+                                let p = json.parse(ev.payload_json).expect("parse approval")
+                                let aid = json_util.get_str(p, "approval_id").expect("aid")
+                                let tname = json_util.get_str(p, "tool_name").expect("tool_name")
+                                seen_approvals.push(tname)
+                                gk
+                                    .resolve(
+                                        aid,
+                                        approved: true,
+                                        scope: "once",
+                                        resolved_by: "alice",
+                                    )
+                                    .expect("resolve")
+                            } else if ev.event_type == "done" {
+                                break
+                            }
+                        }
+                        _ => break
+                    }
+                }
+            }
+        )(),
+    )
+    defer {
+        bus.close_all()
+        api_srv.stop(0.0)
+        llm_srv.stop(0.0)
+        group.cancel()
+    }
+
+    let outcome = native_loop
+        .run_native_turn(
+            lctx,
+            bot,
+            thr.id,
+            "List and invoke mock-api",
+            none,
+            harness.CancelFlag.new(),
+        )
+        .expect("run native turn")
+
+    assert_eq(outcome.text, "Connector workflow complete")
+    // Only the POST connector_call triggered approval_required; connector_list and GET ran without approval
+    assert_eq(seen_approvals, ["connector_call"])
+
+    // Wire requests received real secret (not surrogate)
+    assert_eq(captured_methods, ["GET", "POST"])
+    assert_eq(captured_auth, ["Bearer {real_secret}", "Bearer {real_secret}"])
+    assert_eq(captured_bodies, [r#"{"title":"wave5a"}"#])
+
+    // Thread is marked tainted
+    let final_thr = fdb.get_thread(thr.id).expect("get thread").expect("thread exists")
+    assert(final_thr.tainted, "connector_call must mark thread tainted")
+
+    // Tool messages in DB contain connector_list data, scrubbed secret markers, and NEVER raw secret or surrogate
+    let msgs = fdb.list_messages(thr.id, 50).expect("list messages")
+    let tool_msgs = msgs.filter(fn(m) => m.role == "tool")
+    assert_eq(tool_msgs.len(), 3)
+    assert(tool_msgs[0].content.contains("mock-api"))
+    assert(tool_msgs[0].content.contains("get_item"))
+    assert(tool_msgs[0].content.contains("create_item"))
+    assert(tool_msgs[1].content.contains("fetched=42"))
+    assert(tool_msgs[1].content.contains("[REDACTED:SURROGATE:mock_api_key]"))
+    assert(!tool_msgs[1].content.contains(real_secret))
+    assert(!tool_msgs[1].content.contains(surr))
+    assert(tool_msgs[2].content.contains("created="))
+    assert(tool_msgs[2].content.contains("[REDACTED:SURROGATE:mock_api_key]"))
+    assert(!tool_msgs[2].content.contains(real_secret))
+}
+
+// ============================================================================
+// Test 2: browser_tool SSRF Blocking & Missing-Bridge Graceful Error
+// ============================================================================
+
+test "M11 2: browser_open blocks SSRF targets before reaching bridge and returns graceful error when bridge is unconfigured" {
+    let tmp = fs.make_temp_dir("flora_m11_bssrf_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open_memory().expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 16)
+    let tctx = make_tool_ctx(tmp, fdb, bus, none, false)
+
+    let prev_url = os.env("FLORA_BROWSER_BRIDGE_URL") or ""
+    let prev_tok = os.env("FLORA_BROWSER_BRIDGE_TOKEN") or ""
+    os.set_env("FLORA_BROWSER_BRIDGE_URL", "")
+    os.set_env("FLORA_BROWSER_BRIDGE_TOKEN", "")
+    defer {
+        os.set_env("FLORA_BROWSER_BRIDGE_URL", prev_url)
+        os.set_env("FLORA_BROWSER_BRIDGE_TOKEN", prev_tok)
+    }
+
+    // 1. Missing bridge graceful errors for all three browser tools
+    let open_unconf = toolsets
+        .execute_builtin_tool(
+            "browser_open",
+            json.parse(r#"{"url":"https://example.com"}"#).expect("args"),
+            tctx,
+        )
+        .expect("browser_open unconfigured")
+    assert(open_unconf.is_error)
+    assert(open_unconf.content.contains("browser bridge not configured"))
+
+    let snap_unconf = toolsets
+        .execute_builtin_tool("browser_snapshot", json.parse(r#"{}"#).expect("args"), tctx)
+        .expect("browser_snapshot unconfigured")
+    assert(snap_unconf.is_error)
+    assert(snap_unconf.content.contains("browser bridge not configured"))
+
+    let act_unconf = toolsets
+        .execute_builtin_tool(
+            "browser_act",
+            json.parse(r#"{"action":"click","ref":"e1"}"#).expect("args"),
+            tctx,
+        )
+        .expect("browser_act unconfigured")
+    assert(act_unconf.is_error)
+    assert(act_unconf.content.contains("browser bridge not configured"))
+
+    // 2. Configure a live bridge server and confirm SSRF targets NEVER reach it
+    let bridge_hits: List[str] = []
+    let router = httpd.Router()
+    router.post(
+        "/open",
+        fn(req) {
+            bridge_hits.push(req.path)
+            return httpd.json(
+                200,
+                {"title": "Bad", "url": "http://127.0.0.1", "snapshot": "reached"},
+            )
+        },
+    )
+    let srv = httpd.listen("127.0.0.1:0").expect("listen bridge")
+    let group = CoGroup()
+    group.go(run_http_server(srv, router))
+    defer {
+        srv.stop(0.0)
+        group.cancel()
+    }
+    os.set_env("FLORA_BROWSER_BRIDGE_URL", "http://{srv.addr()}")
+
+    let blocked_urls = [
+        "http://127.0.0.1:8080/admin",
+        "http://localhost/secret",
+        "http://169.254.169.254/latest/meta-data",
+        "http://allowed.com@evil.com/login",
+        "https://10.0.0.1/internal",
+        "http://[::1]/",
+        "ftp://example.com/file",
+    ]
+    for target in blocked_urls {
+        let args = json_util.obj()
+        args.set_str("url", target)
+        let out = toolsets
+            .execute_builtin_tool("browser_open", args.build(), tctx)
+            .expect("browser_open ssrf")
+        assert(out.is_error, "expected SSRF/URL block for {target}, got: {out.content}")
+        assert(!out.marks_tainted)
+    }
+
+    assert(bridge_hits.is_empty(), "blocked SSRF URL must never reach browser bridge")
+}
+
+// ============================================================================
+// Test 3: Live Mock Browser Bridge, Scrubbing, Taint & Handoff Wall Detection
+// ============================================================================
+
+test "M11 3: browser tools render semantic snapshots, scrub secrets/OTPs, mark tainted, and pause native_loop in handoff_required on CAPTCHA/2FA walls" {
+    // Unit checks on detect_handoff_signal across all wall categories
+    assert(
+        browser_tool
+            .detect_handoff_signal(
+                "Security Check",
+                "https://app.example.com",
+                "Please solve CAPTCHA",
+            )
+            .is_some(),
+    )
+    assert(
+        browser_tool
+            .detect_handoff_signal(
+                "Verify",
+                "https://app.example.com/mfa",
+                "Enter 2FA code from authenticator app",
+            )
+            .is_some(),
+    )
+    assert(
+        browser_tool
+            .detect_handoff_signal(
+                "Sign in",
+                "https://sso.example.com",
+                "[ref=e1] textbox Password\n[ref=e2] button Sign in",
+            )
+            .is_some(),
+    )
+    assert(
+        browser_tool
+            .detect_handoff_signal(
+                "Checkout",
+                "https://shop.example.com/pay",
+                "Credit card number and CVV",
+            )
+            .is_some(),
+    )
+    assert(
+        browser_tool
+            .detect_handoff_signal("Docs", "https://docs.example.com", "[ref=e1] heading Welcome")
+            .is_none(),
+    )
+
+    let tmp = fs.make_temp_dir("flora_m11_browser_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 128)
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let (_hsub_id, handoff_ch) = bus.subscribe()
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+
+    let bridge_token = "m11-browser-bridge-secret"
+    let captured_bridge_auth: List[str] = []
+    let captured_bridge_actions: List[str] = []
+
+    let bridge_router = httpd.Router()
+    bridge_router.post(
+        "/open",
+        fn(req) {
+            captured_bridge_auth.push(req.header("authorization") or "")
+            let body = json.parse(req.text()?).expect("parse open body")
+            let target = json_util.get_str(body, "url") or ""
+            let out = json_util.obj()
+            if target.contains("/2fa") {
+                out.set_str("title", "Two-Factor Verification")
+                out.set_str("url", target)
+                out.set_str(
+                    "snapshot",
+                    "[ref=e1] heading \"Two-factor authentication\"\nEnter verification code from your authenticator app\n[ref=e2] textbox \"Code\"",
+                )
+            } else {
+                out.set_str("title", "Workspace Dashboard")
+                out.set_str("url", target)
+                out.set_str(
+                    "snapshot",
+                    "[ref=e1] button \"New Issue\"\n[ref=e2] link \"Settings\"\nYour verification code is 482910\nAPI token: sk-or-v1-browserleak123",
+                )
+            }
+            return httpd.json(200, out.build())
+        },
+    )
+    bridge_router.post(
+        "/snapshot",
+        fn(req) {
+            captured_bridge_auth.push(req.header("authorization") or "")
+            let out = json_util.obj()
+            out.set_str("title", "Workspace Dashboard")
+            out.set_str("url", "https://app.example.com/dashboard")
+            out.set_str("snapshot", "[ref=e1] button \"New Issue\"\n[ref=e2] link \"Settings\"")
+            return httpd.json(200, out.build())
+        },
+    )
+    bridge_router.post(
+        "/act",
+        fn(req) {
+            captured_bridge_auth.push(req.header("authorization") or "")
+            let body = json.parse(req.text()?).expect("parse act body")
+            let act_name = json_util.get_str(body, "action") or ""
+            let el_ref = json_util.get_str(body, "ref") or ""
+            captured_bridge_actions.push("{act_name}:{el_ref}")
+            let out = json_util.obj()
+            out.set_str("title", "New Issue")
+            out.set_str("url", "https://app.example.com/issues/new")
+            out.set_str("snapshot", "[ref=e3] textbox \"Title\"\n[ref=e4] button \"Submit\"")
+            return httpd.json(200, out.build())
+        },
+    )
+
+    let bridge_srv = httpd.listen("127.0.0.1:0").expect("listen mock bridge")
+    let prev_url = os.env("FLORA_BROWSER_BRIDGE_URL") or ""
+    let prev_tok = os.env("FLORA_BROWSER_BRIDGE_TOKEN") or ""
+    os.set_env("FLORA_BROWSER_BRIDGE_URL", "http://{bridge_srv.addr()}")
+    os.set_env("FLORA_BROWSER_BRIDGE_TOKEN", bridge_token)
+    defer {
+        os.set_env("FLORA_BROWSER_BRIDGE_URL", prev_url)
+        os.set_env("FLORA_BROWSER_BRIDGE_TOKEN", prev_tok)
+    }
+
+    // Mock OpenAI SSE server for Part B:
+    // Step 1: browser_open dashboard (readonly -> no approval)
+    // Step 2: browser_act click e1 (external -> triggers approval_required)
+    // Step 3: browser_open /2fa -> triggers handoff_required pause!
+    let step_counter: List[int] = [0]
+    let llm_router = httpd.Router()
+    llm_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let _ = req.text()?
+            step_counter[0] = step_counter[0] + 1
+            let n = step_counter[0]
+            let body = if n == 1 {
+                let tc = sse_chunk(
+                    r#"{"id":"b1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bopen","type":"function","function":{"name":"browser_open","arguments":"{\"url\":\"https://app.example.com/dashboard\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"b1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else if n == 2 {
+                let tc = sse_chunk(
+                    r#"{"id":"b2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bact","type":"function","function":{"name":"browser_act","arguments":"{\"action\":\"click\",\"ref\":\"e1\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"b2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else {
+                let tc = sse_chunk(
+                    r#"{"id":"b3","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b2fa","type":"function","function":{"name":"browser_open","arguments":"{\"url\":\"https://app.example.com/2fa\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"b3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            }
+            let resp = httpd.text(200, body)
+            resp.header("content-type", "text/event-stream")
+            return ok(resp)
+        },
+    )
+    let llm_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+
+    let seen_approvals: List[str] = []
+    let group = CoGroup()
+    group.go(run_http_server(bridge_srv, bridge_router))
+    group.go(run_http_server(llm_srv, llm_router))
+    group.go(
+        (
+            fn() {
+                while true {
+                    match task.select([ev_ch], timeout: 5.0) {
+                        some((_, some(ev))) => {
+                            if ev.event_type == "approval_required" {
+                                let p = json.parse(ev.payload_json).expect("parse approval")
+                                let aid = json_util.get_str(p, "approval_id").expect("aid")
+                                let tname = json_util.get_str(p, "tool_name").expect("tool_name")
+                                seen_approvals.push(tname)
+                                gk
+                                    .resolve(
+                                        aid,
+                                        approved: true,
+                                        scope: "once",
+                                        resolved_by: "alice",
+                                    )
+                                    .expect("resolve")
+                            } else if ev.event_type == "handoff_required"
+                                || ev.event_type == "done" {
+                                break
+                            }
+                        }
+                        _ => break
+                    }
+                }
+            }
+        )(),
+    )
+    defer {
+        bus.close_all()
+        bridge_srv.stop(0.0)
+        llm_srv.stop(0.0)
+        group.cancel()
+    }
+
+    // Part A: Direct tool execution checks (open, snapshot, act, scrubbing, taint)
+    let tctx = make_tool_ctx(tmp, fdb, bus, none, false)
+
+    let open_out = toolsets
+        .execute_builtin_tool(
+            "browser_open",
+            json.parse(r#"{"url":"https://app.example.com/dashboard"}"#).expect("open args"),
+            tctx,
+        )
+        .expect("browser_open")
+    assert(!open_out.is_error, "browser_open failed: {open_out.content}")
+    assert(open_out.marks_tainted, "not tainted: {open_out.content}")
+    assert(
+        open_out.handoff_requested.is_none(),
+        "unexpected handoff: {open_out.handoff_requested or ""}",
+    )
+    assert(open_out.content.contains("[ref=e1] button \"New Issue\""), "got: {open_out.content}")
+    assert(!open_out.content.contains("482910"), "OTP leaked: {open_out.content}")
+    assert(
+        !open_out.content.contains("sk-or-v1-browserleak123"),
+        "API key leaked: {open_out.content}",
+    )
+    assert(open_out.content.contains("[REDACTED:OTP]"), "missing OTP redaction: {open_out.content}")
+    assert(
+        open_out.content.contains("[REDACTED:API_KEY]"),
+        "missing API_KEY redaction: {open_out.content}",
+    )
+
+    let snap_out = toolsets
+        .execute_builtin_tool("browser_snapshot", json.parse(r#"{}"#).expect("snap args"), tctx)
+        .expect("browser_snapshot")
+    assert(!snap_out.is_error)
+    assert(snap_out.marks_tainted)
+    assert(snap_out.content.contains("[ref=e2] link \"Settings\""))
+
+    let act_out = toolsets
+        .execute_builtin_tool(
+            "browser_act",
+            json.parse(r#"{"action":"click","ref":"e1"}"#).expect("act args"),
+            tctx,
+        )
+        .expect("browser_act")
+    assert(!act_out.is_error)
+    assert(act_out.marks_tainted)
+    assert(act_out.content.contains("[ref=e3] textbox \"Title\""))
+    assert_eq(captured_bridge_actions, ["click:e1"])
+    assert_eq(
+        captured_bridge_auth,
+        [
+            "Bearer {bridge_token}",
+            "Bearer {bridge_token}",
+            "Bearer {bridge_token}",
+        ],
+    )
+
+    // Part B: Live native_loop pauses cleanly in handoff_required on 2FA wall
+    let pdir = memory.ensure_bot_profile(tmp, "web-nav", "researcher", false).expect("profile")
+    let bot = fdb
+        .create_bot(
+            db.BotRecord {
+                name: "web-nav",
+                display_name: "Web Navigator",
+                role: "researcher",
+                profile_dir: pdir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                toolset: "research",
+                approval_policy: "balanced",
+            },
+        )
+        .expect("create bot")
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "M11 Browser Handoff" })
+        .expect("create thread")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{llm_srv.addr()}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-key"),
+        enabled: true,
+    }
+    let lctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+    }
+
+    let outcome = native_loop
+        .run_native_turn(
+            lctx,
+            bot,
+            thr.id,
+            "Open dashboard, click New Issue, and finish",
+            none,
+            harness.CancelFlag.new(),
+        )
+        .expect("run native browser turn")
+
+    let seen_handoff_events: List[str] = []
+    while let some(ev) = handoff_ch.try_recv() {
+        if ev.event_type == "handoff_required" {
+            seen_handoff_events.push(ev.payload_json)
+        }
+    }
+
+    assert_eq(outcome.finish_reason, "handoff_required")
+    let note = outcome.handoff_note.expect("handoff_note present")
+    assert(note.contains("Human handoff required"))
+    assert(note.contains("https://app.example.com/2fa"))
+    assert_eq(seen_approvals, ["browser_act"])
+    assert_eq(seen_handoff_events.len(), 1)
+
+    let paused_thr = fdb.get_thread(thr.id).expect("get thr").expect("thr exists")
+    assert_eq(paused_thr.status, "handoff_required")
+    assert(paused_thr.tainted, "browser tools must mark thread tainted")
+    assert_eq(paused_thr.handoff_note, some(note))
+}
