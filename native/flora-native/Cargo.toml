@@ -1,0 +1,9 @@
+[package]
+name = "flora-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+colibri-runtime = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }

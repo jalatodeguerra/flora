@@ -1,0 +1,354 @@
+/// End-to-end Milestone 0 integration tests verifying all four foundational pillars:
+/// 1. Streaming HTTP/SSE via `flora_native.http_stream_open` against Colibri `httpd`
+/// 2. Bidirectional stdio JSON-RPC pipes & env scrubbing via `flora_native.pipe_spawn`
+/// 3. SQLite + FTS5 + BM25 recall via `sqlite`
+/// 4. Deterministic JSON prefix stability & domain types via `core.json_util`, `core.types`, `hash`
+
+import flora_native
+import hash
+import httpd
+import json
+import os
+import sqlite
+import core.json_util
+import core.types
+
+fn server_guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn sse_client(
+    base: str,
+    server: httpd.Server,
+    statuses: List[int],
+    ctypes: List[str],
+    req_models: List[str],
+    lines: List[str],
+) {
+    defer server.stop()
+    let req_body = json_util.obj()
+    req_body.set_str("model", "flora-m0-test")
+    req_body.set_bool("stream", true)
+
+    let stream = flora_native
+        .http_stream_open(
+            method: "POST",
+            url: "{base}/v1/chat/completions",
+            headers: {"content-type": "application/json", "authorization": "Bearer test-token"},
+            body: req_body.to_stable_json(),
+            timeout_secs: 5.0,
+        )
+        .expect("open SSE stream")
+    defer stream.close()
+
+    statuses.push(stream.status())
+    ctypes.push(stream.header("content-type") or "")
+    req_models.push(stream.header("x-req-model") or "")
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => lines.push(line)
+            none       => break
+        }
+    }
+    assert(stream.read_line().expect("read after EOF").is_none())
+}
+
+test "M0 pillar 1: HTTP SSE streaming end-to-end with httpd and flora_native" {
+    let router = httpd.Router()
+    router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let raw = req.text()?
+            let parsed = json.parse(raw)?
+            let model = json_util.get_str(parsed, "model") or "unknown"
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(r#"data: {"delta":"hello "}"# + "\n\n")?
+                    wait(0.01)
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(r#"data: {"delta":"world"}"# + "\n\n")?
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            resp.header("x-req-model", model)
+            return ok(resp)
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen on ephemeral port")
+    let statuses: List[int] = []
+    let ctypes: List[str] = []
+    let req_models: List[str] = []
+    let lines: List[str] = []
+
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(
+        sse_client("http://{server.addr()}", server, statuses, ctypes, req_models, lines),
+    )
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(statuses, [200])
+    assert_eq(ctypes, ["text/event-stream"])
+    assert_eq(req_models, ["flora-m0-test"])
+    assert_eq(
+        lines,
+        [
+            "event: content_block_delta",
+            r#"data: {"delta":"hello "}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"delta":"world"}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ],
+    )
+}
+
+test "M0 pillar 2a: bidirectional stdio JSON-RPC 2.0 exchange over PipeChild" {
+    let child = flora_native
+        .pipe_spawn(
+            program: "sh",
+            args: ["-c", "while IFS= read -r line; do printf \"%s\\n\" \"$line\"; done"],
+            cwd: none,
+            env_overrides: Map[str, str](),
+            clear_env: false,
+        )
+        .expect("spawn echo subprocess")
+    assert(child.id() > 0)
+
+    let params1 = json_util.obj()
+    params1.set_str("protocolVersion", "2024-11-05")
+    let rpc1 = json_util.obj()
+    rpc1.set_str("jsonrpc", "2.0")
+    rpc1.set_int("id", 1)
+    rpc1.set_str("method", "initialize")
+    rpc1.set_val("params", params1.build())
+
+    let params2 = json_util.obj()
+    let rpc2 = json_util.obj()
+    rpc2.set_str("jsonrpc", "2.0")
+    rpc2.set_int("id", 2)
+    rpc2.set_str("method", "tools/list")
+    rpc2.set_val("params", params2.build())
+
+    child.write_line(rpc1.to_stable_json()).expect("write rpc1")
+    let reply1 = child.read_stdout_line().expect("read rpc1").expect("rpc1 line")
+    let parsed1 = json.parse(reply1).expect("parse rpc1")
+    assert_eq(json_util.get_str(parsed1, "jsonrpc"), some("2.0"))
+    assert_eq(json_util.get_int(parsed1, "id"), some(1))
+    assert_eq(json_util.get_str(parsed1, "method"), some("initialize"))
+
+    child.write_line(rpc2.to_stable_json()).expect("write rpc2")
+    let reply2 = child.read_stdout_line().expect("read rpc2").expect("rpc2 line")
+    let parsed2 = json.parse(reply2).expect("parse rpc2")
+    assert_eq(json_util.get_str(parsed2, "jsonrpc"), some("2.0"))
+    assert_eq(json_util.get_int(parsed2, "id"), some(2))
+    assert_eq(json_util.get_str(parsed2, "method"), some("tools/list"))
+
+    child.close_stdin().expect("close stdin")
+    assert(child.read_stdout_line().expect("read eof").is_none())
+    assert_eq(child.wait().expect("wait child"), 0)
+}
+
+test "M0 pillar 2b: PipeChild clear_env scrubs parent environment and applies overrides" {
+    assert(os.env("PATH").is_some(), "parent process must have PATH set")
+
+    let scrubbed = flora_native
+        .pipe_spawn(
+            program: "/usr/bin/env",
+            args: [],
+            cwd: none,
+            env_overrides: {"FLORA_CUSTOM_VAR": "isolated-ok"},
+            clear_env: true,
+        )
+        .expect("spawn scrubbed child")
+    let scrubbed_lines: List[str] = []
+    while true {
+        match scrubbed.read_stdout_line().expect("read scrubbed") {
+            some(line) => scrubbed_lines.push(line)
+            none       => break
+        }
+    }
+    assert_eq(scrubbed_lines, ["FLORA_CUSTOM_VAR=isolated-ok"])
+    assert_eq(scrubbed.wait().expect("wait scrubbed"), 0)
+
+    let inherited = flora_native
+        .pipe_spawn(
+            program: "/usr/bin/env",
+            args: [],
+            cwd: none,
+            env_overrides: {"FLORA_CUSTOM_VAR": "inherited-ok"},
+            clear_env: false,
+        )
+        .expect("spawn inherited child")
+    let inherited_lines: List[str] = []
+    while true {
+        match inherited.read_stdout_line().expect("read inherited") {
+            some(line) => inherited_lines.push(line)
+            none       => break
+        }
+    }
+    assert(inherited_lines.contains("FLORA_CUSTOM_VAR=inherited-ok"))
+    assert(inherited_lines.any(fn(l) => l.starts_with("PATH=")))
+    assert_eq(inherited.wait().expect("wait inherited"), 0)
+}
+
+test "M0 pillar 3: SQLite FTS5 full-text indexing and BM25 recall" {
+    let db = sqlite.open_memory().expect("open in-memory sqlite")
+    defer {
+        let _ = db.close()
+    }
+
+    db
+        .exec_batch(
+            """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room_id TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            body,
+            content='messages',
+            content_rowid='id'
+        );
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
+        END;
+        """,
+        )
+        .expect("create schema and fts5 triggers")
+
+    db
+        .execute(
+            "INSERT INTO messages (room_id, sender, body) VALUES (?, ?, ?)",
+            [
+                .Str("room-1"),
+                .Str("chief"),
+                .Str("Review the streaming SSE parser and chunked transfer handling"),
+            ],
+        )
+        .expect("insert 1")
+    db
+        .execute(
+            "INSERT INTO messages (room_id, sender, body) VALUES (?, ?, ?)",
+            [
+                .Str("room-1"),
+                .Str("builder"),
+                .Str("Added deterministic JSON prefix hashing for prompt caching"),
+            ],
+        )
+        .expect("insert 2")
+    db
+        .execute(
+            "INSERT INTO messages (room_id, sender, body) VALUES (?, ?, ?)",
+            [
+                .Str("room-1"),
+                .Str("reviewer"),
+                .Str("SQLite FTS5 bm25 ranking works with streaming SSE tokens"),
+            ],
+        )
+        .expect("insert 3")
+
+    let sse_rows = db
+        .query(
+            """
+            SELECT m.id, m.sender, m.body, bm25(messages_fts) AS rank
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE messages_fts MATCH ?
+            ORDER BY rank ASC
+            """,
+            [.Str("streaming AND SSE")],
+        )
+        .expect("query streaming AND SSE")
+
+    assert_eq(sse_rows.len(), 2)
+    let senders: List[str] = []
+    for r in sse_rows {
+        senders.push(r.get_str("sender").expect("sender"))
+        let _ = r.get_float("rank").expect("bm25 float rank")
+    }
+    assert(senders.contains("chief"))
+    assert(senders.contains("reviewer"))
+
+    let cache_rows = db
+        .query(
+            """
+            SELECT m.sender, m.body
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE messages_fts MATCH ?
+            ORDER BY bm25(messages_fts) ASC
+            """,
+            [.Str("prompt caching")],
+        )
+        .expect("query prompt caching")
+
+    assert_eq(cache_rows.len(), 1)
+    assert_eq(cache_rows[0].get_str("sender").expect("sender"), "builder")
+}
+
+test "M0 pillar 4: deterministic JSON prefix stability with SHA-256 and core types" {
+    let missing_temp: float? = none
+
+    let meta_a = json_util.obj()
+    meta_a.set_str("role", types.BotRole.Coordinator.to_str())
+    meta_a.set_str("engine", types.BotEngine.Native.to_str())
+
+    let req_a = json_util.obj()
+    req_a.set_str("system", "You are Flora Chief.")
+    req_a.set_float_opt("temperature", missing_temp)
+    req_a.set_str("model", "deepseek-chat")
+    req_a.set_val("metadata", meta_a.build())
+    req_a.set_list(
+        "messages",
+        [
+            json.parse(r#"{"content":"hi","role":"user"}"#).expect("msg a"),
+        ],
+    )
+
+    let meta_b = json_util.obj()
+    meta_b.set_str("engine", types.BotEngine.Native.to_str())
+    meta_b.set_str("role", types.BotRole.Coordinator.to_str())
+
+    let req_b = json_util.obj()
+    req_b.set_list(
+        "messages",
+        [
+            json.parse(r#"{"role":"user","content":"hi"}"#).expect("msg b"),
+        ],
+    )
+    req_b.set_val("metadata", meta_b.build())
+    req_b.set_str("model", "deepseek-chat")
+    req_b.set_str("system", "You are Flora Chief.")
+    req_b.set_float_opt("temperature", missing_temp)
+
+    let json_a = req_a.to_stable_json()
+    let json_b = req_b.to_stable_json()
+    assert_eq(json_a, json_b)
+
+    let digest_a = hash.sha256(json_a.to_bytes())
+    let digest_b = hash.sha256(json_b.to_bytes())
+    assert_eq(digest_a, digest_b)
+    assert_eq(digest_a.len(), 32)
+    assert_eq(hash.sha256_hex(json_a.to_bytes()), hash.sha256_hex(json_b.to_bytes()))
+
+    let usage = types.Usage {
+        input_tokens: 200,
+        cache_read_tokens: 800,
+        cache_write_tokens: 0,
+        output_tokens: 50,
+    }
+    assert((usage.cache_hit_pct() - 80.0).abs() < 0.0001)
+}

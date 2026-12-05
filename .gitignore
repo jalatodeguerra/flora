@@ -1,0 +1,43 @@
+# Colibri build artifacts
+# Note: Do NOT ignore *.cbi or colibri.rust.lock — Colibri expects committed
+# .cbi interface files for `colibri check` and LSP support.
+.colibri/
+build/
+dist/
+*.cbo
+*.cbx
+
+# Rust / Cargo build output
+target/
+**/*.rs.bk
+native/*/Cargo.lock
+
+# Flora local runtime state & SQLite databases
+.flora/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+daemon.pid
+daemon.token
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# OS junk
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Editor & IDE swap/cache files
+*~
+*.swp
+*.swo
+*.swn
+.*.swp
+.vscode/
+.idea/
+*.sublime-workspace

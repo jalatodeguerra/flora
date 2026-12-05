@@ -1,0 +1,37 @@
+import os
+import core.json_util
+import core.types
+
+const VERSION = "0.1.0"
+
+fn print_usage() {
+    print("flora {VERSION} — AI team workspace in Colibri")
+    print("")
+    print("Usage:")
+    print("  flora [command] [options]")
+    print("")
+    print("Commands:")
+    print("  --version, -V   Show version information")
+    print("  --help, -h      Show this help message")
+}
+
+fn main() {
+    let argv = os.args()
+    if let some(cmd) = argv.first() {
+        if cmd == "--version" || cmd == "-V" {
+            print("flora {VERSION} — AI team workspace in Colibri")
+            return
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_usage()
+            return
+        }
+    }
+    print_usage()
+}
+
+test "main imports core modules cleanly" {
+    let b = json_util.obj()
+    b.set_str("engine", types.BotEngine.Native.to_str())
+    assert_eq(b.to_stable_json(), r#"{"engine":"native"}"#)
+}

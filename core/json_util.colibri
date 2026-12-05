@@ -1,0 +1,293 @@
+/// Deterministic JSON builders, sorted-key encoding, and safe value extractors.
+///
+/// Works around Colibri #159 (`json.encode` serializing `none` fields as `null`)
+/// and guarantees byte-identical sorted-key JSON output for prompt-cache prefix stability.
+import json
+
+/// Mutable builder for JSON objects that omits `none` optional fields.
+pub class ObjBuilder {
+    entries: Map[str, json.Value]
+}
+
+impl ObjBuilder {
+    /// Creates an empty JSON object builder.
+    pub fn new() -> ObjBuilder => ObjBuilder { entries: Map[str, json.Value]() }
+
+    /// Sets a string field.
+    pub fn set_str(self, k: str, v: str) {
+        self.entries[k] = json.Value.str(v)
+    }
+
+    /// Sets a string field only when `v` is `some(...)`, omitting the key when `none`.
+    pub fn set_str_opt(self, k: str, v: str?) {
+        if let some(val) = v {
+            self.entries[k] = json.Value.str(val)
+        }
+    }
+
+    /// Sets an integer field.
+    pub fn set_int(self, k: str, v: int) {
+        self.entries[k] = json.Value.int(v)
+    }
+
+    /// Sets an integer field only when `v` is `some(...)`, omitting the key when `none`.
+    pub fn set_int_opt(self, k: str, v: int?) {
+        if let some(val) = v {
+            self.entries[k] = json.Value.int(val)
+        }
+    }
+
+    /// Sets a float field.
+    pub fn set_float(self, k: str, v: float) {
+        self.entries[k] = json.Value.float(v)
+    }
+
+    /// Sets a float field only when `v` is `some(...)`, omitting the key when `none`.
+    pub fn set_float_opt(self, k: str, v: float?) {
+        if let some(val) = v {
+            self.entries[k] = json.Value.float(val)
+        }
+    }
+
+    /// Sets a boolean field.
+    pub fn set_bool(self, k: str, v: bool) {
+        self.entries[k] = json.Value.bool(v)
+    }
+
+    /// Sets a boolean field only when `v` is `some(...)`, omitting the key when `none`.
+    pub fn set_bool_opt(self, k: str, v: bool?) {
+        if let some(val) = v {
+            self.entries[k] = json.Value.bool(val)
+        }
+    }
+
+    /// Sets an explicit JSON `null` field.
+    pub fn set_null(self, k: str) {
+        self.entries[k] = json.Value.null()
+    }
+
+    /// Sets an arbitrary `json.Value` field.
+    pub fn set_val(self, k: str, v: json.Value) {
+        self.entries[k] = v
+    }
+
+    /// Sets an arbitrary `json.Value` field only when `v` is `some(...)`, omitting `none`.
+    pub fn set_val_opt(self, k: str, v: json.Value?) {
+        if let some(val) = v {
+            self.entries[k] = val
+        }
+    }
+
+    /// Sets a JSON array field from a list of `json.Value` items.
+    pub fn set_list(self, k: str, v: List[json.Value]) {
+        self.entries[k] = json.Value.list(v)
+    }
+
+    /// Builds a `json.Value` object with keys inserted in deterministic sorted order.
+    pub fn build(self) -> json.Value {
+        let sorted = Map[str, json.Value]()
+        let ks = self.entries.keys()
+        ks.sort()
+        for k in ks {
+            if let some(val) = self.entries.get(k) {
+                sorted[k] = val
+            }
+        }
+        return json.Value.map(sorted)
+    }
+
+    /// Builds and encodes the object using deterministic sorted-key serialization.
+    pub fn to_stable_json(self) -> str => stable_encode(self.build())
+}
+
+/// Convenience constructor for `ObjBuilder.new()`.
+pub fn obj() -> ObjBuilder => ObjBuilder.new()
+
+/// Recursively encodes any `json.Value` into compact JSON with object keys sorted
+/// lexicographically (UTF-8 / ASCII order) for byte-identical prefix stability.
+pub fn stable_encode(v: json.Value) -> str {
+    let sb = StrBuilder()
+    encode_into(v, sb)
+    return sb.to_str()
+}
+
+fn encode_into(v: json.Value, sb: StrBuilder) {
+    match v.kind() {
+        "null" => sb.push("null")
+        "bool" => {
+            if v.as_bool() or false {
+                sb.push("true")
+            } else {
+                sb.push("false")
+            }
+        }
+        "int"    => sb.push((v.as_int() or 0).to_str())
+        "float"  => sb.push(v.to_json() or "null")
+        "string" => sb.push(v.to_json() or "\"\"")
+        "list" => {
+            sb.push("[")
+            let items = v.as_list() or []
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    sb.push(",")
+                }
+                encode_into(item, sb)
+            }
+            sb.push("]")
+        }
+        "map" => {
+            sb.push_char('{')
+            let m = v.as_map() or Map[str, json.Value]()
+            let ks = m.keys()
+            ks.sort()
+            for (i, k) in ks.iter().enumerate() {
+                if i > 0 {
+                    sb.push_char(',')
+                }
+                sb.push(json.Value.str(k).to_json() or "\"\"")
+                sb.push_char(':')
+                if let some(val) = m.get(k) {
+                    encode_into(val, sb)
+                } else {
+                    sb.push("null")
+                }
+            }
+            sb.push_char('}')
+        }
+        _ => sb.push("null")
+    }
+}
+
+/// Safely extracts a `str` field from a JSON object.
+pub fn get_str(v: json.Value, key: str) -> str? => v.get(key)?.as_str()
+
+/// Safely extracts an `int` field from a JSON object.
+pub fn get_int(v: json.Value, key: str) -> int? => v.get(key)?.as_int()
+
+/// Safely extracts a `float` field from a JSON object.
+pub fn get_float(v: json.Value, key: str) -> float? => v.get(key)?.as_float()
+
+/// Safely extracts a `bool` field from a JSON object.
+pub fn get_bool(v: json.Value, key: str) -> bool? => v.get(key)?.as_bool()
+
+/// Safely extracts a `List[json.Value]` field from a JSON object.
+pub fn get_list(v: json.Value, key: str) -> List[json.Value]? => v.get(key)?.as_list()
+
+/// Safely extracts a `Map[str, json.Value]` field from a JSON object.
+pub fn get_obj(v: json.Value, key: str) -> Map[str, json.Value]? => v.get(key)?.as_map()
+
+test "ObjBuilder omits none optional fields" {
+    let b = ObjBuilder.new()
+    let missing_str: str? = none
+    let missing_int: int? = none
+    let missing_float: float? = none
+    let missing_bool: bool? = none
+    let missing_val: json.Value? = none
+
+    b.set_str("model", "deepseek-chat")
+    b.set_str_opt("system", missing_str)
+    b.set_str_opt("present_str", some("ok"))
+    b.set_int("max_tokens", 1024)
+    b.set_int_opt("seed", missing_int)
+    b.set_int_opt("top_k", some(40))
+    b.set_float("temperature", 0.5)
+    b.set_float_opt("top_p", missing_float)
+    b.set_bool("stream", true)
+    b.set_bool_opt("store", missing_bool)
+    b.set_val_opt("extra", missing_val)
+    b.set_val_opt("cache_control", some(json.Value.str("ephemeral")))
+
+    let encoded = stable_encode(b.build())
+    assert_eq(
+        encoded,
+        r#"{"cache_control":"ephemeral","max_tokens":1024,"model":"deepseek-chat","present_str":"ok","stream":true,"temperature":0.5,"top_k":40}"#,
+    )
+}
+
+test "stable_encode sorts nested object keys deterministically regardless of insertion order" {
+    let inner_a = ObjBuilder.new()
+    inner_a.set_int("z", 1)
+    inner_a.set_int("a", 2)
+
+    let outer_a = ObjBuilder.new()
+    outer_a.set_val("z_nested", inner_a.build())
+    outer_a.set_str("m_key", "val")
+    outer_a.set_list(
+        "a_list",
+        [
+            json.parse(r#"{"d": 4, "b": 2, "c": {"y": 1, "x": 0}}"#).expect("parse 1"),
+            json.Value.int(99),
+        ],
+    )
+
+    let inner_b = ObjBuilder.new()
+    inner_b.set_int("a", 2)
+    inner_b.set_int("z", 1)
+
+    let outer_b = ObjBuilder.new()
+    outer_b.set_list(
+        "a_list",
+        [
+            json.parse(r#"{"c": {"x": 0, "y": 1}, "b": 2, "d": 4}"#).expect("parse 2"),
+            json.Value.int(99),
+        ],
+    )
+    outer_b.set_str("m_key", "val")
+    outer_b.set_val("z_nested", inner_b.build())
+
+    let s1 = stable_encode(outer_a.build())
+    let s2 = stable_encode(outer_b.build())
+    assert_eq(s1, s2)
+    assert_eq(
+        s1,
+        r#"{"a_list":[{"b":2,"c":{"x":0,"y":1},"d":4},99],"m_key":"val","z_nested":{"a":2,"z":1}}"#,
+    )
+}
+
+test "stable_encode properly escapes strings and special keys" {
+    let b = ObjBuilder.new()
+    b.set_str("q\"uote\\key", "line1\nline2\r\t\"quoted\"\\slash\u{0007}é🚀")
+    b.set_null("a_null")
+
+    let got = b.to_stable_json()
+    let expected = r#"{"a_null":null,"q\"uote\\key":"line1\nline2\r\t\"quoted\"\\slash\u0007é🚀"}"#
+    assert_eq(got, expected)
+
+    let reparsed = json.parse(got).expect("valid escaped json")
+    assert_eq(
+        get_str(reparsed, "q\"uote\\key"),
+        some("line1\nline2\r\t\"quoted\"\\slash\u{0007}é🚀"),
+    )
+}
+
+test "safe extraction helpers handle present, missing, and mismatched fields" {
+    let doc = json
+        .parse(
+            r#"{"name":"chief","count":3,"ratio":0.75,"active":true,"items":[1,2],"meta":{"role":"coordinator"}}"#,
+        )
+        .expect("parse doc")
+
+    assert_eq(get_str(doc, "name"), some("chief"))
+    assert_eq(get_int(doc, "count"), some(3))
+    assert_eq(get_float(doc, "ratio"), some(0.75))
+    assert_eq(get_bool(doc, "active"), some(true))
+    assert(get_list(doc, "items").is_some())
+    assert_eq(get_list(doc, "items").expect("items").len(), 2)
+    assert(get_obj(doc, "meta").is_some())
+    assert_eq(
+        get_obj(doc, "meta").expect("meta").get("role").expect("role").as_str(),
+        some("coordinator"),
+    )
+
+    // Missing keys and mismatched types return none safely
+    assert_eq(get_str(doc, "missing"), none)
+    assert_eq(get_int(doc, "name"), none)
+    assert_eq(get_str(doc, "count"), none)
+    assert_eq(get_bool(doc, "count"), none)
+    assert_eq(get_list(doc, "meta"), none)
+    assert_eq(get_obj(doc, "items"), none)
+
+    // Non-map root returns none safely
+    let scalar = json.Value.int(42)
+    assert_eq(get_str(scalar, "name"), none)
+}

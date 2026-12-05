@@ -1,0 +1,9 @@
+[package]
+name = "flora"
+allow-rust = ["sqlite"]
+
+[dependencies]
+sqlite = { git = "https://github.com/jalatodeguerra/Colibri", rev = "d60b96ec8bda18940f2191a057b42786d51a1289", dir = "packages/sqlite" }
+
+[rust-dependencies]
+flora_native = { path = "native/flora-native" }

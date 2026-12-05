@@ -1,0 +1,343 @@
+/// Foundational domain enums and structs shared across Flora modules.
+
+/// Execution engine backing a bot.
+pub enum BotEngine {
+    Native
+    Acp
+}
+
+impl BotEngine {
+    pub fn to_str(self) -> str {
+        return match self {
+            Native => "native"
+            Acp    => "acp"
+        }
+    }
+
+    pub fn from_str(s: str) -> BotEngine? {
+        return match s {
+            "native" => some(.Native)
+            "acp"    => some(.Acp)
+            _        => none
+        }
+    }
+}
+
+/// Explicit role of a bot within Flora or a specific room.
+pub enum BotRole {
+    Coordinator
+    Lead
+    Implementer
+    Reviewer
+    Tester
+    Researcher
+    Observer
+}
+
+impl BotRole {
+    pub fn to_str(self) -> str {
+        return match self {
+            Coordinator => "coordinator"
+            Lead        => "lead"
+            Implementer => "implementer"
+            Reviewer    => "reviewer"
+            Tester      => "tester"
+            Researcher  => "researcher"
+            Observer    => "observer"
+        }
+    }
+
+    pub fn from_str(s: str) -> BotRole? {
+        return match s {
+            "coordinator" => some(.Coordinator)
+            "lead"        => some(.Lead)
+            "implementer" => some(.Implementer)
+            "reviewer"    => some(.Reviewer)
+            "tester"      => some(.Tester)
+            "researcher"  => some(.Researcher)
+            "observer"    => some(.Observer)
+            _             => none
+        }
+    }
+}
+
+/// Approval policy posture for a bot.
+pub enum ApprovalPolicy {
+    Strict
+    Balanced
+    Auto
+}
+
+impl ApprovalPolicy {
+    pub fn to_str(self) -> str {
+        return match self {
+            Strict   => "strict"
+            Balanced => "balanced"
+            Auto     => "auto"
+        }
+    }
+
+    pub fn from_str(s: str) -> ApprovalPolicy? {
+        return match s {
+            "strict"   => some(.Strict)
+            "balanced" => some(.Balanced)
+            "auto"     => some(.Auto)
+            _          => none
+        }
+    }
+}
+
+/// 3-tier guardrail verdict for tool and side-effect actions.
+pub enum ActionTier {
+    Allow
+    Ask
+    Never
+}
+
+impl ActionTier {
+    pub fn to_str(self) -> str {
+        return match self {
+            Allow => "allow"
+            Ask   => "ask"
+            Never => "never"
+        }
+    }
+
+    pub fn from_str(s: str) -> ActionTier? {
+        return match s {
+            "allow" => some(.Allow)
+            "ask"   => some(.Ask)
+            "never" => some(.Never)
+            _       => none
+        }
+    }
+}
+
+/// Lifecycle status of a task on the shared DAG Task Board.
+pub enum TaskStatus {
+    Backlog
+    InProgress
+    InReview
+    Blocked
+    Done
+}
+
+impl TaskStatus {
+    pub fn to_str(self) -> str {
+        return match self {
+            Backlog    => "backlog"
+            InProgress => "in_progress"
+            InReview   => "in_review"
+            Blocked    => "blocked"
+            Done       => "done"
+        }
+    }
+
+    pub fn from_str(s: str) -> TaskStatus? {
+        return match s {
+            "backlog"     => some(.Backlog)
+            "in_progress" => some(.InProgress)
+            "in_review"   => some(.InReview)
+            "blocked"     => some(.Blocked)
+            "done"        => some(.Done)
+            _             => none
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        return match self {
+            Done => true
+            _    => false
+        }
+    }
+}
+
+/// Execution state of a conversation or room thread.
+pub enum ThreadStatus {
+    Idle
+    Running
+    WaitingApproval
+    HandoffRequired
+    Paused
+}
+
+impl ThreadStatus {
+    pub fn to_str(self) -> str {
+        return match self {
+            Idle            => "idle"
+            Running         => "running"
+            WaitingApproval => "waiting_approval"
+            HandoffRequired => "handoff_required"
+            Paused          => "paused"
+        }
+    }
+
+    pub fn from_str(s: str) -> ThreadStatus? {
+        return match s {
+            "idle"             => some(.Idle)
+            "running"          => some(.Running)
+            "waiting_approval" => some(.WaitingApproval)
+            "handoff_required" => some(.HandoffRequired)
+            "paused"           => some(.Paused)
+            _                  => none
+        }
+    }
+}
+
+/// Side-effect policy mode for scheduled and webhook-triggered routines.
+pub enum RoutineMode {
+    ReadOnly
+    DraftFirst
+    Act
+}
+
+impl RoutineMode {
+    pub fn to_str(self) -> str {
+        return match self {
+            ReadOnly   => "read_only"
+            DraftFirst => "draft_first"
+            Act        => "act"
+        }
+    }
+
+    pub fn from_str(s: str) -> RoutineMode? {
+        return match s {
+            "read_only"   => some(.ReadOnly)
+            "draft_first" => some(.DraftFirst)
+            "act"         => some(.Act)
+            _             => none
+        }
+    }
+}
+
+/// Normalized token usage and prompt-cache telemetry for an LLM turn.
+///
+/// `input_tokens` represents uncached input tokens; `total_input_tokens()` is the sum of
+/// `input_tokens + cache_read_tokens + cache_write_tokens`.
+pub struct Usage {
+    pub input_tokens: int = 0
+    pub cache_read_tokens: int = 0
+    pub cache_write_tokens: int = 0
+    pub output_tokens: int = 0
+    pub estimated_usd: float = 0.0
+}
+
+impl Usage {
+    pub fn empty() -> Usage => Usage {}
+
+    pub fn total_input_tokens(self) -> int {
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+    }
+
+    pub fn total_tokens(self) -> int {
+        return self.total_input_tokens() + self.output_tokens
+    }
+
+    /// Percentage of input tokens served from prompt cache (`0.0` to `100.0`).
+    pub fn cache_hit_pct(self) -> float {
+        let total_in = self.total_input_tokens()
+        if total_in <= 0 {
+            return 0.0
+        }
+        return (float(self.cache_read_tokens) * 100.0) / float(total_in)
+    }
+
+    pub fn add(self, other: Usage) -> Usage {
+        return Usage {
+            input_tokens: self.input_tokens + other.input_tokens,
+            cache_read_tokens: self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens + other.cache_write_tokens,
+            output_tokens: self.output_tokens + other.output_tokens,
+            estimated_usd: self.estimated_usd + other.estimated_usd,
+        }
+    }
+}
+
+impl Add for Usage {
+    fn add(self, other: Usage) -> Usage => self.add(other)
+}
+
+/// Normalized tool invocation emitted by an LLM turn.
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments_json: str = r"{}"
+}
+
+/// Normalized streaming event emitted by all LLM provider adapters.
+pub enum StreamEvent {
+    TextDelta(text: str)
+    ReasoningDelta(text: str)
+    ToolCallStart(index: int, id: str, name: str)
+    ToolCallDelta(index: int, arguments_delta: str)
+    Usage(usage: Usage)
+    Done(finish_reason: str)
+    Error(message: str)
+}
+
+test "Usage.cache_hit_pct handles zero and cached totals" {
+    let empty = Usage.empty()
+    assert_eq(empty.total_input_tokens(), 0)
+    assert_eq(empty.total_tokens(), 0)
+    assert((empty.cache_hit_pct() - 0.0).abs() < 0.0001)
+
+    let u = Usage {
+        input_tokens: 100,
+        cache_read_tokens: 900,
+        cache_write_tokens: 0,
+        output_tokens: 50,
+        estimated_usd: 0.0025,
+    }
+    assert_eq(u.total_input_tokens(), 1000)
+    assert_eq(u.total_tokens(), 1050)
+    assert((u.cache_hit_pct() - 90.0).abs() < 0.0001)
+
+    let u2 = Usage {
+        input_tokens: 50,
+        cache_read_tokens: 150,
+        cache_write_tokens: 50,
+        output_tokens: 25,
+        estimated_usd: 0.001,
+    }
+    let combined = u + u2
+    assert_eq(combined.input_tokens, 150)
+    assert_eq(combined.cache_read_tokens, 1050)
+    assert_eq(combined.cache_write_tokens, 50)
+    assert_eq(combined.output_tokens, 75)
+    assert_eq(combined.total_input_tokens(), 1250)
+    assert((combined.cache_hit_pct() - 84.0).abs() < 0.0001)
+}
+
+test "enum string conversions roundtrip cleanly" {
+    assert_eq(BotEngine.from_str(BotEngine.Native.to_str()), some(BotEngine.Native))
+    assert_eq(BotEngine.from_str(BotEngine.Acp.to_str()), some(BotEngine.Acp))
+    assert_eq(BotEngine.from_str("unknown"), none)
+
+    assert_eq(BotRole.from_str("coordinator"), some(BotRole.Coordinator))
+    assert_eq(BotRole.from_str("implementer"), some(BotRole.Implementer))
+    assert_eq(BotRole.Coordinator.to_str(), "coordinator")
+
+    assert_eq(ApprovalPolicy.from_str("strict"), some(ApprovalPolicy.Strict))
+    assert_eq(ActionTier.from_str("never"), some(ActionTier.Never))
+    assert_eq(TaskStatus.from_str("in_review"), some(TaskStatus.InReview))
+    assert(TaskStatus.Done.is_terminal())
+    assert(!TaskStatus.Blocked.is_terminal())
+
+    assert_eq(ThreadStatus.from_str("handoff_required"), some(ThreadStatus.HandoffRequired))
+    assert_eq(RoutineMode.from_str("draft_first"), some(RoutineMode.DraftFirst))
+}
+
+test "ToolCall and StreamEvent construct cleanly" {
+    let tc = ToolCall { id: "call_1", name: "read_file", arguments_json: r#"{"path":"README.md"}"# }
+    assert_eq(tc.name, "read_file")
+
+    let ev = StreamEvent.ToolCallStart(index: 0, id: tc.id, name: tc.name)
+    match ev {
+        ToolCallStart(index, id, name) => {
+            assert_eq(index, 0)
+            assert_eq(id, "call_1")
+            assert_eq(name, "read_file")
+        }
+        _ => panic("unexpected variant")
+    }
+}

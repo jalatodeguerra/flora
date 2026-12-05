@@ -1,0 +1,8 @@
+# colibri.lock: written by `colibri`; do not edit by hand.
+# It pins every git dependency to the commit it was resolved to. `colibri update` moves it.
+
+[git.sqlite]
+url = "https://github.com/jalatodeguerra/Colibri"
+dir = "packages/sqlite"
+rev = "d60b96ec8bda18940f2191a057b42786d51a1289"
+commit = "d60b96ec8bda18940f2191a057b42786d51a1289"
