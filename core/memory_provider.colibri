@@ -1,0 +1,529 @@
+/// Pluggable memory provider interface supporting local SQLite FTS5, external HTTP memory backends, and composite layering.
+import datetime
+import fs
+import hash
+import hex
+import http
+import json
+import rand
+import core.json_util
+import core.memory
+import core.redaction
+import storage.db
+
+/// Normalized memory hit returned by any `MemoryProvider`.
+pub struct MemoryEntry {
+    pub id: str
+    pub source: str
+    pub snippet: str
+    pub score: float = 0.0
+    pub metadata_json: str = r"{}"
+}
+
+/// Search query issued against a `MemoryProvider`.
+pub struct MemoryQuery {
+    pub bot_id: str
+    pub group_id: str? = none
+    pub query: str
+    pub limit: int = 8
+}
+
+/// Configuration for selecting local FTS5 or external HTTP memory backends.
+pub struct MemoryProviderConfig {
+    pub kind: str = "local_fts"
+    pub base_url: str = ""
+    pub api_key: str? = none
+    pub timeout_secs: float = 10.0
+}
+
+const MEMORY_CHUNKS_SQL = """
+CREATE TABLE IF NOT EXISTS memory_chunks (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
+    title,
+    content,
+    content='memory_chunks',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_chunks_ai AFTER INSERT ON memory_chunks BEGIN
+    INSERT INTO memory_chunks_fts(rowid, title, content)
+    VALUES (new.rowid, COALESCE(new.title, ''), COALESCE(new.content, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_chunks_ad AFTER DELETE ON memory_chunks BEGIN
+    INSERT INTO memory_chunks_fts(memory_chunks_fts, rowid, title, content)
+    VALUES ('delete', old.rowid, COALESCE(old.title, ''), COALESCE(old.content, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_chunks_au AFTER UPDATE ON memory_chunks BEGIN
+    INSERT INTO memory_chunks_fts(memory_chunks_fts, rowid, title, content)
+    VALUES ('delete', old.rowid, COALESCE(old.title, ''), COALESCE(old.content, ''));
+    INSERT INTO memory_chunks_fts(rowid, title, content)
+    VALUES (new.rowid, COALESCE(new.title, ''), COALESCE(new.content, ''));
+END;
+
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_bot_id ON memory_chunks(bot_id);
+"""
+
+fn generate_chunk_id(bot_id: str, title: str) -> str {
+    let clean_title = title.trim()
+    if !clean_title.is_empty() {
+        let digest = hash.sha256_hex("{bot_id}\n{clean_title}".to_bytes())
+        return "mem_{digest[0..16]}"
+    }
+    let bb = BytesBuilder()
+    for _ in 0..8 {
+        bb.push(u8(rand.int(0, 256)))
+    }
+    return "mem_{hex.encode(bb.to_bytes())}"
+}
+
+fn trim_trailing_slash(raw: str) -> str {
+    let mut s = raw.trim()
+    while s.ends_with("/") && s.len() > 1 {
+        s = s[0..s.len() - 1]
+    }
+    return s
+}
+
+fn positive_bm25_score(rank: float) -> float {
+    if rank < 0.0 {
+        return -rank
+    }
+    return rank
+}
+
+/// Local memory provider backed by Flora's SQLite FTS5 database and per-bot `MEMORY.md`.
+pub class LocalFtsMemoryProvider {
+    fdb: db.FloraDb
+    bot_profile_dir: str
+    schema_ready: bool
+}
+
+impl LocalFtsMemoryProvider {
+    /// Creates a `LocalFtsMemoryProvider` wrapping `fdb` and `bot_profile_dir`.
+    pub fn new(fdb: db.FloraDb, bot_profile_dir: str = "") -> LocalFtsMemoryProvider {
+        return LocalFtsMemoryProvider {
+            fdb: fdb,
+            bot_profile_dir: bot_profile_dir,
+            schema_ready: false,
+        }
+    }
+
+    fn ensure_schema(self) -> Result[()] {
+        if self.schema_ready {
+            return ok(())
+        }
+        self.fdb.raw().exec_batch(MEMORY_CHUNKS_SQL)?
+        self.schema_ready = true
+        return ok(())
+    }
+
+    /// Searches local FTS5 memory chunks and bot message history, scrubbing returned snippets.
+    pub fn search(self, q: MemoryQuery) -> Result[List[MemoryEntry]] {
+        let trimmed = q.query.trim()
+        if trimmed.is_empty() || q.limit <= 0 {
+            return ok([])
+        }
+
+        self.ensure_schema()?
+
+        let rows = self.fdb.raw().query(
+            """
+            SELECT c.id, c.bot_id, c.title, c.content, c.created_at, c.updated_at,
+                   bm25(memory_chunks_fts) AS rank
+            FROM memory_chunks_fts
+            JOIN memory_chunks c ON c.rowid = memory_chunks_fts.rowid
+            WHERE memory_chunks_fts MATCH ?
+              AND c.bot_id = ?
+            ORDER BY rank ASC
+            LIMIT ?
+            """,
+            [.Str(trimmed), .Str(q.bot_id), .Int(q.limit)],
+        )?
+
+        let out: List[MemoryEntry] = []
+        let seen_ids = Set[str]()
+
+        for r in rows {
+            let cid = r.get_str("id")?
+            let title = r.get_str("title")?
+            let content = r.get_str("content")?
+            let created_at = r.get_str("created_at")?
+            let updated_at = r.get_str("updated_at")?
+            let rank = r.get_float("rank")?
+
+            let raw_snippet = if title.trim().is_empty() {
+                content
+            } else {
+                "{title}: {content}"
+            }
+            let scrubbed_snippet = redaction.scrub_text(raw_snippet).text
+
+            let meta = json_util.obj()
+            meta.set_str("bot_id", q.bot_id)
+            meta.set_str("created_at", created_at)
+            meta.set_str("title", redaction.scrub_text(title).text)
+            meta.set_str("updated_at", updated_at)
+
+            seen_ids.add(cid)
+            out.push(
+                MemoryEntry {
+                    id: cid,
+                    source: "local_fts",
+                    snippet: scrubbed_snippet,
+                    score: positive_bm25_score(rank),
+                    metadata_json: meta.to_stable_json(),
+                },
+            )
+        }
+
+        if out.len() < q.limit {
+            let remaining = q.limit - out.len()
+            let msg_hits = self.fdb.recall_messages(q.bot_id, trimmed, remaining)?
+            for hit in msg_hits {
+                if seen_ids.contains(hit.message.id) {
+                    continue
+                }
+                seen_ids.add(hit.message.id)
+                let meta = json_util.obj()
+                meta.set_str("bot_id", q.bot_id)
+                meta.set_str("created_at", hit.message.created_at)
+                meta.set_str("role", hit.message.role)
+                meta.set_str_opt("thread_id", hit.message.thread_id)
+                meta.set_str_opt("room_id", hit.message.room_id)
+                out.push(
+                    MemoryEntry {
+                        id: hit.message.id,
+                        source: "local_fts_messages",
+                        snippet: redaction.scrub_text(hit.message.content).text,
+                        score: positive_bm25_score(hit.rank),
+                        metadata_json: meta.to_stable_json(),
+                    },
+                )
+            }
+        }
+
+        return ok(out)
+    }
+
+    /// Security-scans and scrubs a memory write, indexes it into SQLite FTS5, and syncs `MEMORY.md` if present.
+    pub fn store(self, bot_id: str, title: str, content: str) -> Result[str] {
+        let clean_bot = bot_id.trim()
+        if clean_bot.is_empty() {
+            return err("memory store bot_id must not be empty")
+        }
+        if content.trim().is_empty() {
+            return err("memory store content must not be empty")
+        }
+
+        let scan = redaction.scan_memory_write("{title}\n{content}")
+        if !scan.safe {
+            let reason = scan.reason or "suspicious content detected"
+            return err("memory write rejected by security scan: {reason}")
+        }
+
+        let clean_title = redaction.scrub_text(title.trim()).text
+        let clean_content = redaction.scrub_text(content.trim()).text
+
+        self.ensure_schema()?
+
+        let chunk_id = generate_chunk_id(clean_bot, clean_title)
+        let now = datetime.to_iso(datetime.now())
+
+        self.fdb.raw().execute(
+            """
+            INSERT INTO memory_chunks (id, bot_id, title, content, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                content = excluded.content,
+                updated_at = excluded.updated_at
+            """,
+            [
+                .Str(chunk_id),
+                .Str(clean_bot),
+                .Str(clean_title),
+                .Str(clean_content),
+                .Str(now),
+                .Str(now),
+            ],
+        )?
+
+        let pdir = self.bot_profile_dir.trim()
+        if !pdir.is_empty() && fs.is_dir(pdir) {
+            let existing = (memory.read_bot_memory(pdir) or "").trim_end()
+            let line = if clean_title.is_empty() {
+                "- {clean_content}"
+            } else {
+                "- **{clean_title}**: {clean_content}"
+            }
+            let updated = if existing.is_empty() {
+                "{line}\n"
+            } else {
+                "{existing}\n{line}\n"
+            }
+            memory.write_bot_memory(pdir, updated)?
+        }
+
+        return ok(chunk_id)
+    }
+}
+
+/// Generic REST HTTP adapter for external memory backends (Honcho, Mem0, or custom memory servers).
+pub class HttpMemoryProvider {
+    config: MemoryProviderConfig
+}
+
+impl HttpMemoryProvider {
+    /// Creates an `HttpMemoryProvider` from `config`.
+    pub fn new(config: MemoryProviderConfig) -> HttpMemoryProvider {
+        return HttpMemoryProvider { config: config }
+    }
+
+    fn build_headers(self) -> Map[str, str] {
+        let hdrs: Map[str, str] = {"content-type": "application/json"}
+        if let some(key) = self.config.api_key {
+            let k = key.trim()
+            if !k.is_empty() {
+                hdrs["authorization"] = "Bearer {k}"
+            }
+        }
+        return hdrs
+    }
+
+    fn endpoint(self, suffix: str) -> Result[str] {
+        let base = trim_trailing_slash(self.config.base_url)
+        if base.is_empty() {
+            return err("http memory provider base_url must not be empty")
+        }
+        return ok("{base}{suffix}")
+    }
+
+    /// Queries `<base_url>/v1/memory/search` and scrubs every returned snippet against poisoned remote memory.
+    pub fn search(self, q: MemoryQuery) -> Result[List[MemoryEntry]] {
+        let trimmed = q.query.trim()
+        if trimmed.is_empty() || q.limit <= 0 {
+            return ok([])
+        }
+
+        let url = self.endpoint("/v1/memory/search")?
+        let body = json_util.obj()
+        body.set_str("bot_id", q.bot_id)
+        body.set_str_opt("group_id", q.group_id)
+        body.set_int("limit", q.limit)
+        body.set_str("query", trimmed)
+
+        let resp = http.request("POST", url, self.build_headers(), body.to_stable_json())?
+        if resp.status < 200 || resp.status >= 300 {
+            return err("http memory search failed with status {resp.status}: {resp.body}")
+        }
+
+        let doc = json.parse(resp.body)?
+        let items = match json_util.get_list(doc, "entries") {
+            some(xs) => xs
+            none => match json_util.get_list(doc, "results") {
+                some(xs) => xs
+                none => match json_util.get_list(doc, "memories") {
+                    some(xs) => xs
+                    none => {
+                        return err(
+                            "http memory search response missing 'entries', 'results', or 'memories' list",
+                        )
+                    }
+                }
+            }
+        }
+
+        let out: List[MemoryEntry] = []
+        for (idx, item) in items.iter().enumerate() {
+            if out.len() >= q.limit {
+                break
+            }
+            let id = json_util.get_str(item, "id") or "remote_{idx}"
+            let source = json_util.get_str(item, "source") or "http"
+            let raw_snippet = json_util.get_str(item, "snippet")
+                or json_util.get_str(item, "content")
+                or json_util.get_str(item, "memory")
+                or json_util.get_str(item, "text")
+                or ""
+            let clean_snippet = redaction.scrub_text(raw_snippet).text
+            let score = json_util.get_float(item, "score") or 0.0
+            let meta_json = match item.get("metadata") {
+                some(m) => json_util.stable_encode(m)
+                none    => json_util.get_str(item, "metadata_json") or r"{}"
+            }
+            out.push(
+                MemoryEntry {
+                    id: id,
+                    source: source,
+                    snippet: clean_snippet,
+                    score: score,
+                    metadata_json: meta_json,
+                },
+            )
+        }
+        return ok(out)
+    }
+
+    /// Scans for prompt injection and scrubs secrets BEFORE posting to `<base_url>/v1/memory/store`.
+    pub fn store(self, bot_id: str, group_id: str?, title: str, content: str) -> Result[str] {
+        let clean_bot = bot_id.trim()
+        if clean_bot.is_empty() {
+            return err("memory store bot_id must not be empty")
+        }
+        if content.trim().is_empty() {
+            return err("memory store content must not be empty")
+        }
+
+        let scan = redaction.scan_memory_write("{title}\n{content}")
+        if !scan.safe {
+            let reason = scan.reason or "suspicious content detected"
+            return err("memory write rejected by security scan: {reason}")
+        }
+
+        let clean_title = redaction.scrub_text(title.trim()).text
+        let clean_content = redaction.scrub_text(content.trim()).text
+
+        let url = self.endpoint("/v1/memory/store")?
+        let body = json_util.obj()
+        body.set_str("bot_id", clean_bot)
+        body.set_str("content", clean_content)
+        body.set_str_opt("group_id", group_id)
+        body.set_str("title", clean_title)
+
+        let resp = http.request("POST", url, self.build_headers(), body.to_stable_json())?
+        if resp.status < 200 || resp.status >= 300 {
+            return err("http memory store failed with status {resp.status}: {resp.body}")
+        }
+
+        if !resp.body.trim().is_empty() {
+            if let ok(doc) = json.parse(resp.body) {
+                if let some(id) = json_util.get_str(doc, "id") {
+                    return ok(id)
+                }
+                if let some(id) = json_util.get_str(doc, "memory_id") {
+                    return ok(id)
+                }
+                if let some(id) = json_util.get_str(doc, "chunk_id") {
+                    return ok(id)
+                }
+            }
+        }
+        return ok("http_stored")
+    }
+}
+
+/// Composite provider that layers local FTS5 with an optional external HTTP backend.
+/// Merges local hits first, then remote hits up to `limit`, gracefully degrading to local on remote failure.
+pub class CompositeMemoryProvider {
+    local: LocalFtsMemoryProvider
+    remote: HttpMemoryProvider?
+}
+
+impl CompositeMemoryProvider {
+    /// Creates a `CompositeMemoryProvider` combining `local` and optional `remote`.
+    pub fn new(
+        local: LocalFtsMemoryProvider,
+        remote: HttpMemoryProvider? = none,
+    ) -> CompositeMemoryProvider {
+        return CompositeMemoryProvider {
+            local: local,
+            remote: remote,
+        }
+    }
+
+    /// Constructs a `CompositeMemoryProvider` from a `MemoryProviderConfig`.
+    pub fn from_config(
+        fdb: db.FloraDb,
+        bot_profile_dir: str,
+        config: MemoryProviderConfig,
+    ) -> Result[CompositeMemoryProvider] {
+        let local = LocalFtsMemoryProvider.new(fdb, bot_profile_dir)
+        let kind = config.kind.trim().to_lower()
+        return match kind {
+            "local_fts" => ok(CompositeMemoryProvider.new(local, none))
+            "http" => ok(
+                CompositeMemoryProvider.new(local, some(HttpMemoryProvider.new(config))),
+            )
+            "composite" => ok(
+                CompositeMemoryProvider.new(local, some(HttpMemoryProvider.new(config))),
+            )
+            _ => err("unsupported memory provider kind '{config.kind}'")
+        }
+    }
+
+    /// Searches local FTS5 and optional remote HTTP backend, deduplicating deterministically.
+    pub fn search(self, q: MemoryQuery) -> Result[List[MemoryEntry]] {
+        if q.query.trim().is_empty() || q.limit <= 0 {
+            return ok([])
+        }
+
+        let local_hits = self.local.search(q)?
+        let merged: List[MemoryEntry] = []
+        let seen_ids = Set[str]()
+        let seen_snippets = Set[str]()
+
+        for hit in local_hits {
+            if merged.len() >= q.limit {
+                break
+            }
+            let norm_snip = hit.snippet.trim()
+            if !hit.id.is_empty() {
+                seen_ids.add(hit.id)
+            }
+            if !norm_snip.is_empty() {
+                seen_snippets.add(norm_snip)
+            }
+            merged.push(hit)
+        }
+
+        if let some(remote) = self.remote {
+            if merged.len() < q.limit {
+                match remote.search(q) {
+                    ok(remote_hits) => {
+                        for hit in remote_hits {
+                            if merged.len() >= q.limit {
+                                break
+                            }
+                            let norm_snip = hit.snippet.trim()
+                            if (!hit.id.is_empty() && seen_ids.contains(hit.id))
+                                || (!norm_snip.is_empty() && seen_snippets.contains(norm_snip)) {
+                                continue
+                            }
+                            if !hit.id.is_empty() {
+                                seen_ids.add(hit.id)
+                            }
+                            if !norm_snip.is_empty() {
+                                seen_snippets.add(norm_snip)
+                            }
+                            merged.push(hit)
+                        }
+                    }
+                    err(_) => {
+                        // Graceful degradation: preserve local hits when remote HTTP backend fails.
+                    }
+                }
+            }
+        }
+
+        return ok(merged)
+    }
+
+    /// Stores memory in local FTS5 (enforcing injection scan & scrubbing) and mirrors to remote if configured.
+    pub fn store(self, bot_id: str, group_id: str?, title: str, content: str) -> Result[str] {
+        let local_id = self.local.store(bot_id, title, content)?
+        if let some(remote) = self.remote {
+            let _ = remote.store(bot_id, group_id, title, content)
+        }
+        return ok(local_id)
+    }
+}

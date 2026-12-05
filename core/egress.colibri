@@ -1,0 +1,398 @@
+/// Muse-style surrogate-credential egress vault with strict URL host/scheme enforcement and response scrubbing.
+import hash
+import str
+import url
+import core.events
+import core.json_util
+import core.redaction
+
+/// Registered egress credential substitution rule.
+pub struct EgressRule {
+    pub name: str
+    pub surrogate: str
+    pub secret: str
+    pub allowed_hosts: List[str]
+    pub require_https: bool = true
+}
+
+/// Outbound request after surrogate-to-secret substitution.
+pub struct PreparedRequest {
+    pub url: str
+    pub headers: Map[str, str]
+    pub body: str
+    pub substituted_names: List[str]
+}
+
+fn sanitize_rule_name(name: str) -> str {
+    let sb = StrBuilder()
+    let mut prev_underscore = false
+    for c in name.trim().to_lower().chars() {
+        let is_ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if is_ok {
+            sb.push_char(c)
+            prev_underscore = false
+        } else if !prev_underscore {
+            sb.push_char('_')
+            prev_underscore = true
+        }
+    }
+    let mut out = sb.to_str()
+    while out.starts_with("_") {
+        out = out[1..out.len()]
+    }
+    while out.ends_with("_") {
+        out = out[0..out.len() - 1]
+    }
+    if out.is_empty() {
+        return "secret"
+    }
+    return out
+}
+
+fn strip_ipv6_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return host[1..host.len() - 1]
+    }
+    return host
+}
+
+/// Strictly parses `raw_url` into `(host, scheme)` in lowercase.
+/// Rejects non-HTTP(S) schemes, empty hosts, and `@` userinfo host-spoofing (e.g. `https://allowed.com@evil.com`).
+pub fn extract_host_and_scheme(raw_url: str) -> Result[(str, str)] {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return err("URL must not be empty")
+    }
+
+    let scheme_sep = match trimmed.find("://") {
+        some(i) => i
+        none    => return err("URL missing '://' scheme separator")
+    }
+
+    let raw_scheme = trimmed[0..scheme_sep].to_lower()
+    if raw_scheme != "http" && raw_scheme != "https" {
+        return err("unsupported URL scheme '{raw_scheme}': only http and https are allowed")
+    }
+
+    let after_scheme = trimmed[scheme_sep + 3..trimmed.len()]
+    let mut auth_end = after_scheme.len()
+    for marker in ["/", "?", "#"] {
+        if let some(idx) = after_scheme.find(marker) {
+            if idx < auth_end {
+                auth_end = idx
+            }
+        }
+    }
+    let authority = after_scheme[0..auth_end]
+    if authority.is_empty() {
+        return err("URL missing host authority")
+    }
+    if authority.contains("@") {
+        return err("URL userinfo '@' is forbidden to prevent host spoofing")
+    }
+    if authority.contains("\\") {
+        return err("URL authority contains invalid backslash")
+    }
+
+    let parsed = url.parse(trimmed)?
+    if parsed.user.is_some() || parsed.password.is_some() {
+        return err("URL userinfo is forbidden to prevent host spoofing")
+    }
+
+    let scheme = parsed.scheme.to_lower()
+    if scheme != "http" && scheme != "https" {
+        return err("unsupported URL scheme '{scheme}': only http and https are allowed")
+    }
+
+    let host = match parsed.host {
+        some(h) => strip_ipv6_brackets(h.trim().to_lower())
+        none    => return err("URL missing host")
+    }
+    if host.is_empty() {
+        return err("URL host must not be empty")
+    }
+
+    return ok((host, scheme))
+}
+
+/// Returns `true` if `host` matches `pattern` exactly or via a strict `*.domain` subdomain boundary.
+pub fn host_matches(host: str, pattern: str) -> bool {
+    let h = strip_ipv6_brackets(host.trim().to_lower())
+    let p = strip_ipv6_brackets(pattern.trim().to_lower())
+    if h.is_empty() || p.is_empty() {
+        return false
+    }
+
+    if p.starts_with("*.") {
+        if p.len() <= 2 {
+            return false
+        }
+        // Keep the leading '.' so "notexample.com" does not match "*.example.com"
+        // and bare "example.com" does not match "*.example.com".
+        let suffix = p[1..p.len()]
+        if suffix == "." || suffix.contains("*") {
+            return false
+        }
+        return h.ends_with(suffix) && h.len() > suffix.len()
+    }
+
+    return h == p
+}
+
+fn emit_egress_blocked(
+    bus: events.EventBus?,
+    bot_id: str?,
+    name: str,
+    host: str,
+    scheme: str,
+    reason: str,
+) {
+    if let some(b) = bus {
+        let payload = json_util.obj()
+        payload.set_str("host", host)
+        payload.set_str("name", name)
+        payload.set_str("reason", reason)
+        payload.set_str("scheme", scheme)
+        let _ = b.publish("egress_blocked", bot_id, none, none, payload.to_stable_json())
+    }
+}
+
+/// In-memory vault mapping surrogate tokens to real secrets and per-host egress allowlists.
+pub class SurrogateVault {
+    by_name: Map[str, EgressRule]
+    by_surrogate: Map[str, EgressRule]
+}
+
+impl SurrogateVault {
+    /// Creates an empty `SurrogateVault`.
+    pub fn new() -> SurrogateVault {
+        return SurrogateVault {
+            by_name: Map[str, EgressRule](),
+            by_surrogate: Map[str, EgressRule](),
+        }
+    }
+
+    /// Parses `(host, scheme)` strictly from `raw_url`.
+    pub fn extract_host_and_scheme(raw_url: str) -> Result[(str, str)] {
+        return extract_host_and_scheme(raw_url)
+    }
+
+    /// Checks whether `host` matches `pattern` (exact or `*.subdomain.tld`).
+    pub fn host_matches(host: str, pattern: str) -> bool {
+        return host_matches(host, pattern)
+    }
+
+    /// Registers a named secret with an explicit `allowed_hosts` allowlist and returns its surrogate token.
+    pub fn register(
+        self,
+        name: str,
+        secret: str,
+        allowed_hosts: List[str],
+        require_https: bool = true,
+    ) -> Result[str] {
+        let clean_name = name.trim()
+        if clean_name.is_empty() {
+            return err("egress rule name must not be empty")
+        }
+        if secret.trim().is_empty() {
+            return err("egress rule '{clean_name}' secret must not be empty")
+        }
+        if allowed_hosts.is_empty() {
+            return err("egress rule '{clean_name}' must specify at least one allowed host")
+        }
+
+        let normalized_hosts: List[str] = []
+        for raw_host in allowed_hosts {
+            let h = strip_ipv6_brackets(raw_host.trim().to_lower())
+            if h.is_empty() {
+                return err("egress rule '{clean_name}' contains an empty allowed host")
+            }
+            if h.contains("://") || h.contains("/") || h.contains("@") || h.contains("\\") {
+                return err("egress rule '{clean_name}' has invalid host pattern '{raw_host}'")
+            }
+            if h.starts_with("*.") && h.len() <= 2 {
+                return err("egress rule '{clean_name}' has invalid wildcard pattern '{raw_host}'")
+            }
+            if !normalized_hosts.contains(h) {
+                normalized_hosts.push(h)
+            }
+        }
+
+        let sanitized = sanitize_rule_name(clean_name)
+        let digest = hash.sha256_hex("{clean_name}\n{secret}".to_bytes())
+        let surrogate = "flora_surrogate_{sanitized}_{digest[0..16]}"
+
+        if let some(existing) = self.by_name.get(clean_name) {
+            let _ = self.by_surrogate.remove(existing.surrogate)
+        }
+
+        let rule = EgressRule {
+            name: clean_name,
+            surrogate: surrogate,
+            secret: secret,
+            allowed_hosts: normalized_hosts,
+            require_https: require_https,
+        }
+        self.by_name[clean_name] = rule
+        self.by_surrogate[surrogate] = rule
+        return ok(surrogate)
+    }
+
+    /// Returns the surrogate token registered for `name`, if any.
+    pub fn surrogate_for(self, name: str) -> str? {
+        if let some(rule) = self.by_name.get(name.trim()) {
+            return some(rule.surrogate)
+        }
+        return none
+    }
+
+    /// Lists registered rule names in sorted order without exposing raw secrets.
+    pub fn list_rule_names(self) -> List[str] {
+        let names = self.by_name.keys()
+        names.sort()
+        return names
+    }
+
+    /// Scans `headers` values and `body` for surrogate tokens, enforces HTTPS & host allowlists,
+    /// emits `egress_blocked` on `bus` if disallowed, and substitutes real secrets when permitted.
+    pub fn prepare_outbound(
+        self,
+        raw_url: str,
+        headers: Map[str, str],
+        body: str,
+        bus: events.EventBus? = none,
+        bot_id: str? = none,
+    ) -> Result[PreparedRequest] {
+        let rule_names = self.list_rule_names()
+        let matched_rules: List[EgressRule] = []
+
+        for name in rule_names {
+            if let some(rule) = self.by_name.get(name) {
+                let mut found = body.contains(rule.surrogate)
+                if !found {
+                    for hk in headers.keys() {
+                        if let some(hv) = headers.get(hk) {
+                            if hv.contains(rule.surrogate) {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if found {
+                    matched_rules.push(rule)
+                }
+            }
+        }
+
+        let out_headers = Map[str, str]()
+        for hk in headers.keys() {
+            if let some(hv) = headers.get(hk) {
+                out_headers[hk] = hv
+            }
+        }
+
+        if matched_rules.is_empty() {
+            return ok(
+                PreparedRequest {
+                    url: raw_url,
+                    headers: out_headers,
+                    body: body,
+                    substituted_names: [],
+                },
+            )
+        }
+
+        let (host, scheme) = match extract_host_and_scheme(raw_url) {
+            ok(pair) => pair
+            err(e) => {
+                let reason = "blocked egress for surrogate '{matched_rules[0].name}': {e.message()}"
+                emit_egress_blocked(bus, bot_id, matched_rules[0].name, "", "", reason)
+                return err(reason)
+            }
+        }
+
+        for rule in matched_rules {
+            if rule.require_https && scheme != "https" {
+                let reason = "credential '{rule.name}' requires https, got '{scheme}' for host '{host}'"
+                emit_egress_blocked(bus, bot_id, rule.name, host, scheme, reason)
+                return err(reason)
+            }
+
+            let mut host_allowed = false
+            for pat in rule.allowed_hosts {
+                if host_matches(host, pat) {
+                    host_allowed = true
+                    break
+                }
+            }
+            if !host_allowed {
+                let reason = "credential '{rule.name}' is not allowed for host '{host}'"
+                emit_egress_blocked(bus, bot_id, rule.name, host, scheme, reason)
+                return err(reason)
+            }
+        }
+
+        let mut out_body = body
+        let substituted_names: List[str] = []
+        for rule in matched_rules {
+            out_body = out_body.replace(rule.surrogate, rule.secret)
+            for hk in out_headers.keys() {
+                if let some(hv) = out_headers.get(hk) {
+                    if hv.contains(rule.surrogate) {
+                        out_headers[hk] = hv.replace(rule.surrogate, rule.secret)
+                    }
+                }
+            }
+            substituted_names.push(rule.name)
+        }
+
+        return ok(
+            PreparedRequest {
+                url: raw_url,
+                headers: out_headers,
+                body: out_body,
+                substituted_names: substituted_names,
+            },
+        )
+    }
+
+    /// Redacts any registered raw secret found in `raw_body` with `[REDACTED:SURROGATE:<name>]`
+    /// and then passes the text through `redaction.scrub_text`.
+    pub fn scrub_response(self, raw_body: str) -> str {
+        if raw_body.is_empty() {
+            return raw_body
+        }
+
+        let rules: List[EgressRule] = []
+        for name in self.list_rule_names() {
+            if let some(rule) = self.by_name.get(name) {
+                rules.push(rule)
+            }
+        }
+
+        // Replace longer secrets first so shorter prefixes cannot partially mask longer secrets.
+        let mut i = 0
+        while i < rules.len() {
+            let mut j = i + 1
+            while j < rules.len() {
+                if rules[j].secret.len() > rules[i].secret.len() {
+                    let tmp = rules[i]
+                    rules[i] = rules[j]
+                    rules[j] = tmp
+                }
+                j += 1
+            }
+            i += 1
+        }
+
+        let mut cur = raw_body
+        for rule in rules {
+            if !rule.secret.is_empty() && cur.contains(rule.secret) {
+                cur = cur.replace(rule.secret, "[REDACTED:SURROGATE:{rule.name}]")
+            }
+        }
+
+        return redaction.scrub_text(cur).text
+    }
+}

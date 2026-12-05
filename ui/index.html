@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flora — Multi-Bot AI Workspace</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div id="flora-app" class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside id="nav-rail" class="nav-rail" aria-label="Workspace Navigation">
+      <div class="rail-brand-row">
+        <div class="brand-identity">
+          <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 21V11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M12 14C12 9.5 15.5 5.5 20 5C20 9.5 16.5 14 12 14Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M12 11C12 7.2 8.8 4 4.5 3.5C4.5 7.8 7.7 11 12 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <h1 class="brand-title">Flora</h1>
+        </div>
+        <button id="btn-close-rail" class="icon-btn mobile-only" type="button" aria-label="Close navigation">&times;</button>
+      </div>
+
+      <!-- Daemon Connection Strip -->
+      <div class="connection-card">
+        <button id="btn-connection-settings" class="connection-trigger" type="button" aria-expanded="false">
+          <span id="connection-dot" class="status-dot offline" aria-hidden="true"></span>
+          <span id="connection-label" class="connection-text">Offline</span>
+          <span class="connection-edit">Settings</span>
+        </button>
+        <div id="connection-popover" class="popover-panel hidden" role="dialog" aria-label="Daemon Connection Settings">
+          <div class="field-group">
+            <label for="input-daemon-url">Daemon URL</label>
+            <input id="input-daemon-url" type="url" placeholder="http://127.0.0.1:8787" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label for="input-daemon-token">Bearer Token</label>
+            <input id="input-daemon-token" type="password" placeholder="Paste daemon.token" autocomplete="off" />
+          </div>
+          <div class="popover-actions">
+            <button id="btn-save-connection" class="btn btn-primary btn-sm" type="button">Connect</button>
+            <button id="btn-clear-connection" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+          <p id="connection-error-msg" class="inline-feedback hidden"></p>
+        </div>
+      </div>
+
+      <div class="rail-scroll">
+        <!-- Coordinator & Inbox Quick Nav -->
+        <section class="rail-section" aria-label="Primary Views">
+          <button id="btn-nav-coordinator" class="rail-item active" type="button">
+            <span class="rail-item-main">
+              <span class="rail-marker coord" aria-hidden="true"></span>
+              <span>Coordinator (chief)</span>
+            </span>
+            <span id="chief-model-tag" class="rail-meta"></span>
+          </button>
+          <button id="btn-nav-inbox" class="rail-item" type="button">
+            <span class="rail-item-main">
+              <span class="rail-marker inbox" aria-hidden="true"></span>
+              <span>Approvals &amp; Drafts</span>
+            </span>
+            <span id="inbox-badge" class="count-badge hidden">0</span>
+          </button>
+        </section>
+
+        <!-- Room Groups & Rooms -->
+        <section class="rail-section" aria-label="Room Groups and Rooms">
+          <div class="rail-section-header">
+            <span class="rail-section-title">Room Groups</span>
+            <div class="rail-header-actions">
+              <button id="btn-open-spawn-modal" class="mini-action" type="button" title="Spawn Blueprint">Blueprint</button>
+              <button id="btn-open-group-modal" class="mini-action" type="button" title="New Group">+ Group</button>
+              <button id="btn-open-room-modal" class="mini-action" type="button" title="New Room">+ Room</button>
+            </div>
+          </div>
+          <div id="groups-tree" class="rail-tree"></div>
+        </section>
+
+        <!-- Bots Roster -->
+        <section class="rail-section" aria-label="Bots Roster">
+          <div class="rail-section-header">
+            <span class="rail-section-title">Bots</span>
+            <div class="rail-header-actions">
+              <button id="btn-open-bot-modal" class="mini-action" type="button" title="New Bot">+ Bot</button>
+            </div>
+          </div>
+          <div id="bots-roster" class="rail-list"></div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Shell -->
+    <div class="workspace-shell">
+      <!-- Slim Top Telemetry Header -->
+      <header id="telemetry-header" class="telemetry-header">
+        <div class="header-left">
+          <button id="btn-open-rail" class="icon-btn mobile-only" type="button" aria-label="Open navigation">&#9776;</button>
+          <div class="context-heading">
+            <span id="context-title" class="context-title">Chief</span>
+            <span id="context-subtitle" class="context-subtitle">Coordinator workspace</span>
+          </div>
+          <div id="thread-switcher-wrap" class="thread-switcher-wrap hidden">
+            <select id="select-active-thread" class="compact-select" aria-label="Active thread"></select>
+            <button id="btn-new-thread" class="btn btn-ghost btn-sm" type="button">+ Thread</button>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button id="btn-active-model" class="model-pill" type="button" title="Switch bot or bulk model">
+            <span class="model-pill-label">Model</span>
+            <span id="active-model-text" class="model-pill-value">—</span>
+          </button>
+
+          <div class="telemetry-metrics" aria-label="Prompt cache and cost telemetry">
+            <div class="metric-item" title="Prompt-cache hit rate">
+              <span class="metric-label">Cache</span>
+              <span id="telemetry-cache-pct" class="metric-value">0.0%</span>
+            </div>
+            <div class="metric-item" title="Estimated session USD cost">
+              <span class="metric-label">Cost</span>
+              <span id="telemetry-cost-usd" class="metric-value">$0.0000</span>
+            </div>
+          </div>
+
+          <button id="btn-trigger-standup" class="btn btn-ghost btn-sm" type="button">Standup</button>
+          <button id="btn-theme-toggle" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle light or dark theme">Light</button>
+        </div>
+      </header>
+
+      <!-- Workspace Canvas -->
+      <main id="workspace-canvas" class="workspace-canvas">
+        <nav class="view-tabs" aria-label="Workspace Views">
+          <button id="tab-btn-chat" class="view-tab active" data-view="chat" type="button">Chat &amp; Stream</button>
+          <button id="tab-btn-board" class="view-tab" data-view="board" type="button">Task Board</button>
+          <button id="tab-btn-blackboard" class="view-tab" data-view="blackboard" type="button">Blackboard &amp; Profiles</button>
+          <button id="tab-btn-inbox" class="view-tab" data-view="inbox" type="button">
+            <span>Inbox</span>
+            <span id="tab-inbox-count" class="tab-count hidden">0</span>
+          </button>
+        </nav>
+
+        <!-- Auth / Onboarding Banner (shown when token missing or 401) -->
+        <section id="auth-gate-banner" class="auth-banner hidden" aria-label="Daemon Authentication">
+          <div class="auth-banner-copy">
+            <strong>Connect to `florad`</strong>
+            <p>Enter your daemon bearer token (from <code>~/.flora/daemon.token</code>) to load threads, rooms, and live telemetry.</p>
+          </div>
+          <form id="form-quick-auth" class="auth-banner-form">
+            <input id="input-quick-token" type="password" placeholder="Daemon bearer token" autocomplete="off" required />
+            <button class="btn btn-primary" type="submit">Authenticate</button>
+          </form>
+        </section>
+
+        <!-- VIEW 1: Chat / Room Stream -->
+        <section id="view-chat" class="workspace-view active" aria-label="Chat and Room Stream">
+          <div id="room-toolbar" class="sub-toolbar hidden">
+            <div class="room-toolbar-left">
+              <span id="room-purpose-text" class="muted-note"></span>
+              <div id="room-members-bar" class="member-chips"></div>
+            </div>
+            <div class="room-toolbar-right">
+              <select id="select-add-room-member" class="compact-select" aria-label="Add bot to room"></select>
+              <button id="btn-add-room-member" class="btn btn-ghost btn-sm" type="button">Add Member</button>
+              <button id="btn-pause-room" class="btn btn-ghost btn-sm" type="button">Pause Room</button>
+            </div>
+          </div>
+
+          <div id="stream-messages" class="message-stream" aria-live="polite"></div>
+
+          <!-- Inline Pending Approval Banner in Active Stream -->
+          <div id="stream-approvals-tray" class="inline-tray hidden"></div>
+
+          <!-- Inline Handoff Resume Bar -->
+          <div id="stream-handoff-tray" class="inline-tray handoff hidden">
+            <div class="handoff-header">
+              <span class="badge badge-amber">Handoff Required</span>
+              <span id="handoff-note-text" class="handoff-note"></span>
+            </div>
+            <form id="form-handoff-resume" class="handoff-form">
+              <input id="input-handoff-note" type="text" placeholder="Optional guidance note to resume..." />
+              <button class="btn btn-amber" type="submit">Resume Turn</button>
+            </form>
+          </div>
+
+          <!-- Composer -->
+          <form id="form-chat-composer" class="composer-bar">
+            <div id="mention-suggestions" class="mention-suggestions hidden"></div>
+            <div id="room-mention-bar" class="mention-quickbar hidden"></div>
+            <div class="composer-input-row">
+              <textarea
+                id="input-chat-message"
+                rows="2"
+                placeholder="Message bot... (Cmd/Ctrl+Enter to send)"
+              ></textarea>
+            </div>
+            <div class="composer-footer">
+              <div class="composer-options">
+                <label class="inline-label" for="select-turn-model">Turn model:</label>
+                <input
+                  id="select-turn-model"
+                  list="datalist-models"
+                  class="compact-input"
+                  placeholder="Default bot model"
+                  autocomplete="off"
+                />
+                <datalist id="datalist-models"></datalist>
+              </div>
+              <div class="composer-actions">
+                <span id="composer-status-text" class="muted-note"></span>
+                <button id="btn-cancel-turn" class="btn btn-danger btn-sm hidden" type="button">Cancel</button>
+                <button id="btn-send-message" class="btn btn-primary" type="submit">Send</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- VIEW 2: Task Board (Kanban) -->
+        <section id="view-board" class="workspace-view hidden" aria-label="Task Board">
+          <div class="sub-toolbar">
+            <div class="toolbar-group">
+              <label class="inline-label" for="select-board-group">Group:</label>
+              <select id="select-board-group" class="compact-select"></select>
+              <button id="btn-refresh-board" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+            </div>
+            <button id="btn-toggle-new-task" class="btn btn-primary btn-sm" type="button">+ New Task</button>
+          </div>
+
+          <form id="form-new-task" class="inline-create-panel hidden">
+            <input id="input-task-title" type="text" placeholder="Task title..." required />
+            <input id="input-task-desc" type="text" placeholder="Description (optional)" />
+            <select id="select-task-assignee" class="compact-select" aria-label="Assignee bot"></select>
+            <select id="select-task-room" class="compact-select" aria-label="Target room"></select>
+            <select id="select-task-status" class="compact-select" aria-label="Initial status">
+              <option value="backlog">To Do</option>
+              <option value="in_progress">In Progress</option>
+              <option value="in_review">In Review</option>
+              <option value="blocked">Blocked</option>
+              <option value="done">Done</option>
+            </select>
+            <button class="btn btn-primary btn-sm" type="submit">Create</button>
+            <button id="btn-cancel-new-task" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          </form>
+
+          <div id="kanban-board" class="kanban-board"></div>
+        </section>
+
+        <!-- VIEW 3: Blackboard & Profiles -->
+        <section id="view-blackboard" class="workspace-view hidden" aria-label="Blackboard and Profiles">
+          <div class="split-grid">
+            <!-- Left Column: Group Blackboard -->
+            <div class="panel-column">
+              <div class="panel-header">
+                <div>
+                  <h2>Group Blackboard</h2>
+                  <p class="muted-note">Shared specifications &amp; locked human contracts</p>
+                </div>
+                <select id="select-bb-group" class="compact-select" aria-label="Blackboard group"></select>
+              </div>
+              <div class="bb-selector-row">
+                <div id="bb-docs-list" class="doc-tabs"></div>
+                <form id="form-new-bb-doc" class="bb-new-doc-form">
+                  <input id="input-new-bb-name" type="text" placeholder="SPEC.md" />
+                  <button class="btn btn-ghost btn-sm" type="submit">+ Doc</button>
+                </form>
+              </div>
+              <div id="bb-doc-meta" class="doc-meta-bar hidden">
+                <div class="doc-meta-left">
+                  <strong id="bb-doc-title"></strong>
+                  <span id="bb-doc-lock-badge" class="badge"></span>
+                  <span id="bb-doc-version" class="muted-note"></span>
+                </div>
+                <button id="btn-toggle-bb-lock" class="btn btn-ghost btn-sm" type="button">Toggle Lock</button>
+              </div>
+              <textarea id="textarea-bb-content" class="code-editor" rows="10" placeholder="Select or create a Blackboard document..."></textarea>
+              <div class="panel-actions">
+                <span id="bb-save-status" class="muted-note"></span>
+                <button id="btn-save-bb-doc" class="btn btn-primary btn-sm" type="button">Save Document</button>
+              </div>
+
+              <!-- Shared USER.md -->
+              <div class="panel-header spaced-top">
+                <div>
+                  <h2>Shared User Memory (USER.md)</h2>
+                  <p class="muted-note">Read-only context injected for all bots (redacted &amp; injection-scanned)</p>
+                </div>
+              </div>
+              <textarea id="textarea-user-md" class="code-editor" rows="8" placeholder="Loading USER.md..."></textarea>
+              <div class="panel-actions">
+                <span id="user-md-status" class="muted-note"></span>
+                <button id="btn-save-user-md" class="btn btn-primary btn-sm" type="button">Save USER.md</button>
+              </div>
+            </div>
+
+            <!-- Right Column: Selected Bot Profile & Skills -->
+            <div class="panel-column">
+              <div class="panel-header">
+                <div>
+                  <h2>Bot Profile &amp; Learned Skills</h2>
+                  <p class="muted-note">Edit SOUL.md, MEMORY.md, and manage learned SKILL.md modules</p>
+                </div>
+                <select id="select-profile-bot" class="compact-select" aria-label="Select bot profile"></select>
+              </div>
+
+              <label class="editor-label" for="textarea-bot-soul">SOUL.md</label>
+              <textarea id="textarea-bot-soul" class="code-editor" rows="7" placeholder="Bot persona and instructions..."></textarea>
+
+              <label class="editor-label spaced-top-sm" for="textarea-bot-memory">MEMORY.md</label>
+              <textarea id="textarea-bot-memory" class="code-editor" rows="7" placeholder="Curated durable facts..."></textarea>
+
+              <div class="panel-actions">
+                <span id="bot-profile-status" class="muted-note"></span>
+                <button id="btn-save-bot-profile" class="btn btn-primary btn-sm" type="button">Save Profile</button>
+              </div>
+
+              <div class="panel-header spaced-top">
+                <div>
+                  <h3>Learned Skills (SKILL.md)</h3>
+                </div>
+                <button id="btn-refresh-skills" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+              <div id="bot-skills-list" class="skills-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: Approvals, Drafts & Audit Inbox -->
+        <section id="view-inbox" class="workspace-view hidden" aria-label="Approvals and Drafts Inbox">
+          <div class="split-grid">
+            <div class="panel-column">
+              <div class="panel-header">
+                <h2>Pending Approvals</h2>
+                <button id="btn-refresh-inbox" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+              <div id="inbox-approvals-list" class="inbox-list"></div>
+
+              <div class="panel-header spaced-top">
+                <h2>Pending Drafts</h2>
+              </div>
+              <div id="inbox-drafts-list" class="inbox-list"></div>
+            </div>
+
+            <div class="panel-column">
+              <div class="panel-header">
+                <h2>Recent Audit Log</h2>
+              </div>
+              <div id="inbox-audit-list" class="audit-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal Backdrop & Dialogs -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="presentation">
+    <!-- Model Switcher Modal -->
+    <div id="modal-model-switcher" class="modal-card hidden" role="dialog" aria-modal="true" aria-labelledby="modal-model-title">
+      <div class="modal-header">
+        <h2 id="modal-model-title">Switch Model</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="form-model-switcher" class="modal-body">
+        <div class="field-group">
+          <label for="select-model-scope">Scope</label>
+          <select id="select-model-scope">
+            <option value="bot">Selected Bot</option>
+            <option value="room">Selected Room Members</option>
+            <option value="role">By Role (Bulk)</option>
+            <option value="all">All Bots</option>
+          </select>
+        </div>
+        <div id="model-scope-target-group" class="field-group">
+          <label id="label-model-target" for="select-model-target">Target</label>
+          <select id="select-model-target"></select>
+        </div>
+        <div class="field-group">
+          <label for="input-model-value">Model ID or Alias</label>
+          <input id="input-model-value" list="datalist-models" placeholder="e.g. deepseek/deepseek-chat or @fast" required />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Apply Model</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Spawn Blueprint Modal -->
+    <div id="modal-spawn-blueprint" class="modal-card hidden" role="dialog" aria-modal="true" aria-labelledby="modal-spawn-title">
+      <div class="modal-header">
+        <h2 id="modal-spawn-title">Spawn Room Blueprint</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="form-spawn-blueprint" class="modal-body">
+        <div class="field-group">
+          <label for="input-spawn-name">Group Name</label>
+          <input id="input-spawn-name" type="text" placeholder="e.g. payments-v2" required />
+        </div>
+        <div class="field-group">
+          <label for="select-spawn-blueprint">Blueprint</label>
+          <select id="select-spawn-blueprint">
+            <option value="fullstack-squad">fullstack-squad (#coord, #backend, #frontend, #qa)</option>
+            <option value="research-desk">research-desk (#coord, #research, #writing)</option>
+            <option value="ops-triage">ops-triage (#coord, #triage, #remediation)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="input-spawn-repo">Repository Path (optional)</label>
+          <input id="input-spawn-repo" type="text" placeholder="/path/to/repo" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Spawn Team</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Create Group Modal -->
+    <div id="modal-create-group" class="modal-card hidden" role="dialog" aria-modal="true" aria-labelledby="modal-group-title">
+      <div class="modal-header">
+        <h2 id="modal-group-title">Create Room Group</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="form-create-group" class="modal-body">
+        <div class="field-group">
+          <label for="input-group-name">Name</label>
+          <input id="input-group-name" type="text" placeholder="e.g. core-platform" required />
+        </div>
+        <div class="field-group">
+          <label for="input-group-desc">Description</label>
+          <input id="input-group-desc" type="text" placeholder="Short workspace summary" />
+        </div>
+        <div class="field-group">
+          <label for="input-group-repo">Repo Path (optional)</label>
+          <input id="input-group-repo" type="text" placeholder="/path/to/repo" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Create Group</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Create Room Modal -->
+    <div id="modal-create-room" class="modal-card hidden" role="dialog" aria-modal="true" aria-labelledby="modal-room-title">
+      <div class="modal-header">
+        <h2 id="modal-room-title">Create Room</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="form-create-room" class="modal-body">
+        <div class="field-group">
+          <label for="select-room-group">Group (optional)</label>
+          <select id="select-room-group"></select>
+        </div>
+        <div class="field-group">
+          <label for="input-room-name">Room Name</label>
+          <input id="input-room-name" type="text" placeholder="e.g. backend" required />
+        </div>
+        <div class="field-group">
+          <label for="input-room-purpose">Purpose</label>
+          <input id="input-room-purpose" type="text" placeholder="What happens in this room?" />
+        </div>
+        <div class="field-group">
+          <label for="select-room-lead">Lead Bot (optional)</label>
+          <select id="select-room-lead"></select>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Create Room</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Create Bot Modal -->
+    <div id="modal-create-bot" class="modal-card hidden" role="dialog" aria-modal="true" aria-labelledby="modal-bot-title">
+      <div class="modal-header">
+        <h2 id="modal-bot-title">Create Bot</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="form-create-bot" class="modal-body">
+        <div class="field-group">
+          <label for="input-bot-name">Slug Name</label>
+          <input id="input-bot-name" type="text" placeholder="e.g. api-dev" required />
+        </div>
+        <div class="field-group">
+          <label for="select-bot-role">Role</label>
+          <select id="select-bot-role">
+            <option value="implementer">implementer</option>
+            <option value="reviewer">reviewer</option>
+            <option value="tester">tester</option>
+            <option value="researcher">researcher</option>
+            <option value="lead">lead</option>
+            <option value="observer">observer</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="input-bot-model">Model (optional)</label>
+          <input id="input-bot-model" list="datalist-models" placeholder="Uses role/default model if blank" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Create Bot</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Standup Report Modal -->
+    <div id="modal-standup" class="modal-card modal-wide hidden" role="dialog" aria-modal="true" aria-labelledby="modal-standup-title">
+      <div class="modal-header">
+        <h2 id="modal-standup-title">Standup Summary</h2>
+        <button class="icon-btn modal-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="standup-stats-row" class="standup-metrics"></div>
+        <pre id="standup-markdown" class="standup-pre"></pre>
+        <div class="modal-actions">
+          <button class="btn btn-primary modal-close" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,295 @@
+/// Web UI static asset serving, safe USER/SOUL/MEMORY profile APIs, and skill archiving routes for `florad`.
+import fs
+import httpd
+import os
+import path
+import core.json_util
+import core.memory
+import core.redaction
+import core.skills
+import daemon.context
+
+fn resolve_ui_dir(ctx: context.DaemonContext) -> str? {
+    if let some(env_dir) = os.env("FLORA_UI_DIR") {
+        let trimmed = env_dir.trim()
+        if !trimmed.is_empty() && fs.is_dir(trimmed) {
+            return some(path.normalize(trimmed))
+        }
+    }
+    if fs.is_dir("ui") {
+        return some(path.normalize("ui"))
+    }
+    let home_ui = path.join(ctx.home, "ui")
+    if fs.is_dir(home_ui) {
+        return some(path.normalize(home_ui))
+    }
+    return none
+}
+
+fn is_safe_asset_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains("/")
+        || trimmed.contains("\\") {
+        return false
+    }
+    for c in trimmed.chars() {
+        if c == '\0' {
+            return false
+        }
+    }
+    return true
+}
+
+fn serve_ui_asset(
+    ctx: context.DaemonContext,
+    filename: str,
+    content_type: str,
+) -> Result[httpd.Response] {
+    if !is_safe_asset_name(filename) {
+        return err(httpd.fail(400, "invalid UI asset path"))
+    }
+    let ui_dir = match resolve_ui_dir(ctx) {
+        some(d) => d
+        none    => return err(httpd.fail(404, "UI asset not found: {filename}"))
+    }
+    let target = path.normalize(path.join(ui_dir, filename))
+    if path.parent(target) != some(ui_dir) {
+        return err(httpd.fail(400, "invalid UI asset path"))
+    }
+    if !fs.is_file(target) {
+        return err(httpd.fail(404, "UI asset not found: {filename}"))
+    }
+    let content = fs.read(target)?
+    let resp = httpd.text(200, content)
+    resp.header("content-type", content_type)
+    resp.header("cache-control", "no-cache")
+    return ok(resp)
+}
+
+fn handle_get_user_memory(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let user_path = path.join(ctx.home, "USER.md")
+    let content = memory.read_user_md(ctx.home)?
+    let b = json_util.obj()
+    b.set_str("path", user_path)
+    b.set_str("content", content)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_put_user_memory(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+
+    let scan = redaction.scan_memory_write(content)
+    if !scan.safe {
+        let reason = scan.reason or "unsafe USER.md content rejected"
+        return err(httpd.fail(400, reason))
+    }
+
+    let scrubbed = redaction.scrub_text(content)
+    memory.write_user_md(ctx.home, scrubbed.text)?
+
+    let user_path = path.join(ctx.home, "USER.md")
+    let detail = json_util.obj()
+    detail.set_str("path", user_path)
+    detail.set_bool("redacted", scrubbed.count > 0)
+    detail.set_int("redacted_count", scrubbed.count)
+    let detail_json = detail.to_stable_json()
+    ctx.db.insert_audit_log(none, none, none, "user_md_updated", "user", detail_json)?
+    let _ = ctx.bus.publish("user_updated", none, none, none, detail_json)
+
+    let out = json_util.obj()
+    out.set_bool("updated", true)
+    out.set_bool("redacted", scrubbed.count > 0)
+    out.set_int("redacted_count", scrubbed.count)
+    out.set_str("path", user_path)
+    out.set_str("content", scrubbed.text)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_get_bot_profile(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let soul = memory.read_bot_soul(bot.profile_dir)?
+    let mem = memory.read_bot_memory(bot.profile_dir)?
+
+    let out = json_util.obj()
+    out.set_str("bot_id", bot.id)
+    out.set_str("bot_name", bot.name)
+    out.set_str("soul", soul)
+    out.set_str("memory", mem)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_put_bot_profile(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+
+    let mut soul_opt: str? = none
+    if let some(s_val) = body.get("soul") {
+        if s_val.kind() != "null" {
+            let s_str = match s_val.as_str() {
+                some(s) => s
+                none    => return err(httpd.fail(400, "field 'soul' must be a string"))
+            }
+            soul_opt = some(s_str)
+        }
+    }
+
+    let mut mem_opt: str? = none
+    if let some(m_val) = body.get("memory") {
+        if m_val.kind() != "null" {
+            let m_str = match m_val.as_str() {
+                some(s) => s
+                none    => return err(httpd.fail(400, "field 'memory' must be a string"))
+            }
+            mem_opt = some(m_str)
+        }
+    }
+
+    if soul_opt.is_none() && mem_opt.is_none() {
+        return err(httpd.fail(400, "request must provide 'soul' and/or 'memory'"))
+    }
+
+    if let some(s) = soul_opt {
+        let scan = redaction.scan_memory_write(s)
+        if !scan.safe {
+            let reason = scan.reason or "unsafe SOUL.md content rejected"
+            return err(httpd.fail(400, reason))
+        }
+    }
+    if let some(m) = mem_opt {
+        let scan = redaction.scan_memory_write(m)
+        if !scan.safe {
+            let reason = scan.reason or "unsafe MEMORY.md content rejected"
+            return err(httpd.fail(400, reason))
+        }
+    }
+
+    let mut redacted_count = 0
+    let mut clean_soul: str? = none
+    let mut clean_mem: str? = none
+
+    if let some(s) = soul_opt {
+        let scrubbed = redaction.scrub_text(s)
+        redacted_count += scrubbed.count
+        memory.write_bot_soul(bot.profile_dir, scrubbed.text)?
+        clean_soul = some(scrubbed.text)
+    }
+
+    if let some(m) = mem_opt {
+        let scrubbed = redaction.scrub_text(m)
+        redacted_count += scrubbed.count
+        memory.write_bot_memory(bot.profile_dir, scrubbed.text)?
+        clean_mem = some(scrubbed.text)
+    }
+
+    let detail = json_util.obj()
+    detail.set_str("bot_id", bot.id)
+    detail.set_str("bot_name", bot.name)
+    detail.set_bool("soul_updated", clean_soul.is_some())
+    detail.set_bool("memory_updated", clean_mem.is_some())
+    detail.set_bool("redacted", redacted_count > 0)
+    detail.set_int("redacted_count", redacted_count)
+    let detail_json = detail.to_stable_json()
+    ctx.db.insert_audit_log(
+        some(bot.id),
+        none,
+        none,
+        "bot_profile_updated",
+        "user",
+        detail_json,
+    )?
+    let _ = ctx.bus.publish("bot_profile_updated", some(bot.id), none, none, detail_json)
+
+    let out = json_util.obj()
+    out.set_str("bot_id", bot.id)
+    out.set_str("bot_name", bot.name)
+    out.set_bool("updated", true)
+    out.set_bool("redacted", redacted_count > 0)
+    out.set_int("redacted_count", redacted_count)
+    out.set_str_opt("soul", clean_soul)
+    out.set_str_opt("memory", clean_mem)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_archive_bot_skill(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let slug = req.param("slug").expect("route param slug")
+
+    if slug.contains("/") || slug.contains("\\") || slug.contains("..") {
+        return err(httpd.fail(400, "invalid skill slug '{slug}': path traversal is not allowed"))
+    }
+    for c in slug.chars() {
+        if c == '\0' {
+            return err(httpd.fail(400, "invalid skill slug: null byte not allowed"))
+        }
+    }
+
+    let archived = match skills.archive_skill(bot.profile_dir, slug) {
+        ok(v)  => v
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+
+    if archived {
+        let detail = json_util.obj()
+        detail.set_str("bot_id", bot.id)
+        detail.set_str("slug", slug)
+        let detail_json = detail.to_stable_json()
+        ctx.db.insert_audit_log(some(bot.id), none, none, "skill_archived", "user", detail_json)?
+        let _ = ctx.bus.publish("skill_archived", some(bot.id), none, none, detail_json)
+    }
+
+    let out = json_util.obj()
+    out.set_bool("archived", archived)
+    out.set_str("bot_id", bot.id)
+    out.set_str("slug", slug)
+    return ok(ctx.json_ok(out.build()))
+}
+
+/// Registers static UI asset routes and `/v1` user-memory, bot-profile, and skill-archive routes.
+/// Note: `GET /v1/bots/:id/skills` is already registered by `daemon.routes_bots.register`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/", fn(_req) => serve_ui_asset(ctx, "index.html", "text/html; charset=utf-8"))
+    router.get("/ui", fn(_req) => serve_ui_asset(ctx, "index.html", "text/html; charset=utf-8"))
+    router.get("/ui/", fn(_req) => serve_ui_asset(ctx, "index.html", "text/html; charset=utf-8"))
+    router.get(
+        "/ui/styles.css",
+        fn(_req) => serve_ui_asset(ctx, "styles.css", "text/css; charset=utf-8"),
+    )
+    router.get(
+        "/ui/app.js",
+        fn(_req) => serve_ui_asset(ctx, "app.js", "application/javascript; charset=utf-8"),
+    )
+
+    router.get("/v1/memory/user", fn(req) => handle_get_user_memory(ctx, req))
+    router.put("/v1/memory/user", fn(req) => handle_put_user_memory(ctx, req))
+    router.get("/v1/bots/:id/profile", fn(req) => handle_get_bot_profile(ctx, req))
+    router.put("/v1/bots/:id/profile", fn(req) => handle_put_bot_profile(ctx, req))
+    router.post("/v1/bots/:id/skills/:slug/archive", fn(req) => handle_archive_bot_skill(ctx, req))
+}

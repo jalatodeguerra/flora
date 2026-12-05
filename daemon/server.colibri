@@ -6,6 +6,7 @@ import daemon.routes_chat
 import daemon.routes_hooks
 import daemon.routes_ops
 import daemon.routes_rooms
+import daemon.routes_ui
 
 /// Formats a host and port into a `host:port` (or `[ipv6]:port`) bind address.
 pub fn format_bind_addr(host: str, port: int) -> str {
@@ -32,13 +33,23 @@ pub fn build_router(ctx: context.DaemonContext) -> httpd.Router {
     routes_chat.register(router, ctx)
     routes_rooms.register(router, ctx)
     routes_hooks.register(router, ctx)
+    routes_ui.register(router, ctx)
     return router
 }
 
-/// Wraps the daemon router with CORS headers and uniform JSON error envelopes.
+/// Wraps the daemon router with CORS preflight handling, CORS headers, and uniform JSON error envelopes.
 pub fn build_handler(ctx: context.DaemonContext) -> httpd.Handler {
     let inner = build_router(ctx).handler()
     return fn(req) {
+        if req.method == "OPTIONS" {
+            let resp = context.apply_cors(httpd.status(204))
+            resp.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            resp.header(
+                "access-control-allow-headers",
+                "Authorization, Content-Type, X-Flora-Signature",
+            )
+            return ok(resp)
+        }
         return match inner(req) {
             ok(resp) => ok(context.apply_cors(resp))
             err(e) => match e.as[httpd.Failure]() {

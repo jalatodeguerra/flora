@@ -1,0 +1,618 @@
+/// Thin, stateless Telegram and Discord chat bridge protocol normalizing inbound events and chunking outbound replies.
+import json
+import core.hmac
+import core.json_util
+import core.redaction
+
+/// Static channel-to-target routing rule for inbound bridge messages.
+pub struct BridgeRoute {
+    pub platform: str
+    pub channel_id: str
+    pub target_kind: str
+    pub target_ref: str
+}
+
+/// Normalized inbound chat message or slash command from Telegram or Discord.
+pub struct InboundBridgeMessage {
+    pub platform: str
+    pub channel_id: str
+    pub user_id: str
+    pub username: str
+    pub text: str
+    pub reply_to_id: str? = none
+    pub command: str? = none
+    pub command_arg: str? = none
+}
+
+/// Normalized action for a thin bridge runner to dispatch to `florad`.
+pub struct BridgeAction {
+    pub kind: str
+    pub target_ref: str
+    pub content: str
+    pub action_id: str? = none
+    pub scope: str = "once"
+}
+
+const TELEGRAM_MAX_CHARS: int = 4096
+const DISCORD_MAX_CHARS: int = 2000
+
+fn get_id_str(obj: json.Value, key: str) -> str? {
+    let v = obj.get(key)?
+    if let some(s) = v.as_str() {
+        return some(s)
+    }
+    if let some(n) = v.as_int() {
+        return some(n.to_str())
+    }
+    return none
+}
+
+fn split_ws(s: str) -> List[str] {
+    let out: List[str] = []
+    let sb = StrBuilder()
+    let mut in_tok = false
+    for c in s.chars() {
+        let is_space = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if is_space {
+            if in_tok {
+                out.push(sb.to_str())
+                sb.clear()
+                in_tok = false
+            }
+        } else {
+            sb.push_char(c)
+            in_tok = true
+        }
+    }
+    if in_tok {
+        out.push(sb.to_str())
+    }
+    return out
+}
+
+fn parse_command(text: str) -> (str?, str?) {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") || trimmed.len() <= 1 {
+        return (none, none)
+    }
+
+    let mut split_at = trimmed.len()
+    for (idx, c) in trimmed.chars().enumerate() {
+        if idx > 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            // idx here is char index, so convert carefully by slicing bytes only if ASCII,
+            // or better: collect first token via StrBuilder.
+            split_at = idx
+            break
+        }
+    }
+
+    let cmd_sb = StrBuilder()
+    let rest_sb = StrBuilder()
+    let mut seen_space = false
+    let mut char_idx = 0
+    for c in trimmed.chars() {
+        if !seen_space {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                seen_space = true
+            } else if char_idx > 0 {
+                cmd_sb.push_char(c)
+            }
+        } else {
+            rest_sb.push_char(c)
+        }
+        char_idx += 1
+    }
+    let _ = split_at
+
+    let mut raw_cmd = cmd_sb.to_str()
+    if let some((base_cmd, _mention)) = raw_cmd.split_once("@") {
+        raw_cmd = base_cmd
+    }
+    let cmd = raw_cmd.trim().to_lower()
+    if cmd.is_empty() {
+        return (none, none)
+    }
+
+    let rest = rest_sb.to_str().trim()
+    if rest.is_empty() {
+        return (some(cmd), none)
+    }
+    return (some(cmd), some(rest))
+}
+
+fn rest_after_first_token(s: str) -> str {
+    let trimmed = s.trim()
+    let sb = StrBuilder()
+    let mut in_first = true
+    let mut skipping_ws = false
+    for c in trimmed.chars() {
+        let is_space = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if in_first {
+            if is_space {
+                in_first = false
+                skipping_ws = true
+            }
+        } else if skipping_ws {
+            if !is_space {
+                skipping_ws = false
+                sb.push_char(c)
+            }
+        } else {
+            sb.push_char(c)
+        }
+    }
+    return sb.to_str().trim()
+}
+
+/// Verifies Telegram's `X-Telegram-Bot-Api-Secret-Token` header using constant-time comparison.
+pub fn verify_telegram_secret(header_secret: str?, expected_secret: str) -> bool {
+    if expected_secret.is_empty() {
+        return false
+    }
+    return match header_secret {
+        some(provided) => hmac.constant_time_eq(provided, expected_secret)
+        none           => false
+    }
+}
+
+/// Parses a Telegram Bot API Update JSON (`message`, `edited_message`, or `callback_query`).
+/// Returns `ok(none)` for empty/non-text updates or bot-authored messages.
+pub fn parse_telegram_update(raw_json: str) -> Result[InboundBridgeMessage?] {
+    let doc = json.parse(raw_json)?
+    if doc.kind() != "map" {
+        return err("expected JSON object for Telegram update")
+    }
+
+    if let some(cq) = doc.get("callback_query") {
+        if cq.kind() == "map" {
+            let data = match json_util.get_str(cq, "data") {
+                some(d) => d
+                none    => return ok(none)
+            }
+            if data.trim().is_empty() {
+                return ok(none)
+            }
+
+            let mut user_id = ""
+            let mut username = "unknown"
+            if let some(from_obj) = cq.get("from") {
+                if json_util.get_bool(from_obj, "is_bot") == some(true) {
+                    return ok(none)
+                }
+                user_id = get_id_str(from_obj, "id") or ""
+                username = json_util.get_str(from_obj, "username")
+                    or json_util.get_str(from_obj, "first_name")
+                    or "unknown"
+            }
+
+            let mut channel_id = json_util.get_str(cq, "chat_instance") or ""
+            let mut reply_to_id: str? = none
+            if let some(msg_obj) = cq.get("message") {
+                if let some(chat_obj) = msg_obj.get("chat") {
+                    if let some(cid) = get_id_str(chat_obj, "id") {
+                        channel_id = cid
+                    }
+                }
+                reply_to_id = get_id_str(msg_obj, "message_id")
+            }
+
+            let (cmd, cmd_arg) = parse_command(data)
+            return ok(
+                some(
+                    InboundBridgeMessage {
+                        platform: "telegram",
+                        channel_id: channel_id,
+                        user_id: user_id,
+                        username: username,
+                        text: data,
+                        reply_to_id: reply_to_id,
+                        command: cmd,
+                        command_arg: cmd_arg,
+                    },
+                ),
+            )
+        }
+    }
+
+    let msg_opt = match doc.get("message") {
+        some(m) => some(m)
+        none    => doc.get("edited_message")
+    }
+    let msg = match msg_opt {
+        some(m) => m
+        none    => return ok(none)
+    }
+    if msg.kind() != "map" {
+        return ok(none)
+    }
+
+    let text = match json_util.get_str(msg, "text") {
+        some(t) => t
+        none    => return ok(none)
+    }
+    if text.trim().is_empty() {
+        return ok(none)
+    }
+
+    let mut user_id = ""
+    let mut username = "unknown"
+    if let some(from_obj) = msg.get("from") {
+        if json_util.get_bool(from_obj, "is_bot") == some(true) {
+            return ok(none)
+        }
+        user_id = get_id_str(from_obj, "id") or ""
+        username = json_util.get_str(from_obj, "username")
+            or json_util.get_str(from_obj, "first_name")
+            or "unknown"
+    }
+
+    let mut channel_id = ""
+    if let some(chat_obj) = msg.get("chat") {
+        channel_id = get_id_str(chat_obj, "id") or ""
+    }
+
+    let mut reply_to_id: str? = none
+    if let some(rep) = msg.get("reply_to_message") {
+        reply_to_id = get_id_str(rep, "message_id")
+    }
+
+    let (cmd, cmd_arg) = parse_command(text)
+    return ok(
+        some(
+            InboundBridgeMessage {
+                platform: "telegram",
+                channel_id: channel_id,
+                user_id: user_id,
+                username: username,
+                text: text,
+                reply_to_id: reply_to_id,
+                command: cmd,
+                command_arg: cmd_arg,
+            },
+        ),
+    )
+}
+
+fn extract_discord_interaction_text(payload: json.Value) -> str? {
+    let data = payload.get("data")?
+    if data.kind() != "map" {
+        return none
+    }
+    let name = json_util.get_str(data, "name")?
+    let sb = StrBuilder()
+    sb.push("/")
+    sb.push(name.trim())
+    if let some(opts) = json_util.get_list(data, "options") {
+        for opt in opts {
+            if let some(v_str) = get_id_str(opt, "value") {
+                sb.push(" ")
+                sb.push(v_str.trim())
+            }
+        }
+    }
+    return some(sb.to_str())
+}
+
+/// Parses a Discord Gateway/Webhook message or interaction JSON payload.
+/// Ignores messages where `author.bot == true` (or empty messages) to prevent bot echo loops.
+pub fn parse_discord_event(raw_json: str) -> Result[InboundBridgeMessage?] {
+    let doc = json.parse(raw_json)?
+    if doc.kind() != "map" {
+        return err("expected JSON object for Discord event")
+    }
+
+    let payload = match doc.get("d") {
+        some(inner) => if inner.kind() == "map" { inner } else { doc }
+        none        => doc
+    }
+
+    let mut user_id = ""
+    let mut username = "unknown"
+
+    if let some(author) = payload.get("author") {
+        if json_util.get_bool(author, "bot") == some(true) {
+            return ok(none)
+        }
+        user_id = get_id_str(author, "id") or ""
+        username = json_util.get_str(author, "username") or "unknown"
+    } else if let some(member) = payload.get("member") {
+        if let some(muser) = member.get("user") {
+            if json_util.get_bool(muser, "bot") == some(true) {
+                return ok(none)
+            }
+            user_id = get_id_str(muser, "id") or ""
+            username = json_util.get_str(muser, "username") or "unknown"
+        }
+    } else if let some(user) = payload.get("user") {
+        if json_util.get_bool(user, "bot") == some(true) {
+            return ok(none)
+        }
+        user_id = get_id_str(user, "id") or ""
+        username = json_util.get_str(user, "username") or "unknown"
+    }
+
+    let text = match json_util.get_str(payload, "content") {
+        some(c) => if c.trim().is_empty() {
+            match extract_discord_interaction_text(payload) {
+                some(it) => it
+                none     => return ok(none)
+            }
+        } else {
+            c
+        }
+        none => match extract_discord_interaction_text(payload) {
+            some(it) => it
+            none     => return ok(none)
+        }
+    }
+    if text.trim().is_empty() {
+        return ok(none)
+    }
+
+    let channel_id = get_id_str(payload, "channel_id") or ""
+    let mut reply_to_id: str? = none
+    if let some(mref) = payload.get("message_reference") {
+        reply_to_id = get_id_str(mref, "message_id")
+    }
+    if reply_to_id.is_none() {
+        if let some(rmsg) = payload.get("referenced_message") {
+            reply_to_id = get_id_str(rmsg, "id")
+        }
+    }
+
+    let (cmd, cmd_arg) = parse_command(text)
+    return ok(
+        some(
+            InboundBridgeMessage {
+                platform: "discord",
+                channel_id: channel_id,
+                user_id: user_id,
+                username: username,
+                text: text,
+                reply_to_id: reply_to_id,
+                command: cmd,
+                command_arg: cmd_arg,
+            },
+        ),
+    )
+}
+
+/// Routes a normalized inbound message or slash command to a `BridgeAction`.
+pub fn route_inbound(msg: InboundBridgeMessage, routes: List[BridgeRoute]) -> BridgeAction {
+    if let some(cmd) = msg.command {
+        let arg = msg.command_arg or ""
+        if cmd == "approve" {
+            let toks = split_ws(arg)
+            if toks.is_empty() {
+                return BridgeAction {
+                    kind: "ignore",
+                    target_ref: "",
+                    content: "missing approval id",
+                    action_id: none,
+                    scope: "once",
+                }
+            }
+            let scope = if toks.len() >= 2 {
+                let s = toks[1].to_lower()
+                if s == "thread" || s == "bot" || s == "once" { s } else { "once" }
+            } else {
+                "once"
+            }
+            return BridgeAction {
+                kind: "approve",
+                target_ref: "",
+                content: msg.text,
+                action_id: some(toks[0]),
+                scope: scope,
+            }
+        }
+        if cmd == "deny" {
+            let toks = split_ws(arg)
+            if toks.is_empty() {
+                return BridgeAction {
+                    kind: "ignore",
+                    target_ref: "",
+                    content: "missing approval id",
+                    action_id: none,
+                    scope: "once",
+                }
+            }
+            return BridgeAction {
+                kind: "deny",
+                target_ref: "",
+                content: msg.text,
+                action_id: some(toks[0]),
+                scope: "once",
+            }
+        }
+        if cmd == "resume" {
+            let toks = split_ws(arg)
+            if toks.is_empty() {
+                return BridgeAction {
+                    kind: "ignore",
+                    target_ref: "",
+                    content: "missing thread id",
+                    action_id: none,
+                    scope: "once",
+                }
+            }
+            let raw_note = rest_after_first_token(arg)
+            let clean_note = redaction.scrub_text(raw_note).text
+            return BridgeAction {
+                kind: "resume",
+                target_ref: toks[0],
+                content: clean_note,
+                action_id: some(toks[0]),
+                scope: "once",
+            }
+        }
+        if cmd == "standup" {
+            let group = arg.trim()
+            return BridgeAction {
+                kind: "standup",
+                target_ref: group,
+                content: group,
+                action_id: none,
+                scope: "once",
+            }
+        }
+    }
+
+    let clean_text = redaction.scrub_text(msg.text).text
+    if clean_text.trim().is_empty() {
+        return BridgeAction {
+            kind: "ignore",
+            target_ref: "",
+            content: "",
+            action_id: none,
+            scope: "once",
+        }
+    }
+
+    let sender = if msg.username.trim().is_empty() {
+        msg.user_id
+    } else {
+        msg.username.trim()
+    }
+    let formatted = "[{msg.platform}:{sender}] {clean_text}"
+
+    let plat = msg.platform.trim().to_lower()
+    for r in routes {
+        if r.platform.trim().to_lower() == plat && r.channel_id == msg.channel_id {
+            let tkind = r.target_kind.trim().to_lower()
+            let kind = if tkind == "room" { "send_room" } else { "send_coordinator" }
+            return BridgeAction {
+                kind: kind,
+                target_ref: r.target_ref,
+                content: formatted,
+                action_id: none,
+                scope: "once",
+            }
+        }
+    }
+
+    return BridgeAction {
+        kind: "send_coordinator",
+        target_ref: "chief",
+        content: formatted,
+        action_id: none,
+        scope: "once",
+    }
+}
+
+fn max_chars_for_platform(platform: str) -> int {
+    return match platform.trim().to_lower() {
+        "telegram" => TELEGRAM_MAX_CHARS
+        "discord"  => DISCORD_MAX_CHARS
+        _          => DISCORD_MAX_CHARS
+    }
+}
+
+/// Splits `text` into UTF-8-safe character chunks (`<= 4096` for Telegram, `<= 2000` for Discord),
+/// preferring newline or space boundaries so multibyte codepoints are never split.
+pub fn chunk_outbound_text(platform: str, text: str) -> List[str] {
+    if text.is_empty() {
+        return []
+    }
+
+    let max_chars = max_chars_for_platform(platform)
+    let chars = text.chars().to_list()
+    if chars.len() <= max_chars {
+        return [text]
+    }
+
+    let chunks: List[str] = []
+    let mut start = 0
+    while start < chars.len() {
+        let remaining = chars.len() - start
+        if remaining <= max_chars {
+            let sb = StrBuilder()
+            for i in start..chars.len() {
+                sb.push_char(chars[i])
+            }
+            chunks.push(sb.to_str())
+            break
+        }
+
+        let hard_end = start + max_chars
+        let half_start = start + (max_chars / 2)
+        let mut split_end = -1
+
+        // Prefer newline in the upper half of the window.
+        let mut i = hard_end - 1
+        while i >= half_start {
+            if chars[i] == '\n' {
+                split_end = i + 1
+                break
+            }
+            i -= 1
+        }
+
+        // Next prefer space/tab in the upper half.
+        if split_end < 0 {
+            i = hard_end - 1
+            while i >= half_start {
+                if chars[i] == ' ' || chars[i] == '\t' {
+                    split_end = i + 1
+                    break
+                }
+                i -= 1
+            }
+        }
+
+        // Fall back to any newline or space in the window before hard split.
+        if split_end < 0 {
+            i = half_start - 1
+            while i > start {
+                if chars[i] == '\n' {
+                    split_end = i + 1
+                    break
+                }
+                i -= 1
+            }
+        }
+        if split_end < 0 {
+            i = half_start - 1
+            while i > start {
+                if chars[i] == ' ' || chars[i] == '\t' {
+                    split_end = i + 1
+                    break
+                }
+                i -= 1
+            }
+        }
+
+        if split_end <= start {
+            split_end = hard_end
+        }
+
+        let sb = StrBuilder()
+        for k in start..split_end {
+            sb.push_char(chars[k])
+        }
+        chunks.push(sb.to_str())
+        start = split_end
+    }
+
+    return chunks
+}
+
+/// Formats a concise chat-friendly approval prompt with `/approve <id>` and `/deny <id>` instructions.
+pub fn format_approval_prompt(
+    platform: str,
+    approval_id: str,
+    bot_name: str,
+    tool_name: str,
+    summary: str,
+) -> str {
+    let clean_summary = redaction.scrub_text(summary.trim()).text
+    let plat = platform.trim().to_lower()
+    if plat == "discord" {
+        return """**Approval Required** (`{bot_name}` -> `{tool_name}`)
+{clean_summary}
+Reply with `/approve {approval_id}` (or `/approve {approval_id} thread`) or `/deny {approval_id}`."""
+    }
+    return """Approval Required ({bot_name} -> {tool_name})
+{clean_summary}
+Reply with /approve {approval_id} (or /approve {approval_id} thread) or /deny {approval_id}."""
+}
