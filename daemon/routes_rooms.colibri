@@ -277,6 +277,7 @@ fn build_room_loop_context(
         bus: base_ctx.bus,
         gatekeeper: base_ctx.gatekeeper,
         drafts: base_ctx.drafts,
+        vault: base_ctx.vault,
         extra_tool_executor: some(wrapped_exec),
     }
 }

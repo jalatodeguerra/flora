@@ -4,6 +4,7 @@ import json
 import core.approvals
 import core.config
 import core.drafts
+import core.egress
 import core.events
 import core.json_util
 import core.memory
@@ -79,6 +80,7 @@ pub class DaemonContext {
     pub version: str
     pub gatekeeper: approvals.ApprovalGatekeeper
     pub drafts: drafts.DraftStore
+    pub vault: egress.SurrogateVault
     pub orchestrator: coordinator.Orchestrator
     pub active_cancels: Map[str, harness.CancelFlag]
     pub shutdown_ch: Channel[bool]? = none
@@ -107,6 +109,7 @@ impl DaemonContext {
             version: version,
             gatekeeper: approvals.ApprovalGatekeeper.new(home, db, bus),
             drafts: drafts.DraftStore.new(db, bus),
+            vault: egress.SurrogateVault.new(),
             orchestrator: coordinator.Orchestrator.new(home, config, db, bus),
             active_cancels: Map[str, harness.CancelFlag](),
             shutdown_ch: some(resolved_shutdown),
@@ -139,6 +142,7 @@ impl DaemonContext {
             bus: self.bus,
             gatekeeper: self.gatekeeper,
             drafts: self.drafts,
+            vault: some(self.vault),
             extra_tool_executor: some(self.orchestrator.build_extra_tool_executor()),
         }
     }

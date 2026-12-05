@@ -1,0 +1,385 @@
+/// SSRF-guarded HTTP fetch tool with SurrogateVault credential substitution,
+/// response secret scrubbing, UTF-8 safe truncation, and untrusted-content tainting.
+import http
+import json
+import str
+import core.egress
+import core.json_util
+import core.redaction
+import providers.provider
+import tools.tool
+
+pub const MAX_HTTP_OUTPUT_BYTES = 16384
+
+fn is_ascii_digit(c: char) -> bool => c >= '0' && c <= '9'
+
+fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if !is_ascii_digit(c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_hex_segment(s: str) -> bool {
+    if !s.starts_with("0x") || s.len() <= 2 {
+        return false
+    }
+    for c in s[2..s.len()].chars() {
+        let ok_hex = is_ascii_digit(c) || (c >= 'a' && c <= 'f')
+        if !ok_hex {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_all_zero_hex(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if c != '0' {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_ipv6_loopback_or_unspecified(h: str) -> bool {
+    if h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::" || h == "0:0:0:0:0:0:0:0" {
+        return true
+    }
+    let parts = h.split(":")
+    if parts.len() < 3 {
+        return false
+    }
+    let last_idx = parts.len() - 1
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue
+        }
+        if i == last_idx && (part == "1" || part == "01" || part == "001" || part == "0001") {
+            continue
+        }
+        if !is_all_zero_hex(part) {
+            return false
+        }
+    }
+    return true
+}
+
+fn parse_ipv4_octets(h: str) -> List[int]? {
+    let parts = h.split(".")
+    if parts.len() != 4 {
+        return none
+    }
+    let octets: List[int] = []
+    for p in parts {
+        if !is_all_digits(p) || p.len() > 3 {
+            return none
+        }
+        let val = match str.parse_int(p) {
+            ok(n)  => n
+            err(_) => return none
+        }
+        if val < 0 || val > 255 {
+            return none
+        }
+        octets.push(val)
+    }
+    return some(octets)
+}
+
+fn is_numeric_shorthand_ipv4(h: str) -> bool {
+    let parts = h.split(".")
+    if parts.is_empty() || parts.len() > 4 {
+        return false
+    }
+    for p in parts {
+        if !(is_all_digits(p) || is_hex_segment(p)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Returns `true` if `host` refers to localhost, link-local/cloud metadata,
+/// RFC1918/CGNAT private IPv4, or loopback/unspecified/ULA/link-local IPv6.
+pub fn is_blocked_ssrf_host(host: str) -> bool {
+    let mut h = host.trim().to_lower()
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = h[1..h.len() - 1]
+    }
+    while h.ends_with(".") && h.len() > 1 {
+        h = h[0..h.len() - 1]
+    }
+    if let some(pct) = h.find("%") {
+        h = h[0..pct]
+    }
+    if h.is_empty() {
+        return true
+    }
+
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal") {
+        return true
+    }
+
+    if h.contains(":") {
+        if h.starts_with("::ffff:") {
+            return is_blocked_ssrf_host(h[7..h.len()])
+        }
+        if is_ipv6_loopback_or_unspecified(h) {
+            return true
+        }
+        if h.starts_with("fc") || h.starts_with("fd") {
+            return true
+        }
+        if h.starts_with("fe8")
+            || h.starts_with("fe9")
+            || h.starts_with("fea")
+            || h.starts_with("feb") {
+            return true
+        }
+        return false
+    }
+
+    if let some(octets) = parse_ipv4_octets(h) {
+        let a = octets[0]
+        let b = octets[1]
+        if a == 127 || a == 0 || a == 10 {
+            return true
+        }
+        if a == 169 && b == 254 {
+            return true
+        }
+        if a == 192 && b == 168 {
+            return true
+        }
+        if a == 172 && b >= 16 && b <= 31 {
+            return true
+        }
+        if a == 100 && b >= 64 && b <= 127 {
+            return true
+        }
+        return false
+    }
+
+    // Block decimal/hex/shortened numeric IP literals such as 2130706433 or 127.1.
+    if is_numeric_shorthand_ipv4(h) {
+        return true
+    }
+
+    return false
+}
+
+fn truncate_utf8_bytes(s: str, max_bytes: int) -> str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    if s.len() <= max_bytes {
+        return s
+    }
+    let sb = StrBuilder()
+    for c in s.chars() {
+        let ch_bytes = c.to_str().len()
+        if sb.len() + ch_bytes > max_bytes {
+            break
+        }
+        sb.push_char(c)
+    }
+    return sb.to_str()
+}
+
+fn scrub_with_vault(text: str, vault: egress.SurrogateVault?) -> str {
+    return match vault {
+        some(v) => v.scrub_response(text)
+        none    => redaction.scrub_text(text).text
+    }
+}
+
+fn parse_headers_arg(args: json.Value) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    let hdr_val = match args.get("headers") {
+        some(v) => v
+        none    => return ok(out)
+    }
+    if hdr_val.kind() == "null" {
+        return ok(out)
+    }
+    let hdr_map = match hdr_val.as_map() {
+        some(m) => m
+        none    => return err("argument 'headers' must be a JSON object")
+    }
+    for (k, v) in hdr_map {
+        match v.as_str() {
+            some(s) => out[k] = s
+            none    => return err("header '{k}' value must be a string")
+        }
+    }
+    return ok(out)
+}
+
+fn is_allowed_method(method: str) -> bool {
+    return match method {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" => true
+        _                                                    => false
+    }
+}
+
+fn http_fetch_impl(args: json.Value, tctx: tool.ToolContext) -> Result[tool.ToolOutput] {
+    let raw_url = match json_util.get_str(args, "url") {
+        some(u) => u.trim()
+        none    => return ok(tool.err_out("missing required string argument 'url'"))
+    }
+    if raw_url.is_empty() {
+        return ok(tool.err_out("argument 'url' must not be empty"))
+    }
+
+    let method = (json_util.get_str(args, "method") or "GET").trim().to_upper()
+    if !is_allowed_method(method) {
+        return ok(
+            tool.err_out(
+                "unsupported HTTP method '{method}': allowed methods are GET, HEAD, POST, PUT, PATCH, DELETE",
+            ),
+        )
+    }
+
+    let req_headers = match parse_headers_arg(args) {
+        ok(h)  => h
+        err(e) => return ok(tool.err_out(e.message()))
+    }
+
+    let req_body = match args.get("body") {
+        some(v) => if v.kind() == "null" {
+            ""
+        } else {
+            match v.as_str() {
+                some(s) => s
+                none    => return ok(tool.err_out("argument 'body' must be a string"))
+            }
+        }
+        none => ""
+    }
+
+    let (host, _scheme) = match egress.extract_host_and_scheme(raw_url) {
+        ok(pair) => pair
+        err(e) => {
+            if let some(v) = tctx.vault {
+                let _ = v.prepare_outbound(
+                    raw_url,
+                    req_headers,
+                    req_body,
+                    tctx.bus,
+                    some(tctx.bot_id),
+                )
+            }
+            return ok(tool.err_out("invalid or disallowed URL: {e.message()}"))
+        }
+    }
+
+    if !tctx.allow_private_egress && is_blocked_ssrf_host(host) {
+        return ok(tool.err_out("blocked SSRF request to private/local host '{host}'"))
+    }
+
+    let (final_url, final_headers, final_body) = match tctx.vault {
+        some(v) => {
+            let prep = match v.prepare_outbound(
+                raw_url,
+                req_headers,
+                req_body,
+                tctx.bus,
+                some(tctx.bot_id),
+            ) {
+                ok(p)  => p
+                err(e) => return ok(tool.err_out(e.message()))
+            }
+            (prep.url, prep.headers, prep.body)
+        }
+        none => (raw_url, req_headers, req_body)
+    }
+
+    let resp = match http.request(method, final_url, final_headers, final_body) {
+        ok(r) => r
+        err(e) => {
+            let safe_err = scrub_with_vault(e.message(), tctx.vault)
+            return ok(tool.err_out("HTTP request failed: {safe_err}"))
+        }
+    }
+
+    let scrubbed_body = scrub_with_vault(resp.body, tctx.vault)
+    let display_body = if scrubbed_body.len() > MAX_HTTP_OUTPUT_BYTES {
+        let trunc = truncate_utf8_bytes(scrubbed_body, MAX_HTTP_OUTPUT_BYTES)
+        "{trunc}\n...[output truncated at {MAX_HTTP_OUTPUT_BYTES} bytes]"
+    } else {
+        scrubbed_body
+    }
+
+    let ct = scrub_with_vault(resp.headers.get("content-type") or "", tctx.vault)
+    let status_line = if ct.is_empty() {
+        "HTTP {resp.status}"
+    } else {
+        "HTTP {resp.status} ({ct})"
+    }
+    let formatted = if display_body.is_empty() {
+        status_line
+    } else {
+        "{status_line}\n\n{display_body}"
+    }
+
+    return ok(
+        tool.ToolOutput {
+            content: formatted,
+            is_error: false,
+            marks_tainted: true,
+        },
+    )
+}
+
+/// Returns the `ToolSpec` definition for `http_fetch`.
+pub fn http_fetch_spec() -> tool.ToolSpec {
+    return tool.ToolSpec {
+        def: provider.ToolDef {
+            name: "http_fetch",
+            description: "Fetches an HTTP(S) URL with SSRF protection, automatic surrogate-credential substitution for allowed hosts, response secret redaction, and untrusted-content tainting.",
+            input_schema: tool.object_schema(
+                {
+                    "method": tool.str_prop(
+                        "HTTP method: GET (default), HEAD, POST, PUT, PATCH, or DELETE",
+                    ),
+                    "url": tool.str_prop("Target HTTP(S) URL to fetch"),
+                    "headers": tool.obj_prop(
+                        "Optional HTTP request headers object (string values)",
+                    ),
+                    "body": tool.str_prop("Optional HTTP request body string"),
+                },
+                ["url"],
+            ),
+        },
+        risk_level: "external",
+    }
+}
+
+/// Returns `ToolSpec` definitions for HTTP egress tools (`http_fetch`).
+pub fn http_tool_specs() -> List[tool.ToolSpec] {
+    return [http_fetch_spec()]
+}
+
+/// Executes HTTP egress tools (`http_fetch`).
+pub fn execute_http_tool(
+    name: str,
+    args: json.Value,
+    ctx: tool.ToolContext,
+) -> Result[tool.ToolOutput] {
+    return match name {
+        "http_fetch" => http_fetch_impl(args, ctx)
+        _            => err("unknown http tool: {name}")
+    }
+}

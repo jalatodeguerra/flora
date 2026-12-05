@@ -3,6 +3,7 @@ import json
 import core.approvals
 import core.config
 import core.drafts
+import core.egress
 import core.events
 import core.types
 import storage.db
@@ -35,6 +36,7 @@ pub struct LoopContext {
     pub bus: events.EventBus
     pub gatekeeper: approvals.ApprovalGatekeeper
     pub drafts: drafts.DraftStore
+    pub vault: egress.SurrogateVault? = none
     pub extra_tool_executor: (fn(str, json.Value, tool.ToolContext) -> Result[
         tool.ToolOutput,
     ]?)? = none

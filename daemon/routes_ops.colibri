@@ -6,6 +6,7 @@ import path
 import str
 import toml
 import core.config
+import core.egress
 import core.events
 import core.json_util
 import daemon.context
@@ -368,6 +369,109 @@ fn handle_list_audit(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     return ok(ctx.json_ok(b.build()))
 }
 
+fn egress_summary_to_json(s: egress.EgressRuleSummary) -> json.Value {
+    let host_vals: List[json.Value] = []
+    for h in s.allowed_hosts {
+        host_vals.push(json.Value.str(h))
+    }
+    let b = json_util.obj()
+    b.set_str("name", s.name)
+    b.set_str("surrogate", s.surrogate)
+    b.set_list("allowed_hosts", host_vals)
+    b.set_bool("require_https", s.require_https)
+    return b.build()
+}
+
+fn handle_list_egress_credentials(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let items: List[json.Value] = []
+    for s in ctx.vault.list_summaries() {
+        items.push(egress_summary_to_json(s))
+    }
+    let b = json_util.obj()
+    b.set_list("credentials", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_register_egress_credential(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let name = match json_util.get_str(body, "name") {
+        some(n) => n
+        none    => return err(httpd.fail(400, "missing required string field 'name'"))
+    }
+    let secret = match json_util.get_str(body, "secret") {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'secret'"))
+    }
+    let raw_hosts = match json_util.get_list(body, "allowed_hosts") {
+        some(xs) => xs
+        none     => return err(httpd.fail(400, "missing required array field 'allowed_hosts'"))
+    }
+    let allowed_hosts: List[str] = []
+    for item in raw_hosts {
+        match item.as_str() {
+            some(h) => allowed_hosts.push(h)
+            none    => return err(httpd.fail(400, "field 'allowed_hosts' items must be strings"))
+        }
+    }
+    let require_https = match body.get("require_https") {
+        some(val) => if val.kind() == "null" {
+            true
+        } else {
+            match val.as_bool() {
+                some(b) => b
+                none    => return err(httpd.fail(400, "field 'require_https' must be a boolean"))
+            }
+        }
+        none => true
+    }
+
+    let surrogate = match ctx.vault.register(name, secret, allowed_hosts, require_https) {
+        ok(tok) => tok
+        err(e)  => return err(httpd.fail(400, e.message()))
+    }
+
+    let clean_name = name.trim()
+    let mut summary_opt: egress.EgressRuleSummary? = none
+    for s in ctx.vault.list_summaries() {
+        if s.name == clean_name {
+            summary_opt = some(s)
+            break
+        }
+    }
+    let summary = summary_opt or egress.EgressRuleSummary {
+        name: clean_name,
+        surrogate: surrogate,
+        allowed_hosts: allowed_hosts,
+        require_https: require_https,
+    }
+
+    let audit_hosts: List[json.Value] = []
+    for h in summary.allowed_hosts {
+        audit_hosts.push(json.Value.str(h))
+    }
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("name", summary.name)
+    audit_detail.set_list("allowed_hosts", audit_hosts)
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "egress_credential_registered",
+        "user",
+        audit_detail.to_stable_json(),
+    )?
+
+    return ok(ctx.json_created(egress_summary_to_json(summary)))
+}
+
 /// Registers all operational, catalog, rules, telemetry, audit, and SSE event routes on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/health", fn(req) => handle_health(ctx, req))
@@ -379,5 +483,7 @@ pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/providers", fn(req) => handle_list_providers(ctx, req))
     router.get("/v1/models", fn(req) => handle_list_models(ctx, req))
     router.post("/v1/models/refresh", fn(req) => handle_refresh_models(ctx, req))
+    router.get("/v1/egress/credentials", fn(req) => handle_list_egress_credentials(ctx, req))
+    router.post("/v1/egress/credentials", fn(req) => handle_register_egress_credential(ctx, req))
     router.get("/v1/events", fn(req) => handle_events_sse(ctx, req))
 }

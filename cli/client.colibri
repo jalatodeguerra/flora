@@ -1426,6 +1426,90 @@ impl FloraClient {
         }
         return json.parse(trimmed)
     }
+
+    // ---- Egress Vault & Chat Bridges (/v1) ----
+
+    /// `GET /v1/egress/credentials`
+    pub fn list_egress_credentials(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/egress/credentials")?
+        return ok(extract_list(doc, ["credentials", "items"]))
+    }
+
+    /// `POST /v1/egress/credentials`
+    pub fn add_egress_credential(
+        self,
+        name: str,
+        secret: str,
+        allowed_hosts: List[str],
+        require_https: bool = true,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("name", name.trim())
+        b.set_str("secret", secret)
+        let host_vals: List[json.Value] = []
+        for h in allowed_hosts {
+            let ht = h.trim()
+            if !ht.is_empty() {
+                host_vals.push(json.Value.str(ht))
+            }
+        }
+        b.set_list("allowed_hosts", host_vals)
+        b.set_bool("require_https", require_https)
+        return self.post_json("/v1/egress/credentials", some(b.build()))
+    }
+
+    /// `POST /v1/bridges/:platform` (`telegram` or `discord`) using either a bridge secret header
+    /// (`X-Telegram-Bot-Api-Secret-Token` / `X-Flora-Bridge-Secret`) or Bearer auth fallback.
+    pub fn send_bridge_webhook(
+        self,
+        platform: str,
+        payload: str,
+        secret: str? = none,
+    ) -> Result[json.Value] {
+        let plat = platform.trim().to_lower()
+        if plat != "telegram" && plat != "discord" {
+            return err(
+                error("unsupported bridge platform '{platform}' (expected telegram|discord)"),
+            )
+        }
+        let hdrs = Map[str, str]()
+        hdrs["accept"] = "application/json"
+        hdrs["content-type"] = "application/json"
+        match secret {
+            some(s) => {
+                let st = s.trim()
+                if !st.is_empty() {
+                    if plat == "telegram" {
+                        hdrs["x-telegram-bot-api-secret-token"] = st
+                    } else {
+                        hdrs["x-flora-bridge-secret"] = st
+                    }
+                } else if !self.token.is_empty() {
+                    hdrs["authorization"] = "Bearer {self.token}"
+                }
+            }
+            none => {
+                if !self.token.is_empty() {
+                    hdrs["authorization"] = "Bearer {self.token}"
+                }
+            }
+        }
+
+        let resp = http.request(
+            "POST",
+            self.full_url("/v1/bridges/{url.encode(plat)}"),
+            hdrs,
+            payload,
+        )?
+        if resp.status < 200 || resp.status >= 300 {
+            return err(error(extract_http_error(resp.status, resp.body)))
+        }
+        let trimmed = resp.body.trim()
+        if trimmed.is_empty() {
+            return ok(json.Value.map(Map[str, json.Value]()))
+        }
+        return json.parse(trimmed)
+    }
 }
 
 fn read_linux_cmdline() -> List[str] {

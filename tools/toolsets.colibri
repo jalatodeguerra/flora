@@ -2,6 +2,7 @@
 import json
 import providers.provider
 import tools.fs_tools
+import tools.http_tool
 import tools.memory_tools
 import tools.shell_tool
 import tools.tool
@@ -31,6 +32,7 @@ const CODING_TOOLS = [
     "glob",
     "grep",
     "run_shell",
+    "http_fetch",
     "memory_read",
     "memory_update",
     "recall_history",
@@ -44,6 +46,7 @@ const RESEARCH_TOOLS = [
     "list_dir",
     "glob",
     "grep",
+    "http_fetch",
     "memory_read",
     "memory_update",
     "recall_history",
@@ -415,9 +418,12 @@ pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
     return sort_tool_specs(all)
 }
 
-/// Returns built-in tool specifications, optionally including orchestrator tools.
+/// Returns all built-in tool specifications (including `http_fetch`), optionally including orchestrator tools.
 pub fn all_tool_specs(include_orchestrator: bool = true) -> List[tool.ToolSpec] {
     let all = all_builtin_tool_specs()
+    for s in http_tool.http_tool_specs() {
+        all.push(s)
+    }
     if include_orchestrator {
         for s in orchestrator_tool_specs() {
             all.push(s)
@@ -436,7 +442,8 @@ pub fn execute_builtin_tool(
         "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => {
             fs_tools.execute_fs_tool(name, args, ctx)
         }
-        "run_shell" => shell_tool.execute_shell_tool(name, args, ctx)
+        "run_shell"  => shell_tool.execute_shell_tool(name, args, ctx)
+        "http_fetch" => http_tool.execute_http_tool(name, args, ctx)
         "memory_read" | "memory_update" | "recall_history" | "skill_save" | "draft_create" | "request_handoff" => {
             memory_tools.execute_memory_tool(name, args, ctx)
         }

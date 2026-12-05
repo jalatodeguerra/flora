@@ -2,6 +2,8 @@
 import json
 import core.approvals
 import core.drafts
+import core.egress
+import core.events
 import core.json_util
 import providers.provider
 import storage.db
@@ -18,6 +20,9 @@ pub struct ToolContext {
     pub db: db.FloraDb
     pub drafts: drafts.DraftStore
     pub rules: approvals.PolicyRules
+    pub vault: egress.SurrogateVault? = none
+    pub bus: events.EventBus? = none
+    pub allow_private_egress: bool = false
 }
 
 /// Normalized output returned by executing a tool.

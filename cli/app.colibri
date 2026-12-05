@@ -42,6 +42,7 @@ fn known_bool_flags() -> Set[str] {
         "remove",
         "quiet",
         "no-auto-daemon",
+        "allow-http",
     ] {
         s.add(k)
     }
@@ -89,6 +90,8 @@ fn known_value_opts() -> Set[str] {
         "mode",
         "prompt",
         "secret",
+        "secret-env",
+        "hosts",
     ] {
         s.add(k)
     }
@@ -311,6 +314,10 @@ Routines & Webhooks:
   hook add <name> [--bot B|--room R] [--secret S] [--mode M] --prompt <p>
   hook delete <name>                                   Delete a webhook trigger
 
+Egress Vault:
+  egress list                                          List surrogate egress credentials (no secrets)
+  egress add <name> (--secret S|--secret-env E) --hosts <h1,h2> [--allow-http]
+
 Remotes:
   remote add <name> <url> [--token T] [--token-env E]  Save a remote florad profile
   remote use <name>                                    Switch active remote profile
@@ -335,6 +342,19 @@ Options:
   --token <token>  Explicit bearer token (required with --remote unless FLORA_API_TOKEN is set)
   --remote         Enable remote bind mode
   --home <dir>     Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn egress_help_text() -> str {
+    return """Usage:
+  flora egress list [--home <dir>]
+  flora egress add <name> (--secret <val> | --secret-env <ENV_VAR>) --hosts <h1,h2> [--allow-http] [--home <dir>]
+
+Options:
+  --secret <val>        Raw credential secret (stored in vault, never printed)
+  --secret-env <VAR>    Read credential secret from environment variable VAR
+  --hosts <h1,h2>       Comma-separated allowlisted hostnames (e.g. api.github.com,*.example.com)
+  --allow-http          Allow plain HTTP in addition to HTTPS (default: HTTPS required)
+  --home <dir>          Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
 }
 
 fn cmd_init(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
@@ -2194,6 +2214,141 @@ fn cmd_hook(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn cmd_egress(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(egress_help_text())
+        return ok(())
+    }
+
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora egress list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let creds = c.list_egress_credentials()?
+            if creds.is_empty() {
+                emit("No egress credentials configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for cr in creds {
+                let name = json_util.get_str(cr, "name") or ""
+                let surrogate = json_util.get_str(cr, "surrogate") or ""
+                let hosts: List[str] = []
+                if let some(hlist) = json_util.get_list(cr, "allowed_hosts") {
+                    for h in hlist {
+                        if let some(hs) = h.as_str() {
+                            let ht = hs.trim()
+                            if !ht.is_empty() {
+                                hosts.push(ht)
+                            }
+                        }
+                    }
+                }
+                let hosts_str = if hosts.is_empty() { "-" } else { hosts.join(", ") }
+                let req_https = match json_util.get_bool(cr, "require_https") {
+                    some(b) => b
+                    none    => true
+                }
+                let https_str = if req_https { "yes" } else { "no" }
+                rows.push([name, surrogate, hosts_str, https_str])
+            }
+            emit(format.render_table(["NAME", "SURROGATE", "ALLOWED HOSTS", "HTTPS"], rows))
+            return ok(())
+        }
+        "add" => {
+            validate_options(parsed, ["allow-http"], ["secret", "secret-env", "hosts"])?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora egress add <name> (--secret <val> | --secret-env <ENV_VAR>) --hosts <h1,h2> [--allow-http]",
+                    ),
+                )
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("credential name must not be empty"))
+            }
+
+            let secret_opt = parsed.get_opt("secret")
+            let secret_env_opt = parsed.get_opt("secret-env")
+            if secret_opt.is_some() && secret_env_opt.is_some() {
+                return err(error("specify either --secret or --secret-env, not both"))
+            }
+
+            let secret_val = match secret_opt {
+                some(s) => {
+                    if s.trim().is_empty() {
+                        return err(error("--secret must not be empty"))
+                    }
+                    s
+                }
+                none => match secret_env_opt {
+                    some(env_name) => {
+                        let clean_env = env_name.trim()
+                        if clean_env.is_empty() {
+                            return err(error("--secret-env must not be empty"))
+                        }
+                        match os.env(clean_env) {
+                            some(v) => {
+                                if v.trim().is_empty() {
+                                    return err(
+                                        error("environment variable '{clean_env}' is empty"),
+                                    )
+                                }
+                                v
+                            }
+                            none => return err(
+                                error("environment variable '{clean_env}' is not set"),
+                            )
+                        }
+                    }
+                    none => return err(
+                        error("either --secret <val> or --secret-env <ENV_VAR> is required"),
+                    )
+                }
+            }
+
+            let raw_hosts = match parsed.get_opt("hosts") {
+                some(h) => h
+                none    => return err(error("--hosts <h1,h2> is required"))
+            }
+            let hosts: List[str] = []
+            for part in raw_hosts.split(",") {
+                let pt = part.trim()
+                if !pt.is_empty() {
+                    hosts.push(pt)
+                }
+            }
+            if hosts.is_empty() {
+                return err(error("--hosts must contain at least one non-empty host"))
+            }
+
+            let require_https = !parsed.has_flag("allow-http")
+            let c = client.FloraClient.from_home(home)?
+            let res = c.add_egress_credential(name, secret_val, hosts, require_https)?
+            let cred = res.get("credential") or res
+            let surrogate = json_util.get_str(cred, "surrogate")
+                or (json_util.get_str(res, "surrogate") or "")
+            let https_label = if require_https { "https-only" } else { "http+https" }
+            emit(
+                format.green(
+                    "Added egress credential '{name}' (surrogate={surrogate}, hosts={hosts.join(",")}, {https_label})",
+                ),
+            )
+            return ok(())
+        }
+        _ => return err(error("unknown egress subcommand '{sub}' (expected list | add)"))
+    }
+}
+
 /// Runs the Flora CLI for `argv`, emitting lines via `emit`.
 pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     let parsed = parse_argv(argv)?
@@ -2213,7 +2368,7 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         emit(top_help_text())
         return ok(())
     }
-    if parsed.has_help() && cmd != "daemon" {
+    if parsed.has_help() && cmd != "daemon" && cmd != "egress" {
         emit(top_help_text())
         return ok(())
     }
@@ -2232,6 +2387,7 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "blackboard" => cmd_blackboard(parsed, emit)
         "routine"    => cmd_routine(parsed, emit)
         "hook"       => cmd_hook(parsed, emit)
+        "egress"     => cmd_egress(parsed, emit)
         "approvals"  => cmd_approvals(parsed, emit)
         "approve"    => cmd_approve(parsed, emit)
         "deny"       => cmd_deny(parsed, emit)

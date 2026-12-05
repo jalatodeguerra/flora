@@ -1,12 +1,17 @@
 /// Daemon routes for scheduled/webhook routines (`/v1/routines`) and HMAC-verified
 /// webhook triggers (`POST /v1/hooks/:name`), plus routine execution dispatch.
 import datetime
+import fs
 import hash
 import hex
 import httpd
 import json
+import os
+import path
 import rand
 import str
+import toml
+import bridges.chat_bridge
 import core.config
 import core.hmac
 import core.json_util
@@ -15,6 +20,7 @@ import core.types
 import daemon.context
 import harness.harness
 import harness.native_loop
+import orchestrator.standup
 import storage.db
 
 /// Serializes a `RoutineRecord` to JSON while NEVER exposing `hook_secret_hash` or raw secrets.
@@ -841,7 +847,490 @@ fn handle_post_hook(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
     return ok(context.json_response(202, out.build()))
 }
 
-/// Registers `/v1/routines` CRUD routes and `POST /v1/hooks/:name` on `router`.
+struct BridgeConfig {
+    telegram_secret: str? = none
+    discord_secret: str? = none
+    routes: List[chat_bridge.BridgeRoute] = []
+}
+
+fn load_bridge_config(home: str) -> Result[BridgeConfig] {
+    let mut tg_secret: str? = none
+    let mut dc_secret: str? = none
+    let routes: List[chat_bridge.BridgeRoute] = []
+
+    let cfg_path = path.join(home, "bridges.toml")
+    if fs.is_file(cfg_path) {
+        let raw = fs.read(cfg_path)?
+        let root = toml.parse(raw)?
+
+        if let some(s) = json_util.get_str(root, "telegram_secret") {
+            let t = s.trim()
+            if !t.is_empty() {
+                tg_secret = some(t)
+            }
+        }
+        if let some(s) = json_util.get_str(root, "discord_secret") {
+            let t = s.trim()
+            if !t.is_empty() {
+                dc_secret = some(t)
+            }
+        }
+
+        if let some(items) = json_util.get_list(root, "routes") {
+            for item in items {
+                let plat = (json_util.get_str(item, "platform") or "").trim()
+                let chan = match json_util.get_str(item, "channel_id") {
+                    some(s) => s.trim()
+                    none => match json_util.get_int(item, "channel_id") {
+                        some(n) => n.to_str()
+                        none    => ""
+                    }
+                }
+                let tkind = (json_util.get_str(item, "target_kind") or "room").trim()
+                let tref = (json_util.get_str(item, "target_ref") or "").trim()
+                if !plat.is_empty() && !chan.is_empty() && !tref.is_empty() {
+                    routes.push(
+                        chat_bridge.BridgeRoute {
+                            platform: plat,
+                            channel_id: chan,
+                            target_kind: tkind,
+                            target_ref: tref,
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if tg_secret.is_none() {
+        if let some(env_tg) = os.env("FLORA_TELEGRAM_BRIDGE_SECRET") {
+            let t = env_tg.trim()
+            if !t.is_empty() {
+                tg_secret = some(t)
+            }
+        }
+    }
+    if dc_secret.is_none() {
+        if let some(env_dc) = os.env("FLORA_DISCORD_BRIDGE_SECRET") {
+            let t = env_dc.trim()
+            if !t.is_empty() {
+                dc_secret = some(t)
+            }
+        }
+    }
+
+    return ok(
+        BridgeConfig {
+            telegram_secret: tg_secret,
+            discord_secret: dc_secret,
+            routes: routes,
+        },
+    )
+}
+
+fn chunks_to_json_list(chunks: List[str]) -> List[json.Value] {
+    let out: List[json.Value] = []
+    for c in chunks {
+        out.push(json.Value.str(c))
+    }
+    return out
+}
+
+fn record_bridge_audit(
+    ctx: context.DaemonContext,
+    bot_id: str?,
+    thread_id: str?,
+    room_id: str?,
+    platform: str,
+    msg: chat_bridge.InboundBridgeMessage,
+    action: chat_bridge.BridgeAction,
+) -> Result[()] {
+    let detail = json_util.obj()
+    detail.set_str("platform", platform)
+    detail.set_str("channel_id", msg.channel_id)
+    detail.set_str("action", action.kind)
+    detail.set_str("user_id", msg.user_id)
+    detail.set_str("username", msg.username)
+    if !action.target_ref.is_empty() {
+        detail.set_str("target_ref", action.target_ref)
+    }
+    let actor = if msg.username.trim().is_empty() {
+        "{platform}:{msg.user_id}"
+    } else {
+        "{platform}:{msg.username.trim()}"
+    }
+    return ctx.db.insert_audit_log(
+        bot_id,
+        thread_id,
+        room_id,
+        "bridge_inbound",
+        actor,
+        detail.to_stable_json(),
+    )
+}
+
+fn resolve_coordinator_bot(ctx: context.DaemonContext) -> Result[db.BotRecord] {
+    let cfg_name = ctx.config.coordinator_bot.trim()
+    if !cfg_name.is_empty() {
+        if let some(b) = ctx.db.get_bot_by_name(cfg_name)? {
+            return ok(b)
+        }
+    }
+    if let some(b) = ctx.db.get_bot_by_name("chief")? {
+        return ok(b)
+    }
+    return err(httpd.fail(404, "coordinator bot not found"))
+}
+
+fn dispatch_bridge_action(
+    ctx: context.DaemonContext,
+    platform: str,
+    msg: chat_bridge.InboundBridgeMessage,
+    action: chat_bridge.BridgeAction,
+) -> Result[httpd.Response] {
+    if action.kind == "ignore" {
+        record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+        let chunks = if action.content.trim().is_empty() {
+            []
+        } else {
+            chat_bridge.chunk_outbound_text(platform, action.content)
+        }
+        let out = json_util.obj()
+        out.set_bool("handled", false)
+        out.set_str("action", "ignore")
+        if !action.content.trim().is_empty() {
+            out.set_str("reason", action.content)
+        }
+        out.set_list("chunks", chunks_to_json_list(chunks))
+        return ok(ctx.json_ok(out.build()))
+    }
+
+    if action.kind == "approve" {
+        let aid = action.action_id or ""
+        let actor = "{platform}:{msg.username}"
+        let mut handled = true
+        let mut approved_ok = true
+        let mut err_opt: str? = none
+        let mut reply_text = "Approved {aid} (scope: {action.scope})."
+        if let err(e) = ctx.gatekeeper.resolve(aid, true, action.scope, none, actor) {
+            handled = false
+            approved_ok = false
+            err_opt = some(e.message())
+            reply_text = "Approval failed for {aid}: {e.message()}"
+        }
+        record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+        let chunks = chat_bridge.chunk_outbound_text(platform, reply_text)
+        let out = json_util.obj()
+        out.set_bool("handled", handled)
+        out.set_str("action", "approve")
+        out.set_str("approval_id", aid)
+        out.set_str("scope", action.scope)
+        out.set_bool("approved", approved_ok)
+        out.set_str_opt("error", err_opt)
+        out.set_list("chunks", chunks_to_json_list(chunks))
+        return ok(ctx.json_ok(out.build()))
+    }
+
+    if action.kind == "deny" {
+        let aid = action.action_id or ""
+        let actor = "{platform}:{msg.username}"
+        let mut handled = true
+        let mut denied_ok = true
+        let mut err_opt: str? = none
+        let mut reply_text = "Denied {aid}."
+        if let err(e) = ctx.gatekeeper.resolve(aid, false, "once", none, actor) {
+            handled = false
+            denied_ok = false
+            err_opt = some(e.message())
+            reply_text = "Denial failed for {aid}: {e.message()}"
+        }
+        record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+        let chunks = chat_bridge.chunk_outbound_text(platform, reply_text)
+        let out = json_util.obj()
+        out.set_bool("handled", handled)
+        out.set_str("action", "deny")
+        out.set_str("approval_id", aid)
+        out.set_bool("approved", false)
+        out.set_bool("denied", denied_ok)
+        out.set_str_opt("error", err_opt)
+        out.set_list("chunks", chunks_to_json_list(chunks))
+        return ok(ctx.json_ok(out.build()))
+    }
+
+    if action.kind == "resume" {
+        let tid = action.target_ref.trim()
+        let thr_opt = ctx.db.get_thread(tid)?
+        let thr = match thr_opt {
+            some(t) => t
+            none => {
+                record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+                let chunks = chat_bridge.chunk_outbound_text(
+                    platform,
+                    "Thread not found: {tid}",
+                )
+                let out = json_util.obj()
+                out.set_bool("handled", false)
+                out.set_str("action", "resume")
+                out.set_str("thread_id", tid)
+                out.set_str("error", "thread not found: {tid}")
+                out.set_list("chunks", chunks_to_json_list(chunks))
+                return ok(ctx.json_ok(out.build()))
+            }
+        }
+
+        let _ = ctx.db.update_thread_status(tid, "idle", none)?
+        let note = action.content.trim()
+        if !note.is_empty() {
+            let _ = ctx.db.append_message(
+                db.MessageRecord {
+                    thread_id: some(tid),
+                    room_id: thr.room_id,
+                    sender_type: "user",
+                    role: "user",
+                    content: "[{platform}:{msg.username}] /resume: {note}",
+                },
+            )?
+        }
+
+        let ev_p = json_util.obj()
+        ev_p.set_str("thread_id", tid)
+        ev_p.set_str("platform", platform)
+        ev_p.set_str("channel_id", msg.channel_id)
+        ev_p.set_str("user_id", msg.user_id)
+        ev_p.set_str("username", msg.username)
+        if !note.is_empty() {
+            ev_p.set_str("note", note)
+        }
+        let _ = ctx.bus.publish(
+            "handoff_resumed",
+            thr.bot_id,
+            some(tid),
+            thr.room_id,
+            ev_p.to_stable_json(),
+        )
+        record_bridge_audit(ctx, thr.bot_id, some(tid), thr.room_id, platform, msg, action)?
+
+        let ack = if note.is_empty() {
+            "Resumed thread {tid}."
+        } else {
+            "Resumed thread {tid} with note: {note}"
+        }
+        let chunks = chat_bridge.chunk_outbound_text(platform, ack)
+        let out = json_util.obj()
+        out.set_bool("handled", true)
+        out.set_str("action", "resume")
+        out.set_str("thread_id", tid)
+        out.set_str("status", "idle")
+        out.set_list("chunks", chunks_to_json_list(chunks))
+        return ok(ctx.json_ok(out.build()))
+    }
+
+    if action.kind == "standup" {
+        let grp_opt: str? = if action.target_ref.trim().is_empty() {
+            none
+        } else {
+            some(action.target_ref.trim())
+        }
+        match standup.generate_standup(ctx.db, grp_opt) {
+            ok(rep) => {
+                record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+                let chunks = chat_bridge.chunk_outbound_text(platform, rep.markdown)
+                let out = json_util.obj()
+                out.set_bool("handled", true)
+                out.set_str("action", "standup")
+                out.set_str_opt("group_name", rep.group_name)
+                out.set_list("chunks", chunks_to_json_list(chunks))
+                return ok(ctx.json_ok(out.build()))
+            }
+            err(e) => {
+                record_bridge_audit(ctx, none, none, none, platform, msg, action)?
+                let chunks = chat_bridge.chunk_outbound_text(
+                    platform,
+                    "Standup failed: {e.message()}",
+                )
+                let out = json_util.obj()
+                out.set_bool("handled", false)
+                out.set_str("action", "standup")
+                out.set_str("error", e.message())
+                out.set_list("chunks", chunks_to_json_list(chunks))
+                return ok(ctx.json_ok(out.build()))
+            }
+        }
+    }
+
+    if action.kind == "send_room" {
+        let room_id = resolve_room_id(ctx, action.target_ref)?
+        let post_res = ctx.orchestrator.rooms.post_message(
+            room_id,
+            "user",
+            none,
+            none,
+            action.content,
+            0,
+            true,
+        )?
+        record_bridge_audit(ctx, none, none, some(room_id), platform, msg, action)?
+        let ack = if let some(pr) = post_res.paused_reason {
+            "Posted to room {room_id} (paused: {pr})."
+        } else {
+            "Posted to room {room_id}."
+        }
+        let chunks = chat_bridge.chunk_outbound_text(platform, ack)
+        let out = json_util.obj()
+        out.set_bool("handled", true)
+        out.set_str("action", "send_room")
+        out.set_str("room_id", room_id)
+        out.set_str("message_id", post_res.message.id)
+        out.set_int("wakeups", post_res.wakeups.len())
+        out.set_list("chunks", chunks_to_json_list(chunks))
+        return ok(ctx.json_ok(out.build()))
+    }
+
+    // Default / "send_coordinator": route to coordinator bot bridge thread.
+    let coord = resolve_coordinator_bot(ctx)?
+    let bridge_title = "bridge:{platform}:{msg.channel_id}"
+    let threads = ctx.db.list_bot_threads(coord.id)?
+    let mut existing_thr: db.ThreadRecord? = none
+    for t in threads {
+        if t.room_id.is_none() && t.title == bridge_title {
+            existing_thr = some(t)
+            break
+        }
+    }
+    let thread = match existing_thr {
+        some(t) => t
+        none => ctx.db.create_thread(
+            db.ThreadRecord {
+                bot_id: some(coord.id),
+                title: bridge_title,
+            },
+        )?
+    }
+
+    let stored_msg = ctx.db.append_message(
+        db.MessageRecord {
+            thread_id: some(thread.id),
+            sender_type: "user",
+            role: "user",
+            content: action.content,
+        },
+    )?
+
+    let ev_p = json_util.obj()
+    ev_p.set_str("platform", platform)
+    ev_p.set_str("channel_id", msg.channel_id)
+    ev_p.set_str("user_id", msg.user_id)
+    ev_p.set_str("username", msg.username)
+    ev_p.set_str("thread_id", thread.id)
+    ev_p.set_str("message_id", stored_msg.id)
+    ev_p.set_str("content", action.content)
+    let _ = ctx.bus.publish(
+        "bridge_message_received",
+        some(coord.id),
+        some(thread.id),
+        none,
+        ev_p.to_stable_json(),
+    )
+    record_bridge_audit(ctx, some(coord.id), some(thread.id), none, platform, msg, action)?
+
+    let ack = "Routed to {coord.name} (thread {thread.id})."
+    let chunks = chat_bridge.chunk_outbound_text(platform, ack)
+    let out = json_util.obj()
+    out.set_bool("handled", true)
+    out.set_str("action", "send_coordinator")
+    out.set_str("bot_id", coord.id)
+    out.set_str("thread_id", thread.id)
+    out.set_str("message_id", stored_msg.id)
+    out.set_list("chunks", chunks_to_json_list(chunks))
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_post_telegram_bridge(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    let bcfg = load_bridge_config(ctx.home)?
+    match bcfg.telegram_secret {
+        some(expected) => {
+            if !chat_bridge.verify_telegram_secret(
+                req.header("x-telegram-bot-api-secret-token"),
+                expected,
+            ) {
+                return err(
+                    httpd.fail(401, "unauthorized: invalid or missing Telegram bridge secret"),
+                )
+            }
+        }
+        none => ctx.require_auth(req)?
+    }
+
+    let raw_body = req.text()?
+    if raw_body.trim().is_empty() {
+        return err(httpd.fail(400, "request body must not be empty"))
+    }
+    let parsed_opt = match chat_bridge.parse_telegram_update(raw_body) {
+        ok(v)  => v
+        err(e) => return err(httpd.fail(400, "invalid Telegram update: {e.message()}"))
+    }
+    let msg = match parsed_opt {
+        some(m) => m
+        none => {
+            let out = json_util.obj()
+            out.set_bool("handled", false)
+            out.set_str("action", "ignore")
+            out.set_list("chunks", [])
+            return ok(ctx.json_ok(out.build()))
+        }
+    }
+
+    let action = chat_bridge.route_inbound(msg, bcfg.routes)
+    return dispatch_bridge_action(ctx, "telegram", msg, action)
+}
+
+fn handle_post_discord_bridge(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    let bcfg = load_bridge_config(ctx.home)?
+    match bcfg.discord_secret {
+        some(expected) => {
+            let provided = match req.header("x-flora-bridge-secret") {
+                some(v) => v
+                none => return err(
+                    httpd.fail(401, "unauthorized: missing Discord bridge secret"),
+                )
+            }
+            if !hmac.constant_time_eq(provided, expected) {
+                return err(httpd.fail(401, "unauthorized: invalid Discord bridge secret"))
+            }
+        }
+        none => ctx.require_auth(req)?
+    }
+
+    let raw_body = req.text()?
+    if raw_body.trim().is_empty() {
+        return err(httpd.fail(400, "request body must not be empty"))
+    }
+    let parsed_opt = match chat_bridge.parse_discord_event(raw_body) {
+        ok(v)  => v
+        err(e) => return err(httpd.fail(400, "invalid Discord event: {e.message()}"))
+    }
+    let msg = match parsed_opt {
+        some(m) => m
+        none => {
+            let out = json_util.obj()
+            out.set_bool("handled", false)
+            out.set_str("action", "ignore")
+            out.set_list("chunks", [])
+            return ok(ctx.json_ok(out.build()))
+        }
+    }
+
+    let action = chat_bridge.route_inbound(msg, bcfg.routes)
+    return dispatch_bridge_action(ctx, "discord", msg, action)
+}
+
+/// Registers `/v1/routines` CRUD routes, `POST /v1/hooks/:name`, and live Telegram/Discord bridge webhooks on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/routines", fn(req) => handle_list_routines(ctx, req))
     router.post("/v1/routines", fn(req) => handle_create_routine(ctx, req))
@@ -849,4 +1338,6 @@ pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.patch("/v1/routines/:id", fn(req) => handle_update_routine(ctx, req))
     router.delete("/v1/routines/:id", fn(req) => handle_delete_routine(ctx, req))
     router.post("/v1/hooks/:name", fn(req) => handle_post_hook(ctx, req))
+    router.post("/v1/bridges/telegram", fn(req) => handle_post_telegram_bridge(ctx, req))
+    router.post("/v1/bridges/discord", fn(req) => handle_post_discord_bridge(ctx, req))
 }

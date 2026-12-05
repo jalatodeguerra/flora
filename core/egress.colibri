@@ -15,6 +15,14 @@ pub struct EgressRule {
     pub require_https: bool = true
 }
 
+/// Safe metadata summary of a registered egress rule (never exposes raw secret).
+pub struct EgressRuleSummary {
+    pub name: str
+    pub surrogate: str
+    pub allowed_hosts: List[str]
+    pub require_https: bool
+}
+
 /// Outbound request after surrogate-to-secret substitution.
 pub struct PreparedRequest {
     pub url: str
@@ -251,6 +259,24 @@ impl SurrogateVault {
         let names = self.by_name.keys()
         names.sort()
         return names
+    }
+
+    /// Lists safe rule summaries sorted by `name` (never exposes raw secrets).
+    pub fn list_summaries(self) -> List[EgressRuleSummary] {
+        let out: List[EgressRuleSummary] = []
+        for name in self.list_rule_names() {
+            if let some(rule) = self.by_name.get(name) {
+                out.push(
+                    EgressRuleSummary {
+                        name: rule.name,
+                        surrogate: rule.surrogate,
+                        allowed_hosts: rule.allowed_hosts.clone(),
+                        require_https: rule.require_https,
+                    },
+                )
+            }
+        }
+        return out
     }
 
     /// Scans `headers` values and `body` for surrogate tokens, enforces HTTPS & host allowlists,

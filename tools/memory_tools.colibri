@@ -1,9 +1,12 @@
 /// Memory, skill distillation, FTS5 recall, Draft-First staging, and human handoff tools.
 import fs
 import json
+import os
 import path
+import toml
 import core.json_util
 import core.memory
+import core.memory_provider
 import core.redaction
 import providers.provider
 import tools.tool
@@ -44,6 +47,81 @@ fn run_memory_read(_args: json.Value, ctx: tool.ToolContext) -> Result[tool.Tool
     return ok(tool.ok_out(scrubbed.text))
 }
 
+fn load_memory_provider_config(home: str) -> Result[memory_provider.MemoryProviderConfig] {
+    let mut kind = "local_fts"
+    let mut base_url = ""
+    let mut api_key: str? = none
+    let mut timeout_secs = 10.0
+
+    let cfg_path = path.join(home, "memory_provider.toml")
+    if fs.is_file(cfg_path) {
+        let raw = fs.read(cfg_path)?
+        let root = toml.parse(raw)?
+        if let some(k) = json_util.get_str(root, "kind") {
+            let kt = k.trim().to_lower()
+            if !kt.is_empty() {
+                kind = kt
+            }
+        }
+        if let some(u) = json_util.get_str(root, "base_url") {
+            base_url = u.trim()
+        }
+        if let some(ak) = json_util.get_str(root, "api_key") {
+            let akt = ak.trim()
+            if !akt.is_empty() {
+                api_key = some(akt)
+            }
+        }
+        if let some(ts) = json_util.get_float(root, "timeout_secs") {
+            if ts > 0.0 {
+                timeout_secs = ts
+            }
+        } else if let some(ti) = json_util.get_int(root, "timeout_secs") {
+            if ti > 0 {
+                timeout_secs = float(ti)
+            }
+        }
+    }
+
+    if base_url.is_empty() {
+        if let some(env_url) = os.env("FLORA_MEMORY_PROVIDER_URL") {
+            let ut = env_url.trim()
+            if !ut.is_empty() {
+                base_url = ut
+                if kind == "local_fts" {
+                    kind = "http"
+                }
+            }
+        }
+    }
+    if api_key.is_none() {
+        if let some(env_key) = os.env("FLORA_MEMORY_PROVIDER_KEY") {
+            let kt = env_key.trim()
+            if !kt.is_empty() {
+                api_key = some(kt)
+            }
+        }
+    }
+
+    return ok(
+        memory_provider.MemoryProviderConfig {
+            kind: kind,
+            base_url: base_url,
+            api_key: api_key,
+            timeout_secs: timeout_secs,
+        },
+    )
+}
+
+fn build_composite_provider(
+    ctx: tool.ToolContext,
+) -> Result[memory_provider.CompositeMemoryProvider] {
+    let cfg = load_memory_provider_config(ctx.home)?
+    // Pass empty bot_profile_dir so LocalFtsMemoryProvider.store indexes SQLite FTS5
+    // without double-writing MEMORY.md (handled directly by run_memory_update).
+    return memory_provider.CompositeMemoryProvider.from_config(ctx.db, "", cfg)
+}
+
 fn run_memory_update(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
     let content = match json_util.get_str(args, "content") {
         some(c) => c
@@ -52,8 +130,9 @@ fn run_memory_update(args: json.Value, ctx: tool.ToolContext) -> Result[tool.Too
     if content.trim().is_empty() {
         return ok(tool.err_out("content must not be empty"))
     }
+    let title = (json_util.get_str(args, "title") or "").trim()
 
-    let scan = redaction.scan_memory_write(content)
+    let scan = redaction.scan_memory_write("{title}\n{content}")
     if !scan.safe {
         let reason = scan.reason or "suspicious content detected"
         return ok(tool.err_out("Memory write rejected by security scan: {reason}"))
@@ -79,7 +158,16 @@ fn run_memory_update(args: json.Value, ctx: tool.ToolContext) -> Result[tool.Too
     }
 
     memory.write_bot_memory(ctx.profile_dir, updated)?
-    return ok(tool.ok_out("Updated MEMORY.md ({mode}, {updated.len()} chars)"))
+
+    let mut index_note = ""
+    if let ok(comp) = build_composite_provider(ctx) {
+        match comp.store(ctx.bot_id, none, title, scrubbed.text) {
+            ok(chunk_id) => index_note = ", chunk={chunk_id}"
+            err(e)       => index_note = ", fts_sync_skipped={e.message()}"
+        }
+    }
+
+    return ok(tool.ok_out("Updated MEMORY.md ({mode}, {updated.len()} chars{index_note})"))
 }
 
 fn run_recall_history(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput] {
@@ -92,7 +180,18 @@ fn run_recall_history(args: json.Value, ctx: tool.ToolContext) -> Result[tool.To
     }
     let limit = json_util.get_int(args, "limit") or 10
 
-    let hits = match ctx.db.recall_messages(ctx.bot_id, query, limit) {
+    let comp = match build_composite_provider(ctx) {
+        ok(p)  => p
+        err(e) => return ok(tool.err_out("recall provider init failed: {e.message()}"))
+    }
+
+    let hits = match comp.search(
+        memory_provider.MemoryQuery {
+            bot_id: ctx.bot_id,
+            query: query,
+            limit: limit,
+        },
+    ) {
         ok(h)  => h
         err(e) => return ok(tool.err_out("recall query failed: {e.message()}"))
     }
@@ -103,9 +202,21 @@ fn run_recall_history(args: json.Value, ctx: tool.ToolContext) -> Result[tool.To
 
     let lines: List[str] = []
     for h in hits {
-        let scrubbed = redaction.scrub_text(h.message.content)
-        let ts = if h.message.created_at.is_empty() { "unknown" } else { h.message.created_at }
-        lines.push("[{ts}] ({h.message.role}) {scrubbed.text}")
+        let scrubbed = redaction.scrub_text(h.snippet)
+        let meta = match json.parse(h.metadata_json) {
+            ok(v)  => v
+            err(_) => json.Value.map(Map[str, json.Value]())
+        }
+        let ts = match json_util.get_str(meta, "created_at") {
+            some(s) => if s.trim().is_empty() { "unknown" } else { s }
+            none    => "unknown"
+        }
+        let label = if h.source == "local_fts_messages" {
+            json_util.get_str(meta, "role") or "message"
+        } else {
+            h.source
+        }
+        lines.push("[{ts}] ({label}) {scrubbed.text}")
     }
     return ok(tool.ok_out(lines.join("\n")))
 }
@@ -308,12 +419,12 @@ pub fn execute_memory_tool(
     ctx: tool.ToolContext,
 ) -> Result[tool.ToolOutput] {
     return match name {
-        "memory_read"     => run_memory_read(args, ctx)
-        "memory_update"   => run_memory_update(args, ctx)
-        "recall_history"  => run_recall_history(args, ctx)
-        "skill_save"      => run_skill_save(args, ctx)
-        "draft_create"    => run_draft_create(args, ctx)
-        "request_handoff" => run_request_handoff(args, ctx)
-        _                 => err("unknown memory tool: {name}")
+        "memory_read"                      => run_memory_read(args, ctx)
+        "memory_update" | "memory_save"    => run_memory_update(args, ctx)
+        "recall_history" | "memory_recall" => run_recall_history(args, ctx)
+        "skill_save"                       => run_skill_save(args, ctx)
+        "draft_create"                     => run_draft_create(args, ctx)
+        "request_handoff"                  => run_request_handoff(args, ctx)
+        _                                  => err("unknown memory tool: {name}")
     }
 }

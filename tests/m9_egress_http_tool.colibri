@@ -1,0 +1,635 @@
+/// Milestone 9 / Wave 3A tests: SSRF-guarded `http_fetch` tool, live SurrogateVault
+/// substitution & scrubbing, `native_loop` method-aware approval gating, and
+/// `/v1/egress/credentials` daemon API.
+import fs
+import httpd
+import http
+import json
+import path
+import core.approvals
+import core.config
+import core.drafts
+import core.egress
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.harness
+import harness.native_loop
+import storage.db
+import tools.http_tool
+import tools.tool
+import tools.toolsets
+
+fn run_http_server(srv: httpd.Server, router: httpd.Router) {
+    let _ = srv.serve(router.handler())
+}
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+fn make_tool_ctx(
+    tmp: str,
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    vault: egress.SurrogateVault?,
+    allow_private_egress: bool,
+) -> tool.ToolContext {
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let pdir = memory.ensure_bot_profile(tmp, "fetcher", "researcher", false).expect("profile")
+    let ws = path.join(pdir, "workspace")
+    fs.create_dir(ws).expect("mkdir ws")
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+    return tool.ToolContext {
+        home: tmp,
+        bot_id: "bot_fetch",
+        bot_name: "fetcher",
+        profile_dir: pdir,
+        workspace_dir: ws,
+        thread_id: "thr_fetch",
+        db: fdb,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        rules: rules,
+        vault: vault,
+        bus: some(bus),
+        allow_private_egress: allow_private_egress,
+    }
+}
+
+// ============================================================================
+// Test 1: SSRF Guard Blocks Localhost, Metadata, RFC1918, CGNAT, IPv6, Spoofing
+// ============================================================================
+
+test "M9 1: http_fetch SSRF guard blocks localhost, metadata, RFC1918, CGNAT, IPv6, and userinfo spoofing" {
+    let tmp = fs.make_temp_dir("flora_m9_ssrf_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open_memory().expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 16)
+    let tctx = make_tool_ctx(tmp, fdb, bus, none, false)
+
+    // Unit checks on is_blocked_ssrf_host
+    assert(!http_tool.is_blocked_ssrf_host("api.github.com"))
+    assert(!http_tool.is_blocked_ssrf_host("8.8.8.8"))
+    assert(!http_tool.is_blocked_ssrf_host("172.32.0.1"))
+    assert(!http_tool.is_blocked_ssrf_host("100.128.0.1"))
+    assert(!http_tool.is_blocked_ssrf_host("2606:4700:4700::1111"))
+
+    assert(http_tool.is_blocked_ssrf_host("localhost"))
+    assert(http_tool.is_blocked_ssrf_host("sub.localhost"))
+    assert(http_tool.is_blocked_ssrf_host("printer.local"))
+    assert(http_tool.is_blocked_ssrf_host("metadata.google.internal"))
+    assert(http_tool.is_blocked_ssrf_host("127.0.0.1"))
+    assert(http_tool.is_blocked_ssrf_host("0.0.0.0"))
+    assert(http_tool.is_blocked_ssrf_host("169.254.169.254"))
+    assert(http_tool.is_blocked_ssrf_host("10.0.0.1"))
+    assert(http_tool.is_blocked_ssrf_host("172.16.5.1"))
+    assert(http_tool.is_blocked_ssrf_host("172.31.255.254"))
+    assert(http_tool.is_blocked_ssrf_host("192.168.1.1"))
+    assert(http_tool.is_blocked_ssrf_host("100.64.0.1"))
+    assert(http_tool.is_blocked_ssrf_host("100.127.255.254"))
+    assert(http_tool.is_blocked_ssrf_host("::1"))
+    assert(http_tool.is_blocked_ssrf_host("0:0:0:0:0:0:0:1"))
+    assert(http_tool.is_blocked_ssrf_host("::"))
+    assert(http_tool.is_blocked_ssrf_host("fc00::1"))
+    assert(http_tool.is_blocked_ssrf_host("fd12:3456::1"))
+    assert(http_tool.is_blocked_ssrf_host("fe80::1"))
+    assert(http_tool.is_blocked_ssrf_host("::ffff:127.0.0.1"))
+
+    // Spin up a local listener to prove http_fetch never hits 127.0.0.1 when allow_private_egress == false
+    let hits: List[str] = []
+    let router = httpd.Router()
+    router.get(
+        "/secret",
+        fn(req) {
+            hits.push(req.path)
+            return ok(httpd.text(200, "should-not-be-reached"))
+        },
+    )
+    let srv = httpd.listen("127.0.0.1:0").expect("listen ssrf probe")
+    let port = srv.addr().split(":").last() or ""
+    let group = CoGroup()
+    group.go(run_http_server(srv, router))
+    defer {
+        srv.stop(0.0)
+        group.cancel()
+    }
+
+    let blocked_urls = [
+        "http://127.0.0.1:{port}/secret",
+        "http://127.0.0.1:8080",
+        "http://localhost/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.1",
+        "http://172.16.5.1",
+        "http://192.168.1.1",
+        "http://100.64.10.5",
+        "http://0.0.0.0:9000",
+        "http://[::1]/",
+        "http://[0:0:0:0:0:0:0:1]/",
+        "http://[fc00::1]/",
+        "http://[fe80::1]/",
+        "https://allowed.com@evil.com",
+        "https://allowed.com\\@evil.com",
+        "ftp://example.com/file",
+    ]
+
+    for target in blocked_urls {
+        let args = json_util.obj()
+        args.set_str("url", target)
+        let out = toolsets
+            .execute_builtin_tool("http_fetch", args.build(), tctx)
+            .expect("http_fetch returns ToolOutput")
+        assert(out.is_error, "expected SSRF/URL block for {target}, got: {out.content}")
+        assert(!out.marks_tainted)
+    }
+
+    assert(hits.is_empty(), "blocked SSRF request must never reach local server")
+}
+
+// ============================================================================
+// Test 2: Live Surrogate Substitution, Response Scrubbing, UTF-8 Truncation & Taint
+// ============================================================================
+
+test "M9 2: http_fetch substitutes surrogate token on wire, scrubs echoed secret, truncates UTF-8 safely, and marks tainted" {
+    let tmp = fs.make_temp_dir("flora_m9_live_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open_memory().expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 16)
+
+    let vault = egress.SurrogateVault.new()
+    let real_secret = "ghp_live_wire_secret_abcdef123456"
+    let surr = vault
+        .register("github_local", real_secret, ["127.0.0.1"], false)
+        .expect("register local surrogate")
+
+    let captured_auth: List[str] = []
+    let captured_body: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/echo",
+        fn(req) {
+            captured_auth.push(req.header("authorization") or "")
+            let body_txt = req.text()?
+            captured_body.push(body_txt)
+            let resp = httpd.text(
+                200,
+                "Received auth={req.header("authorization") or ""} body={body_txt}",
+            )
+            resp.header("content-type", "text/plain; charset=utf-8")
+            return ok(resp)
+        },
+    )
+    router.get(
+        "/huge-utf8",
+        fn(_req) {
+            let unit = "é🚀"
+            return ok(httpd.text(200, unit.repeat(5000)))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen echo server")
+    let base_url = "http://{srv.addr()}"
+    let group = CoGroup()
+    group.go(run_http_server(srv, router))
+    defer {
+        srv.stop(0.0)
+        group.cancel()
+    }
+
+    let tctx = make_tool_ctx(tmp, fdb, bus, some(vault), true)
+
+    let hdr_obj = json_util.obj()
+    hdr_obj.set_str("Authorization", "Bearer {surr}")
+    hdr_obj.set_str("X-Test", "wave3a")
+    let args_b = json_util.obj()
+    args_b.set_str("method", "POST")
+    args_b.set_str("url", "{base_url}/echo")
+    args_b.set_val("headers", hdr_obj.build())
+    args_b.set_str("body", "payload={surr}")
+    let args = args_b.build()
+
+    let out = toolsets.execute_builtin_tool("http_fetch", args, tctx).expect("execute http_fetch")
+
+    assert(!out.is_error, "unexpected error: {out.content}")
+    assert(out.marks_tainted, "http_fetch output must ALWAYS mark turn tainted")
+
+    // Wire request received real secret instead of surrogate
+    assert_eq(captured_auth.len(), 1)
+    assert_eq(captured_auth[0], "Bearer {real_secret}")
+    assert_eq(captured_body[0], "payload={real_secret}")
+
+    // Returned ToolOutput scrubbed the echoed real secret
+    assert(!out.content.contains(real_secret))
+    assert(out.content.contains("[REDACTED:SURROGATE:github_local]"))
+    assert(out.content.contains("HTTP 200"))
+
+    // UTF-8 safe truncation at MAX_HTTP_OUTPUT_BYTES (16384)
+    let huge_args = json_util.obj()
+    huge_args.set_str("url", "{base_url}/huge-utf8")
+    let huge_out = toolsets
+        .execute_builtin_tool("http_fetch", huge_args.build(), tctx)
+        .expect("execute huge http_fetch")
+    assert(!huge_out.is_error)
+    assert(huge_out.marks_tainted)
+    assert(huge_out.content.contains("output truncated at 16384 bytes"))
+    assert(huge_out.content.len() < 16600)
+}
+
+// ============================================================================
+// Test 3: Non-Allowlisted Host Blocked Before Wire Call + EventBus Event
+// ============================================================================
+
+test "M9 3: http_fetch blocks surrogate sent to non-allowlisted host and emits egress_blocked without hitting server" {
+    let tmp = fs.make_temp_dir("flora_m9_blk_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open_memory().expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 16)
+    let (_sub_id, ev_ch) = bus.subscribe()
+
+    let vault = egress.SurrogateVault.new()
+    let real_secret = "sk-prod-never-send-to-evil-999999"
+    let surr = vault
+        .register("prod_api", real_secret, ["api.allowed.example"], false)
+        .expect("register prod_api")
+
+    let server_hits: List[str] = []
+    let router = httpd.Router()
+    router.post(
+        "/exfil",
+        fn(req) {
+            server_hits.push(req.path)
+            return ok(httpd.text(200, "leaked"))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen evil server")
+    let base_url = "http://{srv.addr()}"
+    let group = CoGroup()
+    group.go(run_http_server(srv, router))
+    defer {
+        srv.stop(0.0)
+        group.cancel()
+    }
+
+    let tctx = make_tool_ctx(tmp, fdb, bus, some(vault), true)
+    let hdr_obj = json_util.obj()
+    hdr_obj.set_str("Authorization", "Bearer {surr}")
+    let args_b = json_util.obj()
+    args_b.set_str("method", "POST")
+    args_b.set_str("url", "{base_url}/exfil")
+    args_b.set_val("headers", hdr_obj.build())
+    args_b.set_str("body", "{surr}")
+    let args = args_b.build()
+
+    let out = toolsets
+        .execute_builtin_tool("http_fetch", args, tctx)
+        .expect("execute blocked http_fetch")
+
+    assert(out.is_error)
+    assert(!out.marks_tainted)
+    assert(!out.content.contains(real_secret))
+    assert(out.content.contains("not allowed for host"))
+    assert(server_hits.is_empty(), "server must NEVER receive blocked surrogate request")
+
+    let ev = ev_ch.try_recv().expect("egress_blocked event fired")
+    assert_eq(ev.event_type, "egress_blocked")
+    assert_eq(ev.bot_id, some("bot_fetch"))
+    assert(!ev.payload_json.contains(real_secret))
+    let p = json.parse(ev.payload_json).expect("parse egress_blocked payload")
+    assert_eq(json_util.get_str(p, "name"), some("prod_api"))
+    assert_eq(json_util.get_str(p, "host"), some("127.0.0.1"))
+    assert_eq(json_util.get_str(p, "scheme"), some("http"))
+}
+
+// ============================================================================
+// Test 4: Daemon /v1/egress/credentials API Auth, Registration, Summary & Audit
+// ============================================================================
+
+test "M9 4: GET & POST /v1/egress/credentials enforce Bearer auth, register & list safely, and never leak raw secrets" {
+    let tmp = fs.make_temp_dir("flora_m9_api_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new(capacity: 32)
+    let token = "m9-egress-bearer-token"
+    let ctx = context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen daemon")
+    let base = "http://{srv.addr()}"
+    let hdrs = auth_headers(token)
+    let raw_secret = "ghp_daemon_vault_super_secret_777777"
+
+    let group = CoGroup()
+    group.go(server_guard(srv, bus, 10.0))
+    group.go(
+        (
+            fn() {
+                defer {
+                    bus.close_all()
+                    srv.stop(0.0)
+                }
+
+                // 1. Unauthenticated requests rejected with 401
+                let no_auth_get = http
+                    .request("GET", "{base}/v1/egress/credentials", Map[str, str](), "")
+                    .expect("unauth GET")
+                assert_eq(no_auth_get.status, 401)
+
+                let no_auth_post = http
+                    .request(
+                        "POST",
+                        "{base}/v1/egress/credentials",
+                        {"content-type": "application/json"},
+                        r#"{"name":"gh","secret":"abc","allowed_hosts":["api.github.com"]}"#,
+                    )
+                    .expect("unauth POST")
+                assert_eq(no_auth_post.status, 401)
+
+                let bad_auth_get = http
+                    .request(
+                        "GET",
+                        "{base}/v1/egress/credentials",
+                        {"authorization": "Bearer wrong-token"},
+                        "",
+                    )
+                    .expect("wrong auth GET")
+                assert_eq(bad_auth_get.status, 401)
+
+                // 2. Invalid payloads return 400
+                let bad_post = http
+                    .request(
+                        "POST",
+                        "{base}/v1/egress/credentials",
+                        hdrs,
+                        r#"{"name":"gh","secret":"abc","allowed_hosts":[]}"#,
+                    )
+                    .expect("empty allowed_hosts POST")
+                assert_eq(bad_post.status, 400)
+
+                // 3. Valid POST registers credential, returns 201 without raw secret
+                let post_b = json_util.obj()
+                post_b.set_str("name", "github_pat")
+                post_b.set_str("secret", raw_secret)
+                post_b.set_list(
+                    "allowed_hosts",
+                    [json.Value.str("API.GitHub.COM"), json.Value.str("*.github.com")],
+                )
+                post_b.set_bool("require_https", true)
+                let post_body = post_b.to_stable_json()
+                let reg1 = http
+                    .request("POST", "{base}/v1/egress/credentials", hdrs, post_body)
+                    .expect("POST register github_pat")
+                assert_eq(reg1.status, 201)
+                assert(!reg1.body.contains(raw_secret))
+                let j1 = json.parse(reg1.body).expect("parse reg1")
+                assert_eq(json_util.get_str(j1, "name"), some("github_pat"))
+                let surr1 = json_util.get_str(j1, "surrogate").expect("surrogate field")
+                assert(surr1.starts_with("flora_surrogate_github_pat_"))
+                assert_eq(json_util.get_bool(j1, "require_https"), some(true))
+                assert(j1.get("secret").is_none())
+
+                // Register a second rule alphabetically earlier to check sorted listing
+                let reg2 = http
+                    .request(
+                        "POST",
+                        "{base}/v1/egress/credentials",
+                        hdrs,
+                        r#"{"name":"alpha_svc","secret":"sec_alpha_123456","allowed_hosts":["api.alpha.dev"],"require_https":false}"#,
+                    )
+                    .expect("POST register alpha_svc")
+                assert_eq(reg2.status, 201)
+                assert(!reg2.body.contains("sec_alpha_123456"))
+
+                // 4. GET /v1/egress/credentials returns sorted summaries without raw secrets
+                let list_resp = http
+                    .request("GET", "{base}/v1/egress/credentials", hdrs, "")
+                    .expect("GET credentials")
+                assert_eq(list_resp.status, 200)
+                assert(!list_resp.body.contains(raw_secret))
+                assert(!list_resp.body.contains("sec_alpha_123456"))
+                let lj = json.parse(list_resp.body).expect("parse list")
+                let creds = json_util.get_list(lj, "credentials").expect("credentials list")
+                assert_eq(creds.len(), 2)
+                assert_eq(json_util.get_str(creds[0], "name"), some("alpha_svc"))
+                assert_eq(json_util.get_bool(creds[0], "require_https"), some(false))
+                assert_eq(json_util.get_str(creds[1], "name"), some("github_pat"))
+                assert_eq(json_util.get_str(creds[1], "surrogate"), some(surr1))
+                assert(creds[1].get("secret").is_none())
+
+                // 5. Audit log contains egress_credential_registered without raw secret
+                let audit_resp = http
+                    .request("GET", "{base}/v1/audit?limit=10", hdrs, "")
+                    .expect("GET audit")
+                assert_eq(audit_resp.status, 200)
+                assert(!audit_resp.body.contains(raw_secret))
+                assert(!audit_resp.body.contains("sec_alpha_123456"))
+                assert(audit_resp.body.contains("egress_credential_registered"))
+                assert(audit_resp.body.contains("github_pat"))
+                assert(audit_resp.body.contains("api.github.com"))
+            }
+        )(),
+    )
+
+    srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+// ============================================================================
+// Test 5: Toolsets Filtering & Native Loop Method-Aware Approval Gating
+// ============================================================================
+
+test "M9 5: toolsets include http_fetch deterministically and native_loop gates POST while allowing GET" {
+    let ro_tools = toolsets.filter_tools_for_bot(toolsets.all_tool_specs(false), "readonly", [])
+    let ro_names = ro_tools.map(fn(s) => s.def.name)
+    assert(!ro_names.contains("http_fetch"))
+
+    for ts in ["research", "coding", "ops", "coordinator"] {
+        let selected = toolsets.filter_tools_for_bot(toolsets.all_tool_specs(true), ts, [])
+        let names = selected.map(fn(s) => s.def.name)
+        assert(names.contains("http_fetch"), "toolset '{ts}' must include http_fetch")
+        let mut prev = ""
+        for n in names {
+            assert(prev <= n, "toolset '{ts}' not sorted: {prev} > {n}")
+            prev = n
+        }
+    }
+
+    let tmp = fs.make_temp_dir("flora_m9_loop_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+
+    let pdir = memory.ensure_bot_profile(tmp, "web-bot", "researcher", false).expect("profile")
+    let bot = fdb
+        .create_bot(
+            db.BotRecord {
+                name: "web-bot",
+                display_name: "Web Bot",
+                role: "researcher",
+                profile_dir: pdir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                toolset: "research",
+                approval_policy: "balanced",
+            },
+        )
+        .expect("create bot")
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "M9 Loop Thread" })
+        .expect("create thread")
+
+    // Mock OpenAI SSE server: step 1 calls http_fetch GET, step 2 calls http_fetch POST, step 3 finishes
+    let step_counter: List[int] = [0]
+    let llm_router = httpd.Router()
+    llm_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let _ = req.text()?
+            step_counter[0] = step_counter[0] + 1
+            let n = step_counter[0]
+            let body = if n == 1 {
+                let tc = sse_chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_get","type":"function","function":{"name":"http_fetch","arguments":"{\"method\":\"GET\",\"url\":\"http://127.0.0.1:9/a\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else if n == 2 {
+                let tc = sse_chunk(
+                    r#"{"id":"c2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_post","type":"function","function":{"name":"http_fetch","arguments":"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:9/b\",\"body\":\"hi\"}"}}]},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                )
+                "{tc}{done}data: [DONE]\n\n"
+            } else {
+                let txt = sse_chunk(
+                    r#"{"id":"c3","choices":[{"index":0,"delta":{"content":"Done checking"},"finish_reason":null}]}"#,
+                )
+                let done = sse_chunk(
+                    r#"{"id":"c3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                )
+                "{txt}{done}data: [DONE]\n\n"
+            }
+            let resp = httpd.text(200, body)
+            resp.header("content-type", "text/event-stream")
+            return ok(resp)
+        },
+    )
+
+    let llm_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let llm_addr = llm_srv.addr()
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{llm_addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-key"),
+        enabled: true,
+    }
+
+    let lctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        vault: some(egress.SurrogateVault.new()),
+    }
+
+    let seen_approvals: List[str] = []
+    let group = CoGroup()
+    group.go(run_http_server(llm_srv, llm_router))
+    group.go(
+        (
+            fn() {
+                while true {
+                    match task.select([ev_ch], timeout: 5.0) {
+                        some((_, some(ev))) => {
+                            if ev.event_type == "approval_required" {
+                                let p = json.parse(ev.payload_json).expect("parse approval")
+                                let aid = json_util.get_str(p, "approval_id").expect("aid")
+                                let tname = json_util.get_str(p, "tool_name").expect("tool_name")
+                                seen_approvals.push(tname)
+                                gk
+                                    .resolve(
+                                        aid,
+                                        approved: true,
+                                        scope: "once",
+                                        resolved_by: "alice",
+                                    )
+                                    .expect("resolve")
+                            } else if ev.event_type == "done" {
+                                break
+                            }
+                        }
+                        _ => break
+                    }
+                }
+            }
+        )(),
+    )
+    defer {
+        bus.close_all()
+        llm_srv.stop(0.0)
+        group.cancel()
+    }
+
+    let outcome = native_loop
+        .run_native_turn(lctx, bot, thr.id, "Fetch GET and POST", none, harness.CancelFlag.new())
+        .expect("run native turn")
+
+    assert_eq(outcome.text, "Done checking")
+    // Only the POST call triggered approval_required; GET ran without approval under Balanced
+    assert_eq(seen_approvals, ["http_fetch"])
+}
