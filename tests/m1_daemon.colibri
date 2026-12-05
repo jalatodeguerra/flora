@@ -1,0 +1,728 @@
+/// End-to-end Milestone 1 Wave 2 integration tests for `florad` HTTP + SSE daemon,
+/// EventBus, bearer auth, bot/profile CRUD, FTS5 recall, telemetry, model refresh, and lifecycle.
+import flora_native
+import fs
+import http
+import httpd
+import json
+import os
+import path
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import core.types
+import daemon.context
+import daemon.runtime
+import daemon.server
+import storage.db
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str = "test-daemon-token-123",
+    cfg_override: config.FloraConfig? = none,
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = match cfg_override {
+        some(c) => c
+        none    => config.FloraConfig.default()
+    }
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+// ---- Test 1: Auth, Health, and Query Token ----
+
+fn client_auth_and_health(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    // Public /v1/health succeeds with no Authorization header
+    let health_resp = http.get("{base}/v1/health").expect("GET /v1/health")
+    assert_eq(health_resp.status, 200)
+    assert_eq(health_resp.headers.get("access-control-allow-origin"), some("*"))
+    let health_json = json.parse(health_resp.body).expect("parse health json")
+    assert_eq(json_util.get_str(health_json, "status"), some("ok"))
+    assert_eq(json_util.get_str(health_json, "mode"), some("local"))
+    assert_eq(json_util.get_int(health_json, "bots_count"), some(1))
+
+    // Protected /v1/bots rejects missing or invalid Bearer token with 401
+    let unauth_resp = http.get("{base}/v1/bots").expect("GET /v1/bots unauth")
+    assert_eq(unauth_resp.status, 401)
+    let unauth_json = json.parse(unauth_resp.body).expect("parse 401 json")
+    assert(json_util.get_str(unauth_json, "error").is_some())
+
+    let bad_resp = http
+        .request("GET", "{base}/v1/bots", {"authorization": "Bearer wrong-token"}, "")
+        .expect("GET /v1/bots wrong token")
+    assert_eq(bad_resp.status, 401)
+
+    // Valid Bearer header succeeds with 200
+    let ok_resp = http
+        .request("GET", "{base}/v1/bots", {"authorization": "Bearer {token}"}, "")
+        .expect("GET /v1/bots auth")
+    assert_eq(ok_resp.status, 200)
+    let bots_json = json.parse(ok_resp.body).expect("parse bots")
+    let bots_list = json_util.get_list(bots_json, "bots").expect("bots list")
+    assert_eq(bots_list.len(), 1)
+    assert_eq(json_util.get_str(bots_list[0], "name"), some("chief"))
+
+    // Query parameter ?token=... also authenticates (for EventSource clients)
+    let q_resp = http.get("{base}/v1/bots?token={token}").expect("GET /v1/bots?token=")
+    assert_eq(q_resp.status, 200)
+}
+
+test "M1 daemon: public /v1/health works without auth; /v1/bots enforces Bearer or ?token auth" {
+    let tmp = fs.make_temp_dir("flora_d_auth_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let token = "secret-bearer-token-auth"
+    let ctx = new_test_context(tmp, token)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let group = CoGroup()
+    group.go(server_guard(srv, ctx.bus, 15.0))
+    group.go(client_auth_and_health("http://{srv.addr()}", token, ctx, srv))
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    group.cancel()
+}
+
+// ---- Test 2: Full Bot Lifecycle, Profiles, Rules, Bulk Model, Provider Security ----
+
+fn client_bot_lifecycle_and_security(
+    base: str,
+    token: str,
+    secret_key: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. POST /v1/bots (omit model -> resolves role default for implementer)
+    let create_req1 = json_util.obj()
+    create_req1.set_str("name", "api-dev")
+    create_req1.set_str("display_name", "API Dev")
+    create_req1.set_str("role", "implementer")
+    let create_resp1 = http
+        .request("POST", "{base}/v1/bots", hdrs, create_req1.to_stable_json())
+        .expect("POST /v1/bots api-dev")
+    assert_eq(create_resp1.status, 201)
+    let api_bot = json.parse(create_resp1.body).expect("parse api-dev")
+    let api_id = json_util.get_str(api_bot, "id").expect("api-dev id")
+    assert_eq(json_util.get_str(api_bot, "name"), some("api-dev"))
+    assert_eq(json_util.get_str(api_bot, "model"), some("opencode-go/deepseek-v4.1-flash"))
+    assert_eq(json_util.get_str(api_bot, "provider_id"), some("opencode-go"))
+
+    // Create second implementer bot with explicit alias
+    let create_req2 = json_util.obj()
+    create_req2.set_str("name", "ui-dev")
+    create_req2.set_str("role", "implementer")
+    create_req2.set_str("model", "@fast")
+    let create_resp2 = http
+        .request("POST", "{base}/v1/bots", hdrs, create_req2.to_stable_json())
+        .expect("POST /v1/bots ui-dev")
+    assert_eq(create_resp2.status, 201)
+    let ui_bot = json.parse(create_resp2.body).expect("parse ui-dev")
+    assert_eq(json_util.get_str(ui_bot, "model"), some("deepseek/deepseek-chat"))
+
+    // 2. GET /v1/bots/:id works by ID and by name slug
+    let by_id = http.request("GET", "{base}/v1/bots/{api_id}", hdrs, "").expect("GET by id")
+    assert_eq(by_id.status, 200)
+    let by_name = http.request("GET", "{base}/v1/bots/api-dev", hdrs, "").expect("GET by name")
+    assert_eq(by_name.status, 200)
+    assert_eq(by_id.body, by_name.body)
+
+    // 3. PATCH /v1/bots/:id (update model, fast_model, fallback_models)
+    let patch_body = json_util.obj()
+    patch_body.set_str("model", "openrouter/anthropic/claude-sonnet-4.5")
+    patch_body.set_str("fast_model", "@fast")
+    patch_body.set_list(
+        "fallback_models",
+        [json.Value.str("deepseek/deepseek-chat"), json.Value.str("@reasoning")],
+    )
+    let patch_resp = http
+        .request("PATCH", "{base}/v1/bots/api-dev", hdrs, patch_body.to_stable_json())
+        .expect("PATCH /v1/bots/api-dev")
+    assert_eq(patch_resp.status, 200)
+    let patched = json.parse(patch_resp.body).expect("parse patched")
+    assert_eq(json_util.get_str(patched, "model"), some("openrouter/anthropic/claude-sonnet-4.5"))
+    assert_eq(json_util.get_str(patched, "provider_id"), some("openrouter"))
+    assert_eq(json_util.get_str(patched, "fast_model"), some("deepseek/deepseek-chat"))
+    let fbs = json_util.get_list(patched, "fallback_models").expect("fallbacks")
+    assert_eq(fbs.len(), 2)
+    assert_eq(fbs[1].as_str(), some("deepseek/deepseek-reasoner"))
+
+    // 4. POST /v1/bots/bulk-model (by role)
+    let bulk_body = json_util.obj()
+    bulk_body.set_str("model", "@reasoning")
+    bulk_body.set_str("role", "implementer")
+    let bulk_resp = http
+        .request("POST", "{base}/v1/bots/bulk-model", hdrs, bulk_body.to_stable_json())
+        .expect("POST bulk-model")
+    assert_eq(bulk_resp.status, 200)
+    let bulk_json = json.parse(bulk_resp.body).expect("parse bulk")
+    assert_eq(json_util.get_int(bulk_json, "updated"), some(2))
+    let ui_after = json
+        .parse(http.request("GET", "{base}/v1/bots/ui-dev", hdrs, "").expect("get ui-dev").body)
+        .expect("parse ui after")
+    assert_eq(json_util.get_str(ui_after, "model"), some("deepseek/deepseek-reasoner"))
+
+    // 5. GET / PUT soul, memory, user, rules, and skills
+    let put_soul = json_util.obj()
+    put_soul.set_str("content", "# API Dev\nBuild reliable HTTP endpoints.\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/bots/api-dev/soul", hdrs, put_soul.to_stable_json())
+            .expect("PUT soul").status,
+        200,
+    )
+    let got_soul = json
+        .parse(
+            http.request("GET", "{base}/v1/bots/api-dev/soul", hdrs, "").expect("GET soul").body,
+        )
+        .expect("parse soul")
+    assert_eq(
+        json_util.get_str(got_soul, "content"),
+        some("# API Dev\nBuild reliable HTTP endpoints.\n"),
+    )
+
+    let put_mem = json_util.obj()
+    put_mem.set_str("content", "- Always validate inputs.\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/bots/api-dev/memory", hdrs, put_mem.to_stable_json())
+            .expect("PUT memory").status,
+        200,
+    )
+    let got_mem = json
+        .parse(
+            http
+                .request("GET", "{base}/v1/bots/api-dev/memory", hdrs, "")
+                .expect("GET memory").body,
+        )
+        .expect("parse memory")
+    assert_eq(json_util.get_str(got_mem, "content"), some("- Always validate inputs.\n"))
+
+    let put_user = json_util.obj()
+    put_user.set_str("content", "# User\nPrefer Colibri tests.\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/user", hdrs, put_user.to_stable_json())
+            .expect("PUT user").status,
+        200,
+    )
+    let got_user = json
+        .parse(http.request("GET", "{base}/v1/user", hdrs, "").expect("GET user").body)
+        .expect("parse user")
+    assert_eq(json_util.get_str(got_user, "content"), some("# User\nPrefer Colibri tests.\n"))
+
+    let put_rules = json_util.obj()
+    put_rules.set_str("content", "[never]\ncommands = [\"rm -rf /\"]\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/rules", hdrs, put_rules.to_stable_json())
+            .expect("PUT rules").status,
+        200,
+    )
+    let got_rules = json
+        .parse(http.request("GET", "{base}/v1/rules", hdrs, "").expect("GET rules").body)
+        .expect("parse rules")
+    assert(json_util.get_str(got_rules, "content").expect("rules content").contains("[never]"))
+
+    // Write a skill into api-dev's profile and verify GET /v1/bots/:id/skills
+    let skill_dir = path.join(
+        json_util.get_str(api_bot, "profile_dir").expect("profile"),
+        "skills/rest-api",
+    )
+    fs.create_dir(skill_dir).expect("mkdir skill")
+    fs
+        .write(
+            path.join(skill_dir, "SKILL.md"),
+            "---\nname: \"rest-api\"\ndescription: \"Design clean REST routes\"\n---\n",
+        )
+        .expect("write SKILL.md")
+    let skills_resp = http
+        .request("GET", "{base}/v1/bots/api-dev/skills", hdrs, "")
+        .expect("GET skills")
+    assert_eq(skills_resp.status, 200)
+    let skills_list = json_util
+        .get_list(json.parse(skills_resp.body).expect("parse skills"), "skills")
+        .expect("skills array")
+    assert_eq(skills_list.len(), 1)
+    assert_eq(json_util.get_str(skills_list[0], "name"), some("rest-api"))
+
+    // 6. GET /v1/providers MUST NEVER leak raw api_key values
+    let prov_resp = http.request("GET", "{base}/v1/providers", hdrs, "").expect("GET /v1/providers")
+    assert_eq(prov_resp.status, 200)
+    assert(!prov_resp.body.contains(secret_key), "API key leaked in /v1/providers!")
+    assert(!prov_resp.body.contains("\"api_key\""), "api_key field leaked in /v1/providers!")
+    let prov_list = json_util
+        .get_list(json.parse(prov_resp.body).expect("parse providers"), "providers")
+        .expect("providers list")
+    let mut saw_configured_ds = false
+    for p in prov_list {
+        if json_util.get_str(p, "id") == some("deepseek") {
+            assert_eq(json_util.get_bool(p, "configured"), some(true))
+            saw_configured_ds = true
+        }
+    }
+    assert(saw_configured_ds)
+
+    // 7. DELETE /v1/bots/:id
+    let del_resp = http
+        .request("DELETE", "{base}/v1/bots/ui-dev", hdrs, "")
+        .expect("DELETE /v1/bots/ui-dev")
+    assert_eq(del_resp.status, 200)
+    let get_deleted = http.request("GET", "{base}/v1/bots/ui-dev", hdrs, "").expect("GET deleted")
+    assert_eq(get_deleted.status, 404)
+}
+
+test "M1 daemon: bot CRUD, bulk-model, profiles/rules, skills, and zero API key leak in /v1/providers" {
+    let tmp = fs.make_temp_dir("flora_d_bots_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let secret_key = "sk-never-leak-this-secret-9999"
+    let cfg = config.FloraConfig.default()
+    let ds = cfg.providers.get("deepseek").expect("deepseek preset")
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: ds.id,
+        base_url: ds.base_url,
+        wire: ds.wire,
+        api_key_env: ds.api_key_env,
+        api_key: some(secret_key),
+        enabled: true,
+    }
+
+    let token = "secret-bearer-token-bots"
+    let ctx = new_test_context(tmp, token, some(cfg))
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let group = CoGroup()
+    group.go(server_guard(srv, ctx.bus, 15.0))
+    group.go(client_bot_lifecycle_and_security("http://{srv.addr()}", token, secret_key, ctx, srv))
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    group.cancel()
+}
+
+// ---- Test 3: Threads, Model Override, FTS5 Recall, and Usage/Cache Stats ----
+
+fn client_threads_recall_stats(
+    base: str,
+    token: str,
+    bot_id: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // Create thread via POST /v1/bots/:id/threads
+    let t_req = json_util.obj()
+    t_req.set_str("title", "Prompt Cache Design")
+    let t_resp = http
+        .request("POST", "{base}/v1/bots/{bot_id}/threads", hdrs, t_req.to_stable_json())
+        .expect("POST thread")
+    assert_eq(t_resp.status, 201)
+    let t_json = json.parse(t_resp.body).expect("parse thread")
+    let tid = json_util.get_str(t_json, "id").expect("thread id")
+
+    // List threads
+    let list_t = http
+        .request("GET", "{base}/v1/bots/chief/threads", hdrs, "")
+        .expect("GET bot threads")
+    assert_eq(list_t.status, 200)
+    assert_eq(
+        json_util.get_list(json.parse(list_t.body).expect("parse"), "threads").expect("list").len(),
+        1,
+    )
+
+    // PATCH /v1/threads/:id model_override (with alias resolution) and status
+    let patch_t = json_util.obj()
+    patch_t.set_str("model_override", "@reasoning")
+    patch_t.set_str("status", "handoff_required")
+    patch_t.set_str("handoff_note", "Confirm 2FA prompt")
+    let patch_resp = http
+        .request("PATCH", "{base}/v1/threads/{tid}", hdrs, patch_t.to_stable_json())
+        .expect("PATCH thread")
+    assert_eq(patch_resp.status, 200)
+    let patched_t = json.parse(patch_resp.body).expect("parse patched thread")
+    assert_eq(json_util.get_str(patched_t, "model_override"), some("deepseek/deepseek-reasoner"))
+    assert_eq(json_util.get_str(patched_t, "status"), some("handoff_required"))
+    assert_eq(json_util.get_str(patched_t, "handoff_note"), some("Confirm 2FA prompt"))
+
+    // Clear model_override with explicit JSON null
+    let clear_t = json_util.obj()
+    clear_t.set_null("model_override")
+    let clear_resp = http
+        .request("PATCH", "{base}/v1/threads/{tid}", hdrs, clear_t.to_stable_json())
+        .expect("PATCH thread clear override")
+    assert_eq(clear_resp.status, 200)
+    let cleared_t = json.parse(clear_resp.body).expect("parse cleared")
+    assert(json_util.get_str(cleared_t, "model_override").is_none())
+
+    // Seed messages with usage telemetry and FTS5-searchable content
+    let u1 = types.Usage {
+        input_tokens: 100,
+        cache_read_tokens: 900,
+        cache_write_tokens: 0,
+        output_tokens: 50,
+        estimated_usd: 0.0025,
+    }
+    let _ = ctx.db
+        .append_message(
+            db.MessageRecord {
+                thread_id: some(tid),
+                sender_type: "user",
+                role: "user",
+                content: "How do we stabilize KV prefix hashing across turns?",
+            },
+        )
+        .expect("append user msg")
+    let _ = ctx.db
+        .append_message(
+            db.MessageRecord {
+                thread_id: some(tid),
+                sender_type: "bot",
+                sender_bot_id: some(bot_id),
+                role: "assistant",
+                content: "Keep tools and system_frozen immutable for 90% prompt caching hits.",
+                model_used: some("deepseek/deepseek-reasoner"),
+                usage_json: some(json.encode(u1).expect("encode usage")),
+            },
+        )
+        .expect("append bot msg")
+
+    // GET /v1/threads/:id/messages
+    let msgs_resp = http
+        .request("GET", "{base}/v1/threads/{tid}/messages", hdrs, "")
+        .expect("GET thread messages")
+    assert_eq(msgs_resp.status, 200)
+    let msgs_arr = json_util
+        .get_list(json.parse(msgs_resp.body).expect("parse msgs"), "messages")
+        .expect("messages list")
+    assert_eq(msgs_arr.len(), 2)
+
+    // GET /v1/bots/:id/recall?q=...
+    let recall_resp = http
+        .request("GET", "{base}/v1/bots/chief/recall?q=caching&limit=5", hdrs, "")
+        .expect("GET recall")
+    assert_eq(recall_resp.status, 200)
+    let hits = json_util
+        .get_list(json.parse(recall_resp.body).expect("parse recall"), "hits")
+        .expect("hits")
+    assert_eq(hits.len(), 1)
+    let hit_msg = hits[0].get("message").expect("hit.message")
+    assert(
+        json_util.get_str(hit_msg, "content").expect("content").contains("prompt caching"),
+    )
+
+    // GET /v1/stats?bot_id=chief
+    let stats_resp = http
+        .request("GET", "{base}/v1/stats?bot_id=chief", hdrs, "")
+        .expect("GET stats")
+    assert_eq(stats_resp.status, 200)
+    let stats_json = json.parse(stats_resp.body).expect("parse stats")
+    assert_eq(json_util.get_int(stats_json, "input_tokens"), some(100))
+    assert_eq(json_util.get_int(stats_json, "cache_read_tokens"), some(900))
+    assert_eq(json_util.get_int(stats_json, "output_tokens"), some(50))
+    assert_eq(json_util.get_int(stats_json, "message_count"), some(1))
+    let hit_pct = json_util.get_float(stats_json, "cache_hit_pct").expect("cache_hit_pct")
+    assert((hit_pct - 90.0).abs() < 0.001)
+    let usd = json_util.get_float(stats_json, "estimated_usd").expect("estimated_usd")
+    assert((usd - 0.0025).abs() < 0.00001)
+}
+
+test "M1 daemon: threads override, messages, FTS5 recall, and /v1/stats cache hit telemetry" {
+    let tmp = fs.make_temp_dir("flora_d_stats_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let token = "secret-bearer-token-stats"
+    let ctx = new_test_context(tmp, token)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let chief = ctx.db.get_bot_by_name("chief").expect("get chief").expect("chief exists")
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let group = CoGroup()
+    group.go(server_guard(srv, ctx.bus, 15.0))
+    group.go(client_threads_recall_stats("http://{srv.addr()}", token, chief.id, ctx, srv))
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    group.cancel()
+}
+
+// ---- Test 4: Live SSE GET /v1/events ----
+
+fn sse_events_subscriber(
+    base: str,
+    token: str,
+    ready_sig: Channel[bool],
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+    seen_events: List[str],
+    seen_payloads: List[str],
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/events",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 5.0,
+        )
+        .expect("open /v1/events SSE")
+    defer stream.close()
+
+    assert_eq(stream.status(), 200)
+    let ctype = stream.header("content-type") or ""
+    assert(ctype.starts_with("text/event-stream"))
+
+    let mut current_event = ""
+    let mut current_data = ""
+    let mut signalled_ready = false
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        seen_events.push(current_event)
+                        seen_payloads.push(current_data)
+                        if current_event == "ready" && !signalled_ready {
+                            signalled_ready = true
+                            ready_sig.send(true)
+                        } else if current_event == "bot_created" {
+                            break
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+}
+
+fn sse_bot_creator(base: str, token: str, ready_sig: Channel[bool]) {
+    let _ = ready_sig.recv()
+    let body = json_util.obj()
+    body.set_str("name", "sse-watcher")
+    body.set_str("role", "reviewer")
+    let resp = http
+        .request("POST", "{base}/v1/bots", auth_headers(token), body.to_stable_json())
+        .expect("POST /v1/bots from concurrent coroutine")
+    assert_eq(resp.status, 201)
+}
+
+test "M1 daemon: live SSE GET /v1/events receives ready then real-time bot_created event" {
+    let tmp = fs.make_temp_dir("flora_d_sse_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let token = "secret-bearer-token-sse"
+    let ctx = new_test_context(tmp, token)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let base = "http://{srv.addr()}"
+    let ready_sig = Channel[bool]()
+    let seen_events: List[str] = []
+    let seen_payloads: List[str] = []
+
+    let group = CoGroup()
+    group.go(server_guard(srv, ctx.bus, 15.0))
+    group.go(
+        sse_events_subscriber(base, token, ready_sig, ctx, srv, seen_events, seen_payloads),
+    )
+    group.go(sse_bot_creator(base, token, ready_sig))
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    group.cancel()
+
+    assert_eq(seen_events, ["ready", "bot_created"])
+    let ready_json = json.parse(seen_payloads[0]).expect("parse ready data")
+    assert_eq(json_util.get_str(ready_json, "status"), some("connected"))
+
+    let ev_json = json.parse(seen_payloads[1]).expect("parse bot_created data")
+    assert_eq(json_util.get_str(ev_json, "event_type"), some("bot_created"))
+    assert(json_util.get_str(ev_json, "bot_id").is_some())
+    let payload = ev_json.get("payload").expect("event payload")
+    assert_eq(json_util.get_str(payload, "name"), some("sse-watcher"))
+    assert_eq(json_util.get_str(payload, "role"), some("reviewer"))
+    assert_eq(
+        json_util.get_str(payload, "model"),
+        some("openrouter/anthropic/claude-sonnet-4.5"),
+    )
+}
+
+// ---- Test 5: /v1/models/refresh + /v1/models + Runtime Lifecycle ----
+
+fn client_models_refresh(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+    let req_b = json_util.obj()
+    req_b.set_str("provider_id", "mock-openai")
+    let refresh_resp = http
+        .request("POST", "{base}/v1/models/refresh", hdrs, req_b.to_stable_json())
+        .expect("POST /v1/models/refresh")
+    assert_eq(refresh_resp.status, 200)
+    let refresh_json = json.parse(refresh_resp.body).expect("parse refresh")
+    assert_eq(json_util.get_int(refresh_json, "updated"), some(2))
+
+    let search_resp = http
+        .request("GET", "{base}/v1/models?provider=mock-openai&q=turbo", hdrs, "")
+        .expect("GET /v1/models")
+    assert_eq(search_resp.status, 200)
+    let models = json_util
+        .get_list(json.parse(search_resp.body).expect("parse models"), "models")
+        .expect("models list")
+    assert_eq(models.len(), 1)
+    assert_eq(json_util.get_str(models[0], "model_id"), some("mock-turbo-v2"))
+}
+
+test "M1 daemon: POST /v1/models/refresh fetches live /models and populates GET /v1/models" {
+    let tmp = fs.make_temp_dir("flora_d_models_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let mock_router = httpd.Router()
+    mock_router.get(
+        "/v1/models",
+        fn(_req) {
+            let resp = httpd.text(
+                200,
+                r#"{"data":[{"id":"mock-turbo-v2","name":"Mock Turbo v2","context_length":128000,"supports_tools":true},{"id":"mock-mini","name":"Mock Mini","context_length":32000}]}"#,
+            )
+            resp.header("content-type", "application/json")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock provider")
+
+    let cfg = config.FloraConfig.default()
+    cfg.providers["mock-openai"] = config.ProviderEntry {
+        id: "mock-openai",
+        base_url: "http://{mock_srv.addr()}/v1",
+        wire: "openai",
+        api_key_env: "",
+        api_key: some("mock-key"),
+        enabled: true,
+    }
+
+    let token = "secret-bearer-token-models"
+    let ctx = new_test_context(tmp, token, some(cfg))
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon server")
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(server_guard(daemon_srv, ctx.bus, 15.0))
+    group.go(client_models_refresh("http://{daemon_srv.addr()}", token, ctx, daemon_srv, mock_srv))
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+test "M1 daemon runtime: initializes home, chief bot, PID file, and remote token enforcement" {
+    let tmp = fs.make_temp_dir("flora_d_rt_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    // Remote mode without token fails closed
+    let prev_api_tok = os.env("FLORA_API_TOKEN") or ""
+    os.set_env("FLORA_API_TOKEN", "")
+    assert(runtime.resolve_bearer_token(tmp, none, true).is_err())
+    os.set_env("FLORA_API_TOKEN", prev_api_tok)
+
+    // Local init creates USER.md, rules.toml, daemon.token, flora.db, and chief bot
+    let ctx = runtime.init_daemon_context(tmp, none, false).expect("init local daemon")
+    defer {
+        let _ = ctx.db.close()
+    }
+    assert(fs.is_file(path.join(tmp, "USER.md")))
+    assert(fs.is_file(path.join(tmp, "rules.toml")))
+    assert(fs.is_file(path.join(tmp, "daemon.token")))
+    assert(fs.is_file(path.join(tmp, "flora.db")))
+    assert_eq(ctx.bearer_token.len(), 64)
+    let chief = ctx.db.get_bot_by_name("chief").expect("query chief").expect("chief created")
+    assert(chief.is_coordinator)
+    assert_eq(chief.role, "coordinator")
+
+    // PID file write & remove lifecycle
+    runtime.write_pid_file(tmp, "127.0.0.1:7420", "local").expect("write pid")
+    let pid_path = runtime.pid_file_path(tmp)
+    assert(fs.is_file(pid_path))
+    let pid_json = json.parse(fs.read(pid_path).expect("read pid")).expect("parse pid")
+    assert_eq(json_util.get_str(pid_json, "addr"), some("127.0.0.1:7420"))
+    runtime.remove_pid_file(tmp)
+    assert(!fs.is_file(pid_path))
+}

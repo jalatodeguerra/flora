@@ -1,0 +1,352 @@
+/// Flora configuration management (`~/.flora/config.toml`), aliases, role tiers, providers, remotes, and daemon bearer token.
+import fs
+import hex
+import json
+import os
+import path
+import rand
+import toml
+import core.json_util
+
+/// Direct LLM provider configuration entry under `[providers.<id>]`.
+pub struct ProviderEntry {
+    pub id: str
+    pub base_url: str
+    pub wire: str = "openai"
+    pub api_key_env: str = ""
+    pub api_key: str? = none
+    pub enabled: bool = true
+}
+
+/// Remote `florad` daemon connection profile under `[remotes.<name>]`.
+pub struct RemoteProfile {
+    pub name: str
+    pub url: str
+    pub token: str? = none
+    pub token_env: str? = none
+}
+
+/// Root Flora configuration loaded from `<flora_home>/config.toml`.
+pub struct FloraConfig {
+    pub default_model: str
+    pub coordinator_bot: str = "chief"
+    pub daemon_host: str = "127.0.0.1"
+    pub daemon_port: int = 7420
+    pub aliases: Map[str, str]
+    pub role_models: Map[str, str]
+    pub providers: Map[str, ProviderEntry]
+    pub remotes: Map[str, RemoteProfile]
+    pub active_remote: str = "local"
+}
+
+fn default_aliases() -> Map[str, str] {
+    return {
+        "@fast": "deepseek/deepseek-chat",
+        "@coding": "opencode-go/deepseek-v4.1-flash",
+        "@reasoning": "deepseek/deepseek-reasoner",
+    }
+}
+
+fn default_role_models() -> Map[str, str] {
+    return {
+        "coordinator": "command-code/kimi-k3",
+        "lead": "command-code/kimi-k3",
+        "reviewer": "openrouter/anthropic/claude-sonnet-4.5",
+        "implementer": "opencode-go/deepseek-v4.1-flash",
+        "tester": "opencode-go/deepseek-v4.1-flash",
+        "researcher": "deepseek/deepseek-reasoner",
+    }
+}
+
+fn default_providers() -> Map[str, ProviderEntry] {
+    return {
+        "command-code": ProviderEntry {
+            id: "command-code",
+            base_url: "https://api.commandcode.ai/provider/v1",
+            wire: "dual",
+            api_key_env: "COMMANDCODE_API_KEY",
+            enabled: true,
+        },
+        "opencode-go": ProviderEntry {
+            id: "opencode-go",
+            base_url: "https://opencode.ai/inference/go",
+            wire: "dual",
+            api_key_env: "OPENCODE_API_KEY",
+            enabled: true,
+        },
+        "openrouter": ProviderEntry {
+            id: "openrouter",
+            base_url: "https://openrouter.ai/api/v1",
+            wire: "openai",
+            api_key_env: "OPENROUTER_API_KEY",
+            enabled: true,
+        },
+        "deepseek": ProviderEntry {
+            id: "deepseek",
+            base_url: "https://api.deepseek.com/v1",
+            wire: "openai",
+            api_key_env: "DEEPSEEK_API_KEY",
+            enabled: true,
+        },
+    }
+}
+
+fn default_remotes() -> Map[str, RemoteProfile] {
+    return {
+        "local": RemoteProfile {
+            name: "local",
+            url: "http://127.0.0.1:7420",
+        },
+    }
+}
+
+impl FloraConfig {
+    /// Returns a `FloraConfig` populated with Flora's built-in defaults.
+    pub fn default() -> FloraConfig {
+        return FloraConfig {
+            default_model: "opencode-go/deepseek-v4.1-flash",
+            coordinator_bot: "chief",
+            daemon_host: "127.0.0.1",
+            daemon_port: 7420,
+            aliases: default_aliases(),
+            role_models: default_role_models(),
+            providers: default_providers(),
+            remotes: default_remotes(),
+            active_remote: "local",
+        }
+    }
+}
+
+/// Resolves Flora's home directory: `FLORA_HOME` env var, or `$HOME/.flora`, or `.flora`.
+pub fn flora_home() -> str {
+    if let some(fh) = os.env("FLORA_HOME") {
+        let trimmed = fh.trim()
+        if !trimmed.is_empty() {
+            return path.from_native(trimmed)
+        }
+    }
+    if let some(home_dir) = os.env("HOME") {
+        let trimmed = home_dir.trim()
+        if !trimmed.is_empty() {
+            return path.join(path.from_native(trimmed), ".flora")
+        }
+    }
+    return ".flora"
+}
+
+/// Resolves a model alias (such as `@fast`, `@coding`, `@reasoning`) via `cfg.aliases`.
+/// Non-alias specs and unknown aliases are returned unchanged.
+pub fn resolve_alias(cfg: FloraConfig, model_spec: str) -> str {
+    let mut current = model_spec.trim()
+    for _ in 0..4 {
+        if let some(target) = cfg.aliases.get(current) {
+            if target == current {
+                return current
+            }
+            current = target
+        } else {
+            return current
+        }
+    }
+    return current
+}
+
+fn is_bare_toml_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    for c in k.chars() {
+        let ok_char = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok_char {
+            return false
+        }
+    }
+    return true
+}
+
+fn toml_str(s: str) -> str {
+    return json.Value.str(s).to_json() or "\"\""
+}
+
+fn toml_key(k: str) -> str {
+    if is_bare_toml_key(k) {
+        return k
+    }
+    return toml_str(k)
+}
+
+/// Loads `FloraConfig` from `<home>/config.toml`, falling back to defaults when missing.
+pub fn load_config(home: str) -> Result[FloraConfig] {
+    let mut cfg = FloraConfig.default()
+    let cfg_path = path.join(home, "config.toml")
+    if !fs.exists(cfg_path) {
+        return ok(cfg)
+    }
+
+    let raw = fs.read(cfg_path)?
+    let root = toml.parse(raw)?
+
+    if let some(v) = json_util.get_str(root, "default_model") {
+        cfg.default_model = v
+    }
+    if let some(v) = json_util.get_str(root, "coordinator_bot") {
+        cfg.coordinator_bot = v
+    }
+    if let some(v) = json_util.get_str(root, "daemon_host") {
+        cfg.daemon_host = v
+    }
+    if let some(v) = json_util.get_int(root, "daemon_port") {
+        cfg.daemon_port = v
+    }
+    if let some(v) = json_util.get_str(root, "active_remote") {
+        cfg.active_remote = v
+    }
+
+    if let some(alias_map) = json_util.get_obj(root, "aliases") {
+        for (k, val) in alias_map {
+            if let some(s) = val.as_str() {
+                cfg.aliases[k] = s
+            }
+        }
+    }
+
+    if let some(role_map) = json_util.get_obj(root, "role_models") {
+        for (k, val) in role_map {
+            if let some(s) = val.as_str() {
+                cfg.role_models[k] = s
+            }
+        }
+    }
+
+    if let some(prov_map) = json_util.get_obj(root, "providers") {
+        for (pid, pval) in prov_map {
+            let base = cfg.providers.get(pid) or ProviderEntry {
+                id: pid,
+                base_url: "",
+                wire: "openai",
+                api_key_env: "",
+                api_key: none,
+                enabled: true,
+            }
+            let entry = ProviderEntry {
+                id: json_util.get_str(pval, "id") or pid,
+                base_url: json_util.get_str(pval, "base_url") or base.base_url,
+                wire: json_util.get_str(pval, "wire") or base.wire,
+                api_key_env: json_util.get_str(pval, "api_key_env") or base.api_key_env,
+                api_key: json_util.get_str(pval, "api_key") or base.api_key,
+                enabled: json_util.get_bool(pval, "enabled") or base.enabled,
+            }
+            cfg.providers[pid] = entry
+        }
+    }
+
+    if let some(rem_map) = json_util.get_obj(root, "remotes") {
+        for (rname, rval) in rem_map {
+            let base = cfg.remotes.get(rname) or RemoteProfile {
+                name: rname,
+                url: "",
+                token: none,
+                token_env: none,
+            }
+            let profile = RemoteProfile {
+                name: json_util.get_str(rval, "name") or rname,
+                url: json_util.get_str(rval, "url") or base.url,
+                token: json_util.get_str(rval, "token") or base.token,
+                token_env: json_util.get_str(rval, "token_env") or base.token_env,
+            }
+            cfg.remotes[rname] = profile
+        }
+    }
+
+    return ok(cfg)
+}
+
+/// Saves `cfg` to `<home>/config.toml`, creating `<home>` if necessary.
+pub fn save_config(home: str, cfg: FloraConfig) -> Result[()] {
+    fs.create_dir(home)?
+
+    let sb = StrBuilder()
+    sb.push("# Flora configuration\n")
+    sb.push("default_model = {toml_str(cfg.default_model)}\n")
+    sb.push("coordinator_bot = {toml_str(cfg.coordinator_bot)}\n")
+    sb.push("daemon_host = {toml_str(cfg.daemon_host)}\n")
+    sb.push("daemon_port = {cfg.daemon_port}\n")
+    sb.push("active_remote = {toml_str(cfg.active_remote)}\n")
+
+    sb.push("\n[aliases]\n")
+    let alias_keys = cfg.aliases.keys()
+    alias_keys.sort()
+    for k in alias_keys {
+        if let some(v) = cfg.aliases.get(k) {
+            sb.push("{toml_key(k)} = {toml_str(v)}\n")
+        }
+    }
+
+    sb.push("\n[role_models]\n")
+    let role_keys = cfg.role_models.keys()
+    role_keys.sort()
+    for k in role_keys {
+        if let some(v) = cfg.role_models.get(k) {
+            sb.push("{toml_key(k)} = {toml_str(v)}\n")
+        }
+    }
+
+    let prov_keys = cfg.providers.keys()
+    prov_keys.sort()
+    for pid in prov_keys {
+        if let some(p) = cfg.providers.get(pid) {
+            sb.push("\n[providers.{toml_key(pid)}]\n")
+            sb.push("id = {toml_str(p.id)}\n")
+            sb.push("base_url = {toml_str(p.base_url)}\n")
+            sb.push("wire = {toml_str(p.wire)}\n")
+            sb.push("api_key_env = {toml_str(p.api_key_env)}\n")
+            if let some(k) = p.api_key {
+                sb.push("api_key = {toml_str(k)}\n")
+            }
+            sb.push("enabled = {p.enabled}\n")
+        }
+    }
+
+    let rem_keys = cfg.remotes.keys()
+    rem_keys.sort()
+    for rname in rem_keys {
+        if let some(r) = cfg.remotes.get(rname) {
+            sb.push("\n[remotes.{toml_key(rname)}]\n")
+            sb.push("name = {toml_str(r.name)}\n")
+            sb.push("url = {toml_str(r.url)}\n")
+            if let some(t) = r.token {
+                sb.push("token = {toml_str(t)}\n")
+            }
+            if let some(te) = r.token_env {
+                sb.push("token_env = {toml_str(te)}\n")
+            }
+        }
+    }
+
+    fs.write(path.join(home, "config.toml"), sb.to_str())?
+    return ok(())
+}
+
+/// Ensures `<home>/daemon.token` exists with a random 64-char hex bearer token and returns it.
+pub fn ensure_daemon_token(home: str) -> Result[str] {
+    fs.create_dir(home)?
+    let token_path = path.join(home, "daemon.token")
+    if fs.is_file(token_path) {
+        let existing = fs.read(token_path)?.trim()
+        if !existing.is_empty() {
+            return ok(existing)
+        }
+    }
+
+    let bb = BytesBuilder()
+    for _ in 0..32 {
+        bb.push(u8(rand.int(0, 256)))
+    }
+    let token = hex.encode(bb.to_bytes())
+    fs.write(token_path, "{token}\n")?
+    return ok(token)
+}

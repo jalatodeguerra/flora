@@ -1,0 +1,256 @@
+/// Shared USER.md, rules.toml, and per-bot profile management (SOUL.md, MEMORY.md, skills/, workspace/).
+import fs
+import path
+
+/// Lightweight metadata summary for a skill discovered under `<profile_dir>/skills/*/SKILL.md`.
+pub struct SkillSummary {
+    pub name: str
+    pub description: str
+    pub path: str
+}
+
+const DEFAULT_USER_MD = """# User Profile
+
+Preferences, working style, and environment notes shared across all Flora bots (read-only to bots).
+
+- Preferred response style: concise, technical, direct
+- Confirm destructive actions before executing
+"""
+
+const DEFAULT_RULES_TOML = """# Flora 3-tier guardrail policy & plain-English Auto-Review rules.
+# Bots have read-only visibility into this file; hard [never] rules are enforced in florad code.
+
+[never]
+paths = ["~/.ssh", "~/.aws", "~/.gnupg"]
+protected_files = ["rules.toml", "flora.db", "daemon.token"]
+commands = ["rm -rf /", "git push --force origin main", "git push --force origin master"]
+
+[[auto_review]]
+name = "allow-tests-and-reads"
+action = "allow"
+rule = "Auto-approve running read-only inspections, linters, formatters, and test suites."
+
+[[auto_review]]
+name = "ask-external-side-effects"
+action = "ask"
+rule = "Always ask the human before opening pull requests, pushing branches, or sending external messages."
+"""
+
+fn default_soul_md(name: str, role: str, is_coordinator: bool) -> str {
+    if is_coordinator {
+        return """# {name} — Main Coordinator (Chief of Staff)
+
+Role: {role}
+
+## Responsibilities
+- Act as the user's primary Chief of Staff across all Flora rooms, room groups, and tasks.
+- Delegate focused tasks to specialist bots and monitor shared Task Board dependencies.
+- Keep internal room chatter inside rooms; escalate only blockers, approvals, handoffs, budget alerts, and completed milestones.
+- Reply `NO_REPLY` on quiet heartbeats when no user-facing action is needed.
+"""
+    }
+    return """# {name}
+
+Role: {role}
+
+## Guidelines
+- Focus strictly on your assigned `{role}` responsibilities and workspace.
+- Read shared Blackboard specs by reference; never alter locked specifications.
+- Keep responses concise and evidence-based. Use `NO_REPLY` when an acknowledgment requires no action.
+"""
+}
+
+fn default_memory_md(name: str) -> str {
+    return """# {name} Memory
+
+Curated durable facts, project conventions, and lessons learned.
+"""
+}
+
+/// Ensures `<home>/USER.md`, `<home>/rules.toml`, and `<home>/bots/` exist with starter defaults.
+pub fn ensure_home_files(home: str) -> Result[()] {
+    fs.create_dir(home)?
+    fs.create_dir(path.join(home, "bots"))?
+
+    let user_path = path.join(home, "USER.md")
+    if !fs.exists(user_path) {
+        fs.write(user_path, DEFAULT_USER_MD)?
+    }
+
+    let rules_path = path.join(home, "rules.toml")
+    if !fs.exists(rules_path) {
+        fs.write(rules_path, DEFAULT_RULES_TOML)?
+    }
+
+    return ok(())
+}
+
+/// Ensures `<home>/bots/<name>/` exists with `SOUL.md`, `MEMORY.md`, `skills/`, and `workspace/`.
+/// Returns the bot's profile directory path.
+pub fn ensure_bot_profile(
+    home: str,
+    name: str,
+    role: str,
+    is_coordinator: bool,
+) -> Result[str] {
+    let profile_dir = path.join(path.join(home, "bots"), name)
+    fs.create_dir(profile_dir)?
+    fs.create_dir(path.join(profile_dir, "skills"))?
+    fs.create_dir(path.join(profile_dir, "workspace"))?
+
+    let soul_path = path.join(profile_dir, "SOUL.md")
+    if !fs.exists(soul_path) {
+        fs.write(soul_path, default_soul_md(name, role, is_coordinator))?
+    }
+
+    let memory_path = path.join(profile_dir, "MEMORY.md")
+    if !fs.exists(memory_path) {
+        fs.write(memory_path, default_memory_md(name))?
+    }
+
+    return ok(profile_dir)
+}
+
+/// Reads `<home>/USER.md` (returns empty string if missing).
+pub fn read_user_md(home: str) -> Result[str] {
+    let p = path.join(home, "USER.md")
+    if !fs.is_file(p) {
+        return ok("")
+    }
+    return fs.read(p)
+}
+
+/// Writes `<home>/USER.md`.
+pub fn write_user_md(home: str, content: str) -> Result[()] {
+    fs.create_dir(home)?
+    return fs.write(path.join(home, "USER.md"), content)
+}
+
+/// Reads `<profile_dir>/SOUL.md` (returns empty string if missing).
+pub fn read_bot_soul(profile_dir: str) -> Result[str] {
+    let p = path.join(profile_dir, "SOUL.md")
+    if !fs.is_file(p) {
+        return ok("")
+    }
+    return fs.read(p)
+}
+
+/// Writes `<profile_dir>/SOUL.md`.
+pub fn write_bot_soul(profile_dir: str, content: str) -> Result[()] {
+    fs.create_dir(profile_dir)?
+    return fs.write(path.join(profile_dir, "SOUL.md"), content)
+}
+
+/// Reads `<profile_dir>/MEMORY.md` (returns empty string if missing).
+pub fn read_bot_memory(profile_dir: str) -> Result[str] {
+    let p = path.join(profile_dir, "MEMORY.md")
+    if !fs.is_file(p) {
+        return ok("")
+    }
+    return fs.read(p)
+}
+
+/// Writes `<profile_dir>/MEMORY.md`.
+pub fn write_bot_memory(profile_dir: str, content: str) -> Result[()] {
+    fs.create_dir(profile_dir)?
+    return fs.write(path.join(profile_dir, "MEMORY.md"), content)
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return t[1..t.len() - 1]
+        }
+    }
+    return t
+}
+
+fn strip_heading_hashes(line: str) -> str {
+    let mut s = line.trim()
+    while s.starts_with("#") {
+        s = s[1..s.len()].trim_start()
+    }
+    return s
+}
+
+fn parse_skill_md(fallback_name: str, skill_path: str, content: str) -> SkillSummary {
+    let lines = content.lines()
+    let mut name = ""
+    let mut description = ""
+    let mut idx = 0
+
+    if lines.len() > 0 && lines[0].trim() == "---" {
+        idx = 1
+        while idx < lines.len() {
+            let line = lines[idx].trim()
+            idx += 1
+            if line == "---" {
+                break
+            }
+            if let some((k, v)) = line.split_once(":") {
+                let key = k.trim().to_lower()
+                let val = strip_quotes(v)
+                if key == "name" && name.is_empty() {
+                    name = val
+                } else if key == "description" && description.is_empty() {
+                    description = val
+                }
+            }
+        }
+    }
+
+    while idx < lines.len() {
+        let line = lines[idx].trim()
+        idx += 1
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#") {
+            if name.is_empty() {
+                name = strip_heading_hashes(line)
+            }
+            continue
+        }
+        if description.is_empty() {
+            description = line
+            break
+        }
+    }
+
+    if name.is_empty() {
+        name = fallback_name
+    }
+
+    return SkillSummary {
+        name: name,
+        description: description,
+        path: skill_path,
+    }
+}
+
+/// Scans `<profile_dir>/skills/*/SKILL.md` and extracts `name` and `description`
+/// from YAML frontmatter or the first Markdown heading and paragraph.
+pub fn list_bot_skill_summaries(profile_dir: str) -> Result[List[SkillSummary]] {
+    let skills_dir = path.join(profile_dir, "skills")
+    if !fs.is_dir(skills_dir) {
+        return ok([])
+    }
+
+    let entries = fs.list(skills_dir)?
+    entries.sort()
+    let out: List[SkillSummary] = []
+    for entry in entries {
+        let skill_dir = path.join(skills_dir, entry)
+        if !fs.is_dir(skill_dir) {
+            continue
+        }
+        let skill_path = path.join(skill_dir, "SKILL.md")
+        if !fs.is_file(skill_path) {
+            continue
+        }
+        let content = fs.read(skill_path)?
+        out.push(parse_skill_md(entry, skill_path, content))
+    }
+    return ok(out)
+}

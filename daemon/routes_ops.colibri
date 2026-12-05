@@ -1,0 +1,340 @@
+/// Operations, telemetry, rules, provider/model catalog, and global SSE `/v1/events` routes for `florad`.
+import fs
+import httpd
+import json
+import path
+import toml
+import core.config
+import core.events
+import core.json_util
+import daemon.context
+import providers.provider
+import providers.registry
+import storage.db
+
+fn merged_provider_entries(cfg: config.FloraConfig) -> Map[str, config.ProviderEntry] {
+    let merged = Map[str, config.ProviderEntry]()
+    for builtin in registry.builtin_providers() {
+        let base_url = if builtin.openai_base_url.is_empty() {
+            builtin.anthropic_base_url
+        } else {
+            builtin.openai_base_url
+        }
+        let wire_str = match builtin.wire {
+            OpenAiChat        => "openai"
+            AnthropicMessages => "anthropic"
+        }
+        merged[builtin.id] = config.ProviderEntry {
+            id: builtin.id,
+            base_url: base_url,
+            wire: wire_str,
+            api_key_env: builtin.api_key_env,
+            api_key: none,
+            enabled: true,
+        }
+    }
+    for (pid, entry) in cfg.providers {
+        merged[pid] = entry
+    }
+    return merged
+}
+
+fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
+    if let some(builtin) = registry.get_builtin_provider(entry.id) {
+        let trimmed_base = entry.base_url.trim()
+        let is_default_oc_root = entry.id == "opencode-go"
+            && trimmed_base == "https://opencode.ai/inference/go"
+        let is_default_base = trimmed_base.is_empty()
+            || trimmed_base == builtin.openai_base_url
+            || is_default_oc_root
+
+        let openai_url = if is_default_base { builtin.openai_base_url } else { trimmed_base }
+        let models_url = if is_default_base {
+            builtin.models_url
+        } else {
+            let clean = if trimmed_base.ends_with("/") && trimmed_base.len() > 1 {
+                trimmed_base[0..(trimmed_base.len() - 1)]
+            } else {
+                trimmed_base
+            }
+            "{clean}/models"
+        }
+        let env_name = if entry.api_key_env.trim().is_empty() {
+            builtin.api_key_env
+        } else {
+            entry.api_key_env
+        }
+        return provider.ProviderSpec {
+            id: builtin.id,
+            wire: builtin.wire,
+            openai_base_url: openai_url,
+            anthropic_base_url: builtin.anthropic_base_url,
+            models_url: models_url,
+            api_key_env: env_name,
+            default_headers: builtin.default_headers,
+            sticky_routing: builtin.sticky_routing,
+            send_opencode_session: builtin.send_opencode_session,
+            explicit_cache_control: builtin.explicit_cache_control,
+        }
+    }
+
+    let wire = if entry.wire.to_lower() == "anthropic"
+        || entry.wire.to_lower() == "anthropic_messages" {
+        provider.WireProtocol.AnthropicMessages
+    } else {
+        provider.WireProtocol.OpenAiChat
+    }
+    return registry.custom_provider_spec(entry.id, wire, entry.base_url, entry.api_key_env)
+}
+
+fn model_info_to_cache(m: provider.ModelInfo) -> db.ModelCacheRecord {
+    let caps = json_util.obj()
+    caps.set_bool("tools", m.supports_tools)
+    caps.set_bool("vision", m.supports_vision)
+    caps.set_bool("reasoning", m.supports_reasoning)
+
+    let eps: List[json.Value] = []
+    for ep in m.supported_endpoints {
+        eps.push(json.Value.str(ep))
+    }
+
+    return db.ModelCacheRecord {
+        provider_id: m.provider_id,
+        model_id: m.model_id,
+        display_name: m.display_name,
+        context_length: m.context_length,
+        capabilities_json: caps.to_stable_json(),
+        supported_endpoints_json: json_util.stable_encode(json.Value.list(eps)),
+    }
+}
+
+fn handle_health(ctx: context.DaemonContext, _req: httpd.Request) -> Result[httpd.Response] {
+    let bots = ctx.db.list_bots()?
+    let b = json_util.obj()
+    b.set_str("status", "ok")
+    b.set_str("version", ctx.version)
+    b.set_str("mode", ctx.mode)
+    b.set_int("bots_count", bots.len())
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_stats(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let mut bot_filter: str? = none
+    if let some(raw_bid) = req.query_value("bot_id") {
+        let trimmed = raw_bid.trim()
+        if !trimmed.is_empty() {
+            if let some(by_id) = ctx.db.get_bot_by_id(trimmed)? {
+                bot_filter = some(by_id.id)
+            } else if let some(by_name) = ctx.db.get_bot_by_name(trimmed)? {
+                bot_filter = some(by_name.id)
+            } else {
+                bot_filter = some(trimmed)
+            }
+        }
+    }
+    let stats = ctx.db.get_usage_stats(bot_filter)?
+    return ok(ctx.json_ok(ctx.usage_stats_to_json(stats)))
+}
+
+fn handle_get_rules(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let rules_path = path.join(ctx.home, "rules.toml")
+    let content = if fs.is_file(rules_path) { fs.read(rules_path)? } else { "" }
+    let b = json_util.obj()
+    b.set_str("content", content)
+    b.set_str("path", rules_path)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_put_rules(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    match toml.parse(content) {
+        ok(_)  => {}
+        err(e) => return err(httpd.fail(400, "invalid rules.toml syntax: {e.message()}"))
+    }
+    fs.create_dir(ctx.home)?
+    let rules_path = path.join(ctx.home, "rules.toml")
+    fs.write(rules_path, content)?
+
+    let ev_b = json_util.obj()
+    ev_b.set_str("path", rules_path)
+    let _ = ctx.bus.publish("rules_updated", none, none, none, ev_b.to_stable_json())
+
+    let b = json_util.obj()
+    b.set_str("content", content)
+    b.set_str("path", rules_path)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_list_providers(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let entries = merged_provider_entries(ctx.config)
+    let keys = entries.keys()
+    keys.sort()
+
+    let items: List[json.Value] = []
+    for pid in keys {
+        if let some(entry) = entries.get(pid) {
+            let spec = entry_to_spec(entry)
+            let configured = registry.resolve_api_key(spec, entry.api_key).is_some()
+            // SECURITY: never serialize raw api_key values in API responses.
+            let pb = json_util.obj()
+            pb.set_str("id", entry.id)
+            pb.set_str("base_url", entry.base_url)
+            pb.set_str("wire", entry.wire)
+            pb.set_str("api_key_env", entry.api_key_env)
+            pb.set_bool("enabled", entry.enabled)
+            pb.set_bool("configured", configured)
+            items.push(pb.build())
+        }
+    }
+
+    let b = json_util.obj()
+    b.set_list("providers", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_list_models(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let provider_filter = req.query_value("provider")
+    let query = req.query_value("q")
+    let models = ctx.db.search_cached_models(provider_filter, query)?
+
+    let items: List[json.Value] = []
+    for m in models {
+        items.push(ctx.model_cache_to_json(m))
+    }
+    let b = json_util.obj()
+    b.set_list("models", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_refresh_models(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body_opt = ctx.parse_opt_json_body(req)?
+    let target_provider: str? = match body_opt {
+        some(body) => match json_util.get_str(body, "provider_id") {
+            some(p) => {
+                let pt = p.trim()
+                if pt.is_empty() { none } else { some(pt) }
+            }
+            none => none
+        }
+        none => none
+    }
+
+    let entries = merged_provider_entries(ctx.config)
+    let to_fetch: List[config.ProviderEntry] = []
+
+    if let some(pid) = target_provider {
+        match entries.get(pid) {
+            some(entry) => to_fetch.push(entry)
+            none        => return err(httpd.fail(404, "provider not found: {pid}"))
+        }
+    } else {
+        let keys = entries.keys()
+        keys.sort()
+        for pid in keys {
+            if let some(entry) = entries.get(pid) {
+                if !entry.enabled {
+                    continue
+                }
+                let spec = entry_to_spec(entry)
+                if registry.resolve_api_key(spec, entry.api_key).is_some() {
+                    to_fetch.push(entry)
+                }
+            }
+        }
+    }
+
+    let mut total_updated = 0
+    let refreshed: List[json.Value] = []
+    let errors_map = json_util.obj()
+    let mut has_errors = false
+
+    for entry in to_fetch {
+        let spec = entry_to_spec(entry)
+        match registry.fetch_provider_models(spec, entry.api_key, 15.0) {
+            ok(infos) => {
+                let records: List[db.ModelCacheRecord] = []
+                for info in infos {
+                    records.push(model_info_to_cache(info))
+                }
+                let count = ctx.db.upsert_cached_models(entry.id, records)?
+                total_updated += count
+                refreshed.push(json.Value.str(entry.id))
+            }
+            err(e) => {
+                if target_provider.is_some() {
+                    return err(
+                        httpd.fail(502, "failed to refresh models for '{entry.id}': {e.message()}"),
+                    )
+                }
+                errors_map.set_str(entry.id, e.message())
+                has_errors = true
+            }
+        }
+    }
+
+    if total_updated > 0 {
+        let ev_b = json_util.obj()
+        ev_b.set_int("updated", total_updated)
+        ev_b.set_list("providers", refreshed)
+        let _ = ctx.bus.publish("models_refreshed", none, none, none, ev_b.to_stable_json())
+    }
+
+    let out = json_util.obj()
+    out.set_int("updated", total_updated)
+    out.set_list("providers_refreshed", refreshed)
+    if has_errors {
+        out.set_val("errors", errors_map.build())
+    }
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_events_sse(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let (sub_id, ch) = ctx.bus.subscribe()
+
+    let resp = httpd.stream(
+        200,
+        "text/event-stream",
+        fn(w) {
+            defer ctx.bus.unsubscribe(sub_id)
+            w.write_str("event: ready\ndata: " + r#"{"status":"connected"}"# + "\n\n")?
+            while true {
+                match task.select([ch], timeout: 15.0) {
+                    some((_, some(ev))) => {
+                        w.write_str(events.format_sse(ev))?
+                    }
+                    some((_, none)) => break
+                    none => {
+                        w.write_str(": keepalive\n\n")?
+                    }
+                }
+            }
+            return ok(())
+        },
+    )
+    resp.header("cache-control", "no-cache")
+    resp.header("x-accel-buffering", "no")
+    return ok(context.apply_cors(resp))
+}
+
+/// Registers all operational, catalog, rules, telemetry, and SSE event routes on `router`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/v1/health", fn(req) => handle_health(ctx, req))
+    router.get("/v1/stats", fn(req) => handle_stats(ctx, req))
+    router.get("/v1/rules", fn(req) => handle_get_rules(ctx, req))
+    router.put("/v1/rules", fn(req) => handle_put_rules(ctx, req))
+    router.get("/v1/providers", fn(req) => handle_list_providers(ctx, req))
+    router.get("/v1/models", fn(req) => handle_list_models(ctx, req))
+    router.post("/v1/models/refresh", fn(req) => handle_refresh_models(ctx, req))
+    router.get("/v1/events", fn(req) => handle_events_sse(ctx, req))
+}

@@ -1,0 +1,407 @@
+/// Anthropic Messages HTTP+SSE streaming wire adapter (supports Anthropic direct,
+/// Command Code `/messages`, OpenCode Go `/anthropic/v1/messages`, and BYOK Anthropic).
+///
+/// Includes automatic gateway fallback when a proxy rejects `cache_control` or `ttl`.
+import flora_native
+import json
+import core.json_util
+import core.types
+import providers.cache_policy
+import providers.provider
+
+class AnthToolAcc {
+    index: int
+    id: str
+    name: str
+    args: StrBuilder
+}
+
+fn has_header_ci(headers: Map[str, str], target_lower: str) -> bool {
+    for k in headers.keys() {
+        if k.to_lower() == target_lower {
+            return true
+        }
+    }
+    return false
+}
+
+fn extract_json_error(err_val: json.Value) -> str {
+    match err_val.kind() {
+        "string" => return err_val.as_str() or "unknown error"
+        "map" => {
+            if let some(msg) = json_util.get_str(err_val, "message") {
+                return msg
+            }
+            if let some(inner) = err_val.get("error") {
+                return extract_json_error(inner)
+            }
+            return json_util.stable_encode(err_val)
+        }
+        _ => return json_util.stable_encode(err_val)
+    }
+}
+
+fn extract_http_error(status: int, body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return "HTTP {status} from Anthropic Messages endpoint"
+    }
+    if let ok(parsed) = json.parse(trimmed) {
+        if let some(err_val) = parsed.get("error") {
+            let msg = extract_json_error(err_val)
+            return "HTTP {status}: {msg}"
+        }
+        if let some(msg) = json_util.get_str(parsed, "message") {
+            return "HTTP {status}: {msg}"
+        }
+    }
+    let snippet = if trimmed.len() > 300 { trimmed[0..300] } else { trimmed }
+    return "HTTP {status}: {snippet}"
+}
+
+fn should_fallback_cache_control(status: int, err_body: str) -> bool {
+    if status != 400 {
+        return false
+    }
+    let lower = err_body.to_lower()
+    return lower.contains("cache_control") || lower.contains("ttl")
+}
+
+fn process_anthropic_event(
+    event_name: str,
+    data_str: str,
+    text_sb: StrBuilder,
+    reasoning_sb: StrBuilder,
+    tool_accs: Map[int, AnthToolAcc],
+    finish_out: List[str],
+    usage_out: List[types.Usage],
+    on_event: fn(types.StreamEvent),
+) -> Result[bool] {
+    let trimmed = data_str.trim()
+    if trimmed.len() == 0 {
+        return ok(false)
+    }
+    if trimmed == "[DONE]" {
+        return ok(true)
+    }
+
+    let parsed = json.parse(trimmed)?
+    let ev_type = if event_name.len() > 0 {
+        event_name
+    } else {
+        json_util.get_str(parsed, "type") or ""
+    }
+
+    if ev_type == "ping" {
+        return ok(false)
+    }
+
+    if ev_type == "error" {
+        let msg = if let some(err_val) = parsed.get("error") {
+            extract_json_error(err_val)
+        } else {
+            json_util.get_str(parsed, "message") or "Anthropic stream error"
+        }
+        on_event(types.StreamEvent.Error(msg))
+        return err(msg)
+    }
+
+    if ev_type == "message_start" {
+        if let some(msg_obj) = parsed.get("message") {
+            if let some(u) = msg_obj.get("usage") {
+                let updated = types.Usage {
+                    input_tokens: json_util.get_int(u, "input_tokens") or 0,
+                    cache_read_tokens: json_util.get_int(u, "cache_read_input_tokens") or 0,
+                    cache_write_tokens: json_util.get_int(u, "cache_creation_input_tokens") or 0,
+                    output_tokens: json_util.get_int(u, "output_tokens") or 0,
+                    estimated_usd: usage_out[0].estimated_usd,
+                }
+                usage_out[0] = updated
+                on_event(types.StreamEvent.Usage(updated))
+            }
+        }
+        return ok(false)
+    }
+
+    if ev_type == "content_block_start" {
+        let idx = json_util.get_int(parsed, "index") or 0
+        if let some(cb) = parsed.get("content_block") {
+            let cb_type = json_util.get_str(cb, "type") or ""
+            if cb_type == "tool_use" {
+                let id = json_util.get_str(cb, "id") or ""
+                let name = json_util.get_str(cb, "name") or ""
+                let acc = AnthToolAcc {
+                    index: idx,
+                    id: id,
+                    name: name,
+                    args: StrBuilder(),
+                }
+                tool_accs[idx] = acc
+                on_event(types.StreamEvent.ToolCallStart(idx, id, name))
+            } else if cb_type == "text" {
+                if let some(txt) = json_util.get_str(cb, "text") {
+                    if txt.len() > 0 {
+                        text_sb.push(txt)
+                        on_event(types.StreamEvent.TextDelta(txt))
+                    }
+                }
+            } else if cb_type == "thinking" {
+                if let some(th) = json_util.get_str(cb, "thinking") {
+                    if th.len() > 0 {
+                        reasoning_sb.push(th)
+                        on_event(types.StreamEvent.ReasoningDelta(th))
+                    }
+                }
+            }
+        }
+        return ok(false)
+    }
+
+    if ev_type == "content_block_delta" {
+        let idx = json_util.get_int(parsed, "index") or 0
+        if let some(delta) = parsed.get("delta") {
+            let dtype = json_util.get_str(delta, "type") or ""
+            if dtype == "text_delta" {
+                if let some(txt) = json_util.get_str(delta, "text") {
+                    if txt.len() > 0 {
+                        text_sb.push(txt)
+                        on_event(types.StreamEvent.TextDelta(txt))
+                    }
+                }
+            } else if dtype == "thinking_delta" {
+                if let some(th) = json_util.get_str(delta, "thinking") {
+                    if th.len() > 0 {
+                        reasoning_sb.push(th)
+                        on_event(types.StreamEvent.ReasoningDelta(th))
+                    }
+                }
+            } else if dtype == "input_json_delta" {
+                if let some(pj) = json_util.get_str(delta, "partial_json") {
+                    if pj.len() > 0 {
+                        if let some(acc) = tool_accs.get(idx) {
+                            acc.args.push(pj)
+                        }
+                        on_event(types.StreamEvent.ToolCallDelta(idx, pj))
+                    }
+                }
+            }
+        }
+        return ok(false)
+    }
+
+    if ev_type == "message_delta" {
+        if let some(delta) = parsed.get("delta") {
+            if let some(sr) = json_util.get_str(delta, "stop_reason") {
+                if sr.len() > 0 {
+                    finish_out[0] = sr
+                }
+            }
+        }
+        if let some(u) = parsed.get("usage") {
+            let prev = usage_out[0]
+            let updated = types.Usage {
+                input_tokens: json_util.get_int(u, "input_tokens") or prev.input_tokens,
+                cache_read_tokens: json_util.get_int(u, "cache_read_input_tokens")
+                    or prev.cache_read_tokens,
+                cache_write_tokens: json_util.get_int(u, "cache_creation_input_tokens")
+                    or prev.cache_write_tokens,
+                output_tokens: json_util.get_int(u, "output_tokens") or prev.output_tokens,
+                estimated_usd: prev.estimated_usd,
+            }
+            usage_out[0] = updated
+            on_event(types.StreamEvent.Usage(updated))
+        }
+        return ok(false)
+    }
+
+    if ev_type == "message_stop" {
+        return ok(true)
+    }
+
+    return ok(false)
+}
+
+/// Opens an HTTP POST SSE stream to an Anthropic Messages endpoint, handling
+/// `anthropic-version`, provider auth (`x-api-key` vs `Authorization: Bearer`),
+/// automatic HTTP 400 `cache_control`/`ttl` fallback, and normalized SSE parsing.
+pub fn stream_anthropic_messages(
+    url: str,
+    api_key: str?,
+    extra_headers: Map[str, str],
+    req: provider.TurnRequest,
+    spec: provider.ProviderSpec,
+    timeout_secs: float,
+    on_event: fn(types.StreamEvent),
+) -> Result[provider.TurnResult] {
+    let headers = extra_headers.clone()
+    if !has_header_ci(headers, "content-type") {
+        headers["content-type"] = "application/json"
+    }
+    if !has_header_ci(headers, "accept") {
+        headers["accept"] = "text/event-stream"
+    }
+    if !has_header_ci(headers, "anthropic-version") {
+        headers["anthropic-version"] = "2023-06-01"
+    }
+    if let some(key) = api_key {
+        let missing_auth = !has_header_ci(headers, "authorization")
+            && !has_header_ci(headers, "x-api-key")
+        if key.len() > 0 && missing_auth {
+            if spec.id == "command-code" || spec.id == "opencode-go" {
+                headers["authorization"] = "Bearer {key}"
+            } else {
+                headers["x-api-key"] = key
+            }
+        }
+    }
+
+    let prefix_hash = cache_policy.compute_static_prefix_hash(req.tools, req.system_frozen)
+    let prefix_mutated = cache_policy.check_prefix_stability(
+        req.previous_prefix_hash,
+        prefix_hash,
+    )
+
+    let allow_cc = spec.explicit_cache_control && cache_policy.should_use_explicit_cache_control(
+        req.provider_id,
+        req.model_id,
+        provider.WireProtocol.AnthropicMessages,
+    )
+    let payload = cache_policy.build_anthropic_payload(req, spec, allow_cc)
+
+    let mut stream = flora_native.http_stream_open("POST", url, headers, payload, timeout_secs)?
+    let mut status = stream.status()
+    let mut degraded_cache_control = false
+
+    if allow_cc && status == 400 {
+        let err_body = stream.read_all() or ""
+        stream.close()
+        if should_fallback_cache_control(status, err_body) {
+            degraded_cache_control = true
+            let fallback_payload = cache_policy.build_anthropic_payload(req, spec, false)
+            stream = flora_native.http_stream_open(
+                "POST",
+                url,
+                headers,
+                fallback_payload,
+                timeout_secs,
+            )?
+            status = stream.status()
+        } else {
+            let msg = extract_http_error(status, err_body)
+            on_event(types.StreamEvent.Error(msg))
+            return err(msg)
+        }
+    }
+
+    defer stream.close()
+
+    if status < 200 || status >= 300 {
+        let err_body = stream.read_all() or ""
+        let msg = extract_http_error(status, err_body)
+        on_event(types.StreamEvent.Error(msg))
+        return err(msg)
+    }
+
+    let text_sb = StrBuilder()
+    let reasoning_sb = StrBuilder()
+    let tool_accs = Map[int, AnthToolAcc]()
+    let finish_out = [""]
+    let usage_out = [types.Usage.empty()]
+    let mut current_event = ""
+    let data_lines: List[str] = []
+    let mut stop_seen = false
+
+    while true {
+        match stream.read_line()? {
+            some(line) => {
+                if line == "" {
+                    if data_lines.len() > 0 {
+                        let joined = data_lines.join("\n")
+                        let ev = current_event
+                        current_event = ""
+                        data_lines.clear()
+                        let is_stop = process_anthropic_event(
+                            ev,
+                            joined,
+                            text_sb,
+                            reasoning_sb,
+                            tool_accs,
+                            finish_out,
+                            usage_out,
+                            on_event,
+                        )?
+                        if is_stop {
+                            stop_seen = true
+                            break
+                        }
+                    } else {
+                        current_event = ""
+                    }
+                } else if line.starts_with(":") {
+                    continue
+                } else if line.starts_with("event:") {
+                    let after = line[6..line.len()]
+                    current_event = after.trim()
+                } else if line.starts_with("data:") {
+                    let after = line[5..line.len()]
+                    let val = if after.starts_with(" ") {
+                        after[1..after.len()]
+                    } else {
+                        after
+                    }
+                    data_lines.push(val)
+                }
+            }
+            none => break
+        }
+    }
+
+    if !stop_seen && data_lines.len() > 0 {
+        let joined = data_lines.join("\n")
+        let _ = process_anthropic_event(
+            current_event,
+            joined,
+            text_sb,
+            reasoning_sb,
+            tool_accs,
+            finish_out,
+            usage_out,
+            on_event,
+        )?
+    }
+
+    let indices = tool_accs.keys()
+    indices.sort()
+    let final_tools: List[types.ToolCall] = []
+    for idx in indices {
+        if let some(acc) = tool_accs.get(idx) {
+            let args_s = acc.args.to_str()
+            final_tools.push(
+                types.ToolCall {
+                    id: acc.id,
+                    name: acc.name,
+                    arguments_json: if args_s.len() > 0 { args_s } else { r"{}" },
+                },
+            )
+        }
+    }
+
+    let mut finish = finish_out[0]
+    if finish.len() == 0 {
+        finish = if final_tools.len() > 0 { "tool_use" } else { "end_turn" }
+    }
+    on_event(types.StreamEvent.Done(finish))
+
+    return ok(
+        provider.TurnResult {
+            text: text_sb.to_str(),
+            reasoning: reasoning_sb.to_str(),
+            tool_calls: final_tools,
+            finish_reason: finish,
+            usage: usage_out[0],
+            prefix_hash: prefix_hash,
+            prefix_mutated: prefix_mutated,
+            degraded_cache_control: degraded_cache_control,
+        },
+    )
+}

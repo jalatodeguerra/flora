@@ -1,0 +1,863 @@
+/// Integration and unit tests for Milestone 1 Wave 1B:
+/// Providers, dual-wire routing, SSE streaming (OpenAI & Anthropic), 4-layer prompt caching,
+/// prefix hash mutation guards, gateway fallback, and live `/models` discovery.
+import fs
+import httpd
+import json
+import os
+import core.json_util
+import core.types
+import providers.cache_policy
+import providers.provider
+import providers.registry
+import providers.wire_openai
+
+fn server_guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn sample_tools() -> List[provider.ToolDef] {
+    let s1 = json
+        .parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)
+        .expect("schema 1")
+    let s2 = json
+        .parse(r#"{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}"#)
+        .expect("schema 2")
+    return [
+        provider.ToolDef { name: "shell_exec", description: "Run shell", input_schema: s2 },
+        provider.ToolDef { name: "read_file", description: "Read file", input_schema: s1 },
+    ]
+}
+
+fn sample_tools_reordered() -> List[provider.ToolDef] {
+    let tools = sample_tools()
+    return [tools[1], tools[0]]
+}
+
+test "M1 providers: parse_model_ref preserves nested slashes and handles bare IDs" {
+    let (p1, m1) = registry.parse_model_ref("openrouter/anthropic/claude-sonnet-4.5")
+    assert_eq(p1, "openrouter")
+    assert_eq(m1, "anthropic/claude-sonnet-4.5")
+
+    let (p2, m2) = registry.parse_model_ref("deepseek/deepseek-reasoner")
+    assert_eq(p2, "deepseek")
+    assert_eq(m2, "deepseek-reasoner")
+
+    let (p3, m3) = registry.parse_model_ref("opencode-go/deepseek-v4.1-flash")
+    assert_eq(p3, "opencode-go")
+    assert_eq(m3, "deepseek-v4.1-flash")
+
+    let (p4, m4) = registry.parse_model_ref("kimi-k3")
+    assert_eq(p4, "")
+    assert_eq(m4, "kimi-k3")
+}
+
+test "M1 providers: command-code auth.json reader supports apiKey, token, and access_token" {
+    let dir = os.temp_dir()
+    let p1 = "{dir}/flora_cc_auth_1.json"
+    let p2 = "{dir}/flora_cc_auth_2.json"
+    let p3 = "{dir}/flora_cc_auth_3.json"
+    defer {
+        let _ = fs.remove(p1)
+        let _ = fs.remove(p2)
+        let _ = fs.remove(p3)
+    }
+
+    fs.write(p1, r#"{"apiKey":"cc-key-1"}"#).expect("write p1")
+    fs.write(p2, r#"{"token":"cc-tok-2"}"#).expect("write p2")
+    fs.write(p3, r#"{"auth":{"access_token":"cc-acc-3"}}"#).expect("write p3")
+
+    assert_eq(registry.read_command_code_auth_file(p1), some("cc-key-1"))
+    assert_eq(registry.read_command_code_auth_file(p2), some("cc-tok-2"))
+    assert_eq(registry.read_command_code_auth_file(p3), some("cc-acc-3"))
+    assert_eq(registry.read_command_code_auth_file("{dir}/nonexistent_cc.json"), none)
+}
+
+test "M1 providers: prefix stability, tail_context isolation, and CACHE_PREFIX_MUTATION guard" {
+    let tools_a = sample_tools()
+    let tools_b = sample_tools_reordered()
+    let sys_v1 = "You are Flora Chief. Never leak secrets."
+    let sys_v2 = "You are Flora Chief. Updated rule."
+
+    // Tool order must not change static prefix hash or full prefix hash
+    let h_static_a = cache_policy.compute_static_prefix_hash(tools_a, sys_v1)
+    let h_static_b = cache_policy.compute_static_prefix_hash(tools_b, sys_v1)
+    assert_eq(h_static_a, h_static_b)
+    assert(!cache_policy.check_prefix_stability(some(h_static_a), h_static_b))
+
+    // Mutating system_frozen must trigger prefix mutation detection
+    let h_static_mut = cache_policy.compute_static_prefix_hash(tools_b, sys_v2)
+    assert(h_static_a != h_static_mut)
+    assert(cache_policy.check_prefix_stability(some(h_static_a), h_static_mut))
+    assert(!cache_policy.check_prefix_stability(none, h_static_mut))
+
+    // Layer 3 append-only history stability: growing history preserves prefix up to prev_len
+    let msg1 = provider.ChatMsg.user("Turn 1")
+    let msg2 = provider.ChatMsg.assistant("Reply 1")
+    let msg3 = provider.ChatMsg.user("Turn 2")
+
+    let hist_t1 = [msg1, msg2]
+    let hist_t2 = [msg1, msg2, msg3]
+    let h_hist_1 = cache_policy.compute_prefix_hash(tools_a, sys_v1, hist_t1)
+    let h_hist_2_prefix = cache_policy.compute_history_prefix_hash(tools_b, sys_v1, hist_t2, 2)
+    assert_eq(h_hist_1, h_hist_2_prefix)
+    assert(!cache_policy.check_prefix_stability(some(h_hist_1), h_hist_2_prefix))
+
+    // Mutating an earlier historical message breaks Layer 3 prefix stability
+    let hist_mutated = [provider.ChatMsg.user("Turn 1 EDITED"), msg2, msg3]
+    let h_hist_mut = cache_policy.compute_history_prefix_hash(tools_a, sys_v1, hist_mutated, 2)
+    assert(cache_policy.check_prefix_stability(some(h_hist_1), h_hist_mut))
+
+    // Dynamic tail_context must never alter Layer 1-2 static prefix hash or earlier JSON bytes
+    let ds = registry.deepseek_spec()
+    let req1 = provider.TurnRequest {
+        provider_id: ds.id,
+        model_id: "deepseek-chat",
+        thread_id: "th-1",
+        system_frozen: sys_v1,
+        tools: tools_a,
+        history: [msg1, msg2, msg3],
+        tail_context: some("now=10:00 branch=main"),
+    }
+    let req2 = provider.TurnRequest {
+        provider_id: ds.id,
+        model_id: "deepseek-chat",
+        thread_id: "th-1",
+        system_frozen: sys_v1,
+        tools: tools_b,
+        history: [msg1, msg2, msg3],
+        tail_context: some("now=10:05 branch=feat/x"),
+    }
+    let p1 = cache_policy.build_openai_payload(req1, ds, false)
+    let p2 = cache_policy.build_openai_payload(req2, ds, false)
+    assert(!p1.contains("cache_control"))
+    assert(!p1.contains(r#""role":"developer""#))
+    assert(p1.contains(r#""role":"system""#))
+    // Both payloads share identical prefix up to tail_context near the end
+    let tail1_idx = p1.find("now=10:00 branch=main").expect("tail1")
+    let tail2_idx = p2.find("now=10:05 branch=feat/x").expect("tail2")
+    assert_eq(tail1_idx, tail2_idx)
+    assert_eq(p1[0..tail1_idx], p2[0..tail2_idx])
+}
+
+fn run_openai_deepseek_client(
+    base: str,
+    server: httpd.Server,
+    captured_bodies: List[str],
+    results: List[provider.TurnResult],
+    events: List[types.StreamEvent],
+) {
+    defer server.stop()
+    let spec = provider.ProviderSpec {
+        id: "deepseek",
+        wire: provider.WireProtocol.OpenAiChat,
+        openai_base_url: "{base}/v1",
+        anthropic_base_url: "",
+        models_url: "{base}/v1/models",
+        api_key_env: "DEEPSEEK_API_KEY",
+        explicit_cache_control: false,
+    }
+
+    let prev_assistant = provider.ChatMsg {
+        role: "assistant",
+        content: "",
+        reasoning_content: some("Prior thought before tool call"),
+        tool_calls: [
+            types.ToolCall {
+                id: "call_prev",
+                name: "read_file",
+                arguments_json: r#"{"path":"README.md"}"#,
+            },
+        ],
+    }
+    let tool_res = provider.ChatMsg.tool_result("call_prev", some("read_file"), "Flora README")
+
+    let req = provider.TurnRequest {
+        provider_id: "deepseek",
+        model_id: "deepseek-reasoner",
+        thread_id: "th-ds-1",
+        system_frozen: "Frozen system prompt",
+        tools: sample_tools(),
+        history: [provider.ChatMsg.user("Inspect README"), prev_assistant, tool_res],
+        tail_context: some("branch: main"),
+    }
+
+    let res = registry
+        .execute_turn(
+            spec,
+            some("ds-test-key"),
+            req,
+            5.0,
+            fn(ev) { events.push(ev) },
+        )
+        .expect("deepseek turn")
+    results.push(res)
+
+    // Second turn with mutated system_frozen must flag prefix_mutated = true
+    let req2 = provider.TurnRequest {
+        provider_id: "deepseek",
+        model_id: "deepseek-reasoner",
+        thread_id: "th-ds-1",
+        system_frozen: "MUTATED system prompt",
+        tools: sample_tools(),
+        history: [provider.ChatMsg.user("Follow up")],
+        previous_prefix_hash: some(res.prefix_hash),
+    }
+    let res2 = registry
+        .execute_turn(spec, some("ds-test-key"), req2, 5.0, fn(_ev) {})
+        .expect("deepseek turn 2")
+    results.push(res2)
+    let _ = captured_bodies
+}
+
+test "M1 providers: DeepSeek OpenAI SSE streaming (reasoning, multi-chunk tool_calls, cache hit/miss, hygiene)" {
+    let captured_bodies: List[str] = []
+    let captured_auth: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            captured_auth.push(req.header("authorization") or "")
+            captured_bodies.push(req.text()?)
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"Think 1. "}}]}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"Think 2."}}]}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"content":"Hello "}}]}"# + "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"content":"world!"}}]}"# + "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        r#"data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":42,"prompt_cache_hit_tokens":900,"prompt_cache_miss_tokens":100}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            return ok(resp)
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let results: List[provider.TurnResult] = []
+    let events: List[types.StreamEvent] = []
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(
+        run_openai_deepseek_client(
+            "http://{server.addr()}",
+            server,
+            captured_bodies,
+            results,
+            events,
+        ),
+    )
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(captured_auth, ["Bearer ds-test-key", "Bearer ds-test-key"])
+    assert_eq(results.len(), 2)
+
+    let r1 = results[0]
+    assert_eq(r1.text, "Hello world!")
+    assert_eq(r1.reasoning, "Think 1. Think 2.")
+    assert_eq(r1.finish_reason, "tool_calls")
+    assert_eq(r1.tool_calls.len(), 1)
+    assert_eq(r1.tool_calls[0].id, "call_1")
+    assert_eq(r1.tool_calls[0].name, "read_file")
+    assert_eq(r1.tool_calls[0].arguments_json, r#"{"path":"a.txt"}"#)
+    assert_eq(r1.usage.input_tokens, 100)
+    assert_eq(r1.usage.cache_read_tokens, 900)
+    assert_eq(r1.usage.output_tokens, 42)
+    assert_eq(r1.usage.total_input_tokens(), 1000)
+    assert((r1.usage.cache_hit_pct() - 90.0).abs() < 0.001)
+    assert(!r1.prefix_mutated)
+
+    // DeepSeek hygiene: no cache_control, role=system, preserves prior reasoning_content
+    let body1 = captured_bodies[0]
+    assert(!body1.contains("cache_control"))
+    assert(body1.contains(r#""role":"system""#))
+    assert(!body1.contains(r#""role":"developer""#))
+    assert(body1.contains(r#""reasoning_content":"Prior thought before tool call""#))
+
+    // Second turn flagged CACHE_PREFIX_MUTATION
+    assert(results[1].prefix_mutated)
+
+    // Verify StreamEvents included ReasoningDelta, TextDelta, ToolCallStart, ToolCallDelta, Usage, Done
+    let mut saw_reasoning = false
+    let mut saw_text = false
+    let mut saw_tc_start = false
+    let mut saw_tc_delta = false
+    let mut saw_usage = false
+    let mut saw_done = false
+    for ev in events {
+        match ev {
+            ReasoningDelta(_)      => saw_reasoning = true
+            TextDelta(_)           => saw_text = true
+            ToolCallStart(_, _, _) => saw_tc_start = true
+            ToolCallDelta(_, _)    => saw_tc_delta = true
+            Usage(_)               => saw_usage = true
+            Done(_)                => saw_done = true
+            _                      => {}
+        }
+    }
+    assert(saw_reasoning && saw_text && saw_tc_start && saw_tc_delta && saw_usage && saw_done)
+}
+
+fn run_anthropic_fallback_client(
+    base: str,
+    server: httpd.Server,
+    results: List[provider.TurnResult],
+) {
+    defer server.stop()
+    let spec = registry.custom_provider_spec(
+        "anthropic-byok",
+        provider.WireProtocol.AnthropicMessages,
+        base,
+    )
+    let req = provider.TurnRequest {
+        provider_id: "anthropic-byok",
+        model_id: "claude-sonnet-4.5",
+        thread_id: "th-anth-1",
+        system_frozen: "Frozen Anthropic system block",
+        tools: sample_tools(),
+        history: [
+            provider.ChatMsg.user("First question"),
+            provider.ChatMsg.assistant("First answer"),
+            provider.ChatMsg.user("Second question"),
+        ],
+        tail_context: some("current_time=12:00"),
+        cache_ttl_1h: true,
+    }
+    let res = registry
+        .execute_turn(spec, some("anth-secret"), req, 5.0, fn(_ev) {})
+        .expect("anthropic turn with fallback")
+    results.push(res)
+}
+
+test "M1 providers: Anthropic 3-breakpoint cache_control, SSE thinking/tools/usage, and 400 fallback retry" {
+    let captured_bodies: List[str] = []
+    let captured_versions: List[str] = []
+    let captured_api_keys: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/v1/messages",
+        fn(req) {
+            captured_versions.push(req.header("anthropic-version") or "")
+            captured_api_keys.push(req.header("x-api-key") or "")
+            let body = req.text()?
+            captured_bodies.push(body)
+
+            // First request includes cache_control; simulate gateway rejecting cache_control with 400
+            if captured_bodies.len() == 1 {
+                let err_resp = httpd.text(
+                    400,
+                    r#"{"error":{"type":"invalid_request_error","message":"Unsupported field: cache_control with ttl"}}"#,
+                )
+                return ok(err_resp)
+            }
+
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: message_start\n")?
+                    w.write_str(
+                        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":800,"cache_creation_input_tokens":80,"output_tokens":0}}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_start\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Deep thought"}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_stop\n")?
+                    w.write_str(r#"data: {"type":"content_block_stop","index":0}"# + "\n\n")?
+                    w.write_str("event: content_block_start\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking file."}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_stop\n")?
+                    w.write_str(r#"data: {"type":"content_block_stop","index":1}"# + "\n\n")?
+                    w.write_str("event: content_block_start\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_delta\n")?
+                    w.write_str(
+                        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"Cargo.toml\"}"}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: content_block_stop\n")?
+                    w.write_str(r#"data: {"type":"content_block_stop","index":2}"# + "\n\n")?
+                    w.write_str("event: message_delta\n")?
+                    w.write_str(
+                        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":55}}"# +
+                            "\n\n",
+                    )?
+                    w.write_str("event: message_stop\n")?
+                    w.write_str(r#"data: {"type":"message_stop"}"# + "\n\n")?
+                    return ok(())
+                },
+            )
+            return ok(resp)
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let results: List[provider.TurnResult] = []
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(run_anthropic_fallback_client("http://{server.addr()}", server, results))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(captured_versions, ["2023-06-01", "2023-06-01"])
+    assert_eq(captured_api_keys, ["anth-secret", "anth-secret"])
+    assert_eq(captured_bodies.len(), 2)
+
+    // Verify 1st attempt had all 3 breakpoints & block-array system & tail_context at end
+    let req1_json = json.parse(captured_bodies[0]).expect("parse anth req 1")
+    let sys_list = json_util.get_list(req1_json, "system").expect("system block array")
+    assert_eq(sys_list.len(), 1)
+    assert(sys_list[0].get("cache_control").is_some())
+    assert_eq(
+        json_util.get_str(sys_list[0].get("cache_control").expect("cc"), "ttl"),
+        some("1h"),
+    )
+
+    let tools_list = json_util.get_list(req1_json, "tools").expect("tools")
+    assert_eq(tools_list.len(), 2)
+    // Sorted: read_file (no cache_control), shell_exec (has cache_control)
+    assert_eq(json_util.get_str(tools_list[0], "name"), some("read_file"))
+    assert(tools_list[0].get("cache_control").is_none())
+    assert_eq(json_util.get_str(tools_list[1], "name"), some("shell_exec"))
+    assert(tools_list[1].get("cache_control").is_some())
+
+    let msgs = json_util.get_list(req1_json, "messages").expect("messages")
+    assert_eq(msgs.len(), 3)
+    // Breakpoint 3 on msgs[1] (assistant "First answer"), NOT on msgs[0] or msgs[2]
+    let m0_blks = json_util.get_list(msgs[0], "content").expect("m0")
+    assert(m0_blks[0].get("cache_control").is_none())
+    let m1_blks = json_util.get_list(msgs[1], "content").expect("m1")
+    assert(m1_blks[0].get("cache_control").is_some())
+    let m2_blks = json_util.get_list(msgs[2], "content").expect("m2")
+    assert_eq(m2_blks.len(), 2)
+    assert_eq(json_util.get_str(m2_blks[1], "text"), some("current_time=12:00"))
+    assert(m2_blks[1].get("cache_control").is_none())
+
+    // Verify 2nd attempt (fallback) stripped all cache_control
+    assert(!captured_bodies[1].contains("cache_control"))
+
+    // Verify parsed SSE result
+    assert_eq(results.len(), 1)
+    let res = results[0]
+    assert(res.degraded_cache_control)
+    assert_eq(res.reasoning, "Deep thought")
+    assert_eq(res.text, "Checking file.")
+    assert_eq(res.finish_reason, "tool_use")
+    assert_eq(res.tool_calls.len(), 1)
+    assert_eq(res.tool_calls[0].id, "toolu_1")
+    assert_eq(res.tool_calls[0].name, "read_file")
+    assert_eq(res.tool_calls[0].arguments_json, r#"{"path":"Cargo.toml"}"#)
+    assert_eq(res.usage.input_tokens, 120)
+    assert_eq(res.usage.cache_read_tokens, 800)
+    assert_eq(res.usage.cache_write_tokens, 80)
+    assert_eq(res.usage.output_tokens, 55)
+    assert_eq(res.usage.total_input_tokens(), 1000)
+    assert((res.usage.cache_hit_pct() - 80.0).abs() < 0.001)
+}
+
+fn run_routing_and_headers_client(
+    base: str,
+    server: httpd.Server,
+    models_out: List[provider.ModelInfo],
+    results: List[provider.TurnResult],
+) {
+    defer server.stop()
+
+    // 1. OpenCode Go: User-Agent + x-opencode-session, no promptCacheKey, no cache_control on OpenAI wire
+    let oc_base = registry.opencode_go_spec()
+    let oc_spec = provider.ProviderSpec {
+        id: oc_base.id,
+        wire: oc_base.wire,
+        openai_base_url: "{base}/go/openai/v1",
+        anthropic_base_url: "{base}/go/anthropic",
+        models_url: "{base}/go/v1/models",
+        api_key_env: oc_base.api_key_env,
+        default_headers: oc_base.default_headers,
+        sticky_routing: oc_base.sticky_routing,
+        send_opencode_session: oc_base.send_opencode_session,
+        explicit_cache_control: oc_base.explicit_cache_control,
+    }
+    let oc_req = provider.TurnRequest {
+        provider_id: "opencode-go",
+        model_id: "deepseek-v4.1-flash",
+        thread_id: "thread-oc-99",
+        system_frozen: "OC system",
+        history: [provider.ChatMsg.user("hi")],
+    }
+    results.push(
+        registry
+            .execute_turn(oc_spec, some("oc_sk_123"), oc_req, 5.0, fn(_ev) {})
+            .expect("opencode-go turn"),
+    )
+
+    // 2. OpenRouter: sticky routing hygiene (no provider.order), Referer + X-Title, selective cache_control
+    let or_base = registry.openrouter_spec()
+    let or_spec = provider.ProviderSpec {
+        id: or_base.id,
+        wire: or_base.wire,
+        openai_base_url: "{base}/or/v1",
+        anthropic_base_url: "",
+        models_url: "{base}/or/v1/models",
+        api_key_env: or_base.api_key_env,
+        default_headers: or_base.default_headers,
+        sticky_routing: or_base.sticky_routing,
+        send_opencode_session: or_base.send_opencode_session,
+        explicit_cache_control: or_base.explicit_cache_control,
+    }
+    let or_claude_req = provider.TurnRequest {
+        provider_id: "openrouter",
+        model_id: "anthropic/claude-sonnet-4.5",
+        thread_id: "thread-or-1",
+        system_frozen: "OR Claude system",
+        history: [
+            provider.ChatMsg.user("q1"),
+            provider.ChatMsg.assistant("a1"),
+            provider.ChatMsg.user("q2"),
+        ],
+    }
+    results.push(
+        registry
+            .execute_turn(or_spec, some("or-key"), or_claude_req, 5.0, fn(_ev) {})
+            .expect("openrouter claude turn"),
+    )
+
+    // 3. Command Code: live /models fetch + dual-wire routing (claude -> /v1/messages, deepseek -> /v1/chat/completions, endpoint-driven routing)
+    let cc_base = registry.command_code_spec()
+    let cc_spec = provider.ProviderSpec {
+        id: cc_base.id,
+        wire: cc_base.wire,
+        openai_base_url: "{base}/provider/v1",
+        anthropic_base_url: "{base}/provider",
+        models_url: "{base}/provider/v1/models",
+        api_key_env: cc_base.api_key_env,
+        default_headers: cc_base.default_headers,
+        sticky_routing: cc_base.sticky_routing,
+        send_opencode_session: cc_base.send_opencode_session,
+        explicit_cache_control: cc_base.explicit_cache_control,
+    }
+    let fetched = registry
+        .fetch_provider_models(cc_spec, some("cc-tok"), 5.0)
+        .expect("fetch models")
+    for m in fetched {
+        models_out.push(m)
+    }
+
+    let cc_anth_req = provider.TurnRequest {
+        provider_id: "command-code",
+        model_id: "claude-sonnet-4.5",
+        thread_id: "th-cc-1",
+        system_frozen: "CC Claude system",
+        history: [provider.ChatMsg.user("hi")],
+    }
+    results.push(
+        registry
+            .execute_turn_with_catalog(
+                cc_spec,
+                some("cc-tok"),
+                cc_anth_req,
+                fetched,
+                5.0,
+                fn(_ev) {},
+            )
+            .expect("cc anthropic turn"),
+    )
+
+    let cc_oai_req = provider.TurnRequest {
+        provider_id: "command-code",
+        model_id: "deepseek/deepseek-chat",
+        thread_id: "th-cc-2",
+        system_frozen: "CC OpenAI system",
+        history: [provider.ChatMsg.user("hi")],
+    }
+    results.push(
+        registry
+            .execute_turn_with_catalog(
+                cc_spec,
+                some("cc-tok"),
+                cc_oai_req,
+                fetched,
+                5.0,
+                fn(_ev) {},
+            )
+            .expect("cc openai turn"),
+    )
+
+    // Also test supported_endpoints-driven routing for a non-claude model ID
+    let cc_ep_req = provider.TurnRequest {
+        provider_id: "command-code",
+        model_id: "custom-messages-only",
+        thread_id: "th-cc-3",
+        system_frozen: "CC endpoint system",
+        history: [provider.ChatMsg.user("hi")],
+    }
+    results.push(
+        registry
+            .execute_turn_with_catalog(cc_spec, some("cc-tok"), cc_ep_req, fetched, 5.0, fn(_ev) {})
+            .expect("cc endpoint-routed turn"),
+    )
+}
+
+test "M1 providers: OpenCode Go, OpenRouter sticky hygiene, Command Code dual-wire & /models catalog" {
+    let seen_routes: List[str] = []
+    let oc_headers: List[str] = []
+    let oc_bodies: List[str] = []
+    let or_headers: List[str] = []
+    let or_bodies: List[str] = []
+    let cc_anth_auth: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/go/openai/v1/chat/completions",
+        fn(req) {
+            seen_routes.push("opencode-openai")
+            oc_headers.push(req.header("user-agent") or "")
+            oc_headers.push(req.header("x-opencode-session") or "")
+            oc_bodies.push(req.text()?)
+            return ok(
+                httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            r#"data: {"choices":[{"index":0,"delta":{"content":"oc ok"},"finish_reason":"stop"}]}"# +
+                                "\n\n",
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                        return ok(())
+                    },
+                ),
+            )
+        },
+    )
+    router.post(
+        "/or/v1/chat/completions",
+        fn(req) {
+            seen_routes.push("openrouter-openai")
+            or_headers.push(req.header("http-referer") or "")
+            or_headers.push(req.header("x-title") or "")
+            or_bodies.push(req.text()?)
+            return ok(
+                httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            r#"data: {"choices":[{"index":0,"delta":{"content":"or ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":800}}}"# +
+                                "\n\n",
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                        return ok(())
+                    },
+                ),
+            )
+        },
+    )
+    router.get(
+        "/provider/v1/models",
+        fn(req) {
+            seen_routes.push("cc-models")
+            let _ = req.header("authorization")
+            let resp = httpd.text(
+                200,
+                r#"{"data":[{"id":"claude-sonnet-4.5","name":"Claude Sonnet 4.5","context_length":200000,"supports_tools":true,"supports_vision":true,"supported_endpoints":["/messages"]},{"id":"deepseek/deepseek-chat","name":"DeepSeek Chat","context_length":128000,"supports_tools":true,"supported_endpoints":["/chat/completions"]},{"id":"custom-messages-only","context_length":64000,"supported_endpoints":["/messages"]}]}"#,
+            )
+            resp.header("content-type", "application/json")
+            return ok(resp)
+        },
+    )
+    router.post(
+        "/provider/v1/messages",
+        fn(req) {
+            seen_routes.push("cc-anthropic")
+            cc_anth_auth.push(req.header("authorization") or "")
+            let _ = req.text()?
+            return ok(
+                httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str("event: content_block_delta\n")?
+                        w.write_str(
+                            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cc-anth ok"}}"# +
+                                "\n\n",
+                        )?
+                        w.write_str("event: message_stop\n")?
+                        w.write_str(r#"data: {"type":"message_stop"}"# + "\n\n")?
+                        return ok(())
+                    },
+                ),
+            )
+        },
+    )
+    router.post(
+        "/provider/v1/chat/completions",
+        fn(req) {
+            seen_routes.push("cc-openai")
+            let _ = req.text()?
+            return ok(
+                httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            r#"data: {"choices":[{"index":0,"delta":{"content":"cc-oai ok"},"finish_reason":"stop"}]}"# +
+                                "\n\n",
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                        return ok(())
+                    },
+                ),
+            )
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let models_out: List[provider.ModelInfo] = []
+    let results: List[provider.TurnResult] = []
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(run_routing_and_headers_client("http://{server.addr()}", server, models_out, results))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(
+        seen_routes,
+        [
+            "opencode-openai",
+            "openrouter-openai",
+            "cc-models",
+            "cc-anthropic",
+            "cc-openai",
+            "cc-anthropic",
+        ],
+    )
+
+    // OpenCode Go headers & hygiene
+    assert_eq(oc_headers, ["flora/0.1.0", "thread-oc-99"])
+    assert(!oc_bodies[0].contains("promptCacheKey"))
+    assert(!oc_bodies[0].contains("setCacheKey"))
+    assert(!oc_bodies[0].contains("cache_control"))
+
+    // OpenRouter headers, sticky hygiene, selective cache_control & cached_tokens parsing
+    assert_eq(or_headers, ["https://github.com/jalatodeguerra/flora", "Flora"])
+    assert(!or_bodies[0].contains(r#""provider""#))
+    assert(!or_bodies[0].contains(r#""order""#))
+    assert(or_bodies[0].contains("cache_control"))
+    assert_eq(results[1].usage.input_tokens, 200)
+    assert_eq(results[1].usage.cache_read_tokens, 800)
+    assert((results[1].usage.cache_hit_pct() - 80.0).abs() < 0.001)
+
+    // Command Code Bearer auth on /v1/messages & parsed model catalog
+    assert_eq(cc_anth_auth, ["Bearer cc-tok", "Bearer cc-tok"])
+    assert_eq(models_out.len(), 3)
+    assert_eq(models_out[0].model_id, "claude-sonnet-4.5")
+    assert_eq(models_out[0].context_length, 200000)
+    assert(models_out[0].supports_tools)
+    assert(models_out[0].supports_vision)
+    assert_eq(models_out[0].supported_endpoints, ["/messages"])
+
+    assert_eq(results[2].text, "cc-anth ok")
+    assert_eq(results[3].text, "cc-oai ok")
+    assert_eq(results[4].text, "cc-anth ok")
+}
+
+fn run_error_extraction_client(base: str, server: httpd.Server, errs: List[str]) {
+    defer server.stop()
+    let events: List[types.StreamEvent] = []
+    let res = wire_openai.stream_openai_chat(
+        "{base}/v1/chat/completions",
+        none,
+        Map[str, str](),
+        r#"{"model":"local-llama","messages":[],"stream":true}"#,
+        5.0,
+        fn(ev) { events.push(ev) },
+    )
+    match res {
+        ok(_)  => panic("expected HTTP 429 error")
+        err(e) => errs.push("{e}")
+    }
+    assert_eq(events.len(), 1)
+    match events[0] {
+        Error(m) => assert(m.contains("rate limit exceeded"))
+        _        => panic("expected StreamEvent.Error")
+    }
+}
+
+test "M1 providers: wire_openai extracts JSON error envelope cleanly on HTTP 4xx/5xx" {
+    let router = httpd.Router()
+    router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            let resp = httpd.text(
+                429,
+                r#"{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"429"}}"#,
+            )
+            resp.header("content-type", "application/json")
+            return ok(resp)
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let errs: List[str] = []
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(run_error_extraction_client("http://{server.addr()}", server, errs))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(errs.len(), 1)
+    assert(errs[0].contains("HTTP 429"))
+    assert(errs[0].contains("rate limit exceeded"))
+}

@@ -1,0 +1,289 @@
+/// Shared daemon state, bearer-token authentication, JSON response helpers, and record serializers.
+import httpd
+import json
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import storage.db
+
+/// Attaches CORS headers suitable for local CLI, Tauri desktop, and web clients.
+pub fn apply_cors(resp: httpd.Response) -> httpd.Response {
+    resp.header("access-control-allow-origin", "*")
+    resp.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    resp.header("access-control-allow-headers", "Authorization, Content-Type")
+    return resp
+}
+
+/// Builds a JSON response with deterministic sorted keys and CORS headers.
+pub fn json_response(status: int, val: json.Value) -> httpd.Response {
+    let body = json_util.stable_encode(val)
+    let resp = httpd.text(status, body)
+    resp.header("content-type", "application/json; charset=utf-8")
+    return apply_cors(resp)
+}
+
+/// Builds a JSON error envelope `{"error": msg}` with CORS headers.
+pub fn json_error_response(status: int, msg: str) -> httpd.Response {
+    let b = json_util.obj()
+    b.set_str("error", msg)
+    return json_response(status, b.build())
+}
+
+fn parse_json_or_empty_list(raw: str) -> json.Value {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return json.Value.list([])
+    }
+    return match json.parse(trimmed) {
+        ok(v)  => v
+        err(_) => json.Value.list([])
+    }
+}
+
+fn parse_json_or_empty_obj(raw: str) -> json.Value {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return match json.parse(trimmed) {
+        ok(v)  => v
+        err(_) => json.Value.map(Map[str, json.Value]())
+    }
+}
+
+fn parse_json_opt(raw_opt: str?) -> json.Value? {
+    if let some(raw) = raw_opt {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if let ok(v) = json.parse(trimmed) {
+                return some(v)
+            }
+        }
+    }
+    return none
+}
+
+/// Shared dependency container passed to all `florad` HTTP and SSE route handlers.
+pub class DaemonContext {
+    pub home: str
+    pub config: config.FloraConfig
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+    pub bearer_token: str
+    pub mode: str
+    pub version: str
+}
+
+impl DaemonContext {
+    /// Constructs a new `DaemonContext`.
+    pub fn new(
+        home: str,
+        config: config.FloraConfig,
+        db: db.FloraDb,
+        bus: events.EventBus,
+        bearer_token: str,
+        mode: str = "local",
+        version: str = "0.1.0",
+    ) -> DaemonContext {
+        return DaemonContext {
+            home: home,
+            config: config,
+            db: db,
+            bus: bus,
+            bearer_token: bearer_token,
+            mode: mode,
+            version: version,
+        }
+    }
+
+    /// Returns a `200 OK` JSON response.
+    pub fn json_ok(self, val: json.Value) -> httpd.Response => json_response(200, val)
+
+    /// Returns a `201 Created` JSON response.
+    pub fn json_created(self, val: json.Value) -> httpd.Response => json_response(201, val)
+
+    /// Returns an error JSON response with `status` and `{"error": msg}`.
+    pub fn json_error(self, status: int, msg: str) -> httpd.Response => json_error_response(
+        status,
+        msg,
+    )
+
+    /// Validates bearer authentication via `Authorization: Bearer <token>` header
+    /// or `?token=<token>` query parameter (for browser `EventSource` SSE clients).
+    pub fn require_auth(self, req: httpd.Request) -> Result[()] {
+        if self.bearer_token.is_empty() {
+            return err(httpd.fail(401, "daemon bearer token is not configured"))
+        }
+
+        if let some(auth_hdr) = req.header("authorization") {
+            let trimmed = auth_hdr.trim()
+            if trimmed.len() > 7 && trimmed[0..7].to_lower() == "bearer " {
+                let candidate = trimmed[7..trimmed.len()].trim()
+                if candidate == self.bearer_token {
+                    return ok(())
+                }
+            }
+        }
+
+        if let some(q_token) = req.query_value("token") {
+            if q_token.trim() == self.bearer_token {
+                return ok(())
+            }
+        }
+
+        return err(httpd.fail(401, "unauthorized: valid bearer token required"))
+    }
+
+    /// Parses a required JSON object request body, returning `400` on invalid or empty payloads.
+    pub fn parse_json_body(self, req: httpd.Request) -> Result[json.Value] {
+        let raw = req.text()?
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            return err(httpd.fail(400, "request body must not be empty"))
+        }
+        let parsed = match json.parse(trimmed) {
+            ok(v)  => v
+            err(e) => return err(httpd.fail(400, "invalid JSON body: {e.message()}"))
+        }
+        if parsed.kind() != "map" {
+            return err(httpd.fail(400, "JSON request body must be an object"))
+        }
+        return ok(parsed)
+    }
+
+    /// Parses an optional JSON object request body (`none` when body is empty).
+    pub fn parse_opt_json_body(self, req: httpd.Request) -> Result[json.Value?] {
+        let raw = req.text()?
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            return ok(none)
+        }
+        let parsed = match json.parse(trimmed) {
+            ok(v)  => v
+            err(e) => return err(httpd.fail(400, "invalid JSON body: {e.message()}"))
+        }
+        if parsed.kind() != "map" {
+            return err(httpd.fail(400, "JSON request body must be an object"))
+        }
+        return ok(some(parsed))
+    }
+
+    /// Resolves a bot by unique ID or slug name, returning `404` if not found.
+    pub fn resolve_bot(self, id_or_name: str) -> Result[db.BotRecord] {
+        if let some(by_id) = self.db.get_bot_by_id(id_or_name)? {
+            return ok(by_id)
+        }
+        if let some(by_name) = self.db.get_bot_by_name(id_or_name)? {
+            return ok(by_name)
+        }
+        return err(httpd.fail(404, "bot not found: {id_or_name}"))
+    }
+
+    /// Serializes a `BotRecord` to a deterministic `json.Value`.
+    pub fn bot_to_json(self, bot: db.BotRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", bot.id)
+        b.set_str("name", bot.name)
+        b.set_str("display_name", bot.display_name)
+        b.set_str("role", bot.role)
+        b.set_bool("is_coordinator", bot.is_coordinator)
+        b.set_str("profile_dir", bot.profile_dir)
+        b.set_str("engine", bot.engine)
+        b.set_str("provider_id", bot.provider_id)
+        b.set_str("model", bot.model)
+        b.set_str_opt("fast_model", bot.fast_model)
+        b.set_val("fallback_models", parse_json_or_empty_list(bot.fallback_models_json))
+        b.set_str_opt("acp_harness", bot.acp_harness)
+        b.set_str("toolset", bot.toolset)
+        b.set_val("mcp_allowlist", parse_json_or_empty_list(bot.mcp_allowlist_json))
+        b.set_str_opt("workspace_path", bot.workspace_path)
+        b.set_str("approval_policy", bot.approval_policy)
+        b.set_bool("learning_enabled", bot.learning_enabled)
+        b.set_val("mcp_servers", parse_json_or_empty_list(bot.mcp_servers_json))
+        b.set_str("created_at", bot.created_at)
+        b.set_str("updated_at", bot.updated_at)
+        return b.build()
+    }
+
+    /// Serializes a `ThreadRecord` to a deterministic `json.Value`.
+    pub fn thread_to_json(self, thread: db.ThreadRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", thread.id)
+        b.set_str_opt("bot_id", thread.bot_id)
+        b.set_str_opt("room_id", thread.room_id)
+        b.set_str("title", thread.title)
+        b.set_str_opt("model_override", thread.model_override)
+        b.set_str_opt("acp_session_id", thread.acp_session_id)
+        b.set_str("status", thread.status)
+        b.set_str_opt("handoff_note", thread.handoff_note)
+        b.set_bool("tainted", thread.tainted)
+        b.set_str_opt("last_prefix_hash", thread.last_prefix_hash)
+        b.set_str("created_at", thread.created_at)
+        b.set_str("updated_at", thread.updated_at)
+        return b.build()
+    }
+
+    /// Serializes a `MessageRecord` to a deterministic `json.Value`.
+    pub fn message_to_json(self, msg: db.MessageRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", msg.id)
+        b.set_str_opt("thread_id", msg.thread_id)
+        b.set_str_opt("room_id", msg.room_id)
+        b.set_str("sender_type", msg.sender_type)
+        b.set_str_opt("sender_bot_id", msg.sender_bot_id)
+        b.set_str_opt("from_room_id", msg.from_room_id)
+        b.set_str("role", msg.role)
+        b.set_str("content", msg.content)
+        b.set_str_opt("reasoning_content", msg.reasoning_content)
+        b.set_val_opt("tool_calls", parse_json_opt(msg.tool_calls_json))
+        b.set_str_opt("tool_call_id", msg.tool_call_id)
+        b.set_str_opt("model_used", msg.model_used)
+        b.set_val_opt("usage", parse_json_opt(msg.usage_json))
+        b.set_str("created_at", msg.created_at)
+        return b.build()
+    }
+
+    /// Serializes aggregated `UsageStats` to a deterministic `json.Value`.
+    pub fn usage_stats_to_json(self, stats: db.UsageStats) -> json.Value {
+        let b = json_util.obj()
+        b.set_int("input_tokens", stats.input_tokens)
+        b.set_int("cache_read_tokens", stats.cache_read_tokens)
+        b.set_int("cache_write_tokens", stats.cache_write_tokens)
+        b.set_int("output_tokens", stats.output_tokens)
+        b.set_float("estimated_usd", stats.estimated_usd)
+        b.set_float("cache_hit_pct", stats.cache_hit_pct)
+        b.set_int("message_count", stats.message_count)
+        return b.build()
+    }
+
+    /// Serializes a `ModelCacheRecord` to a deterministic `json.Value`.
+    pub fn model_cache_to_json(self, m: db.ModelCacheRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("provider_id", m.provider_id)
+        b.set_str("model_id", m.model_id)
+        b.set_str("display_name", m.display_name)
+        b.set_int("context_length", m.context_length)
+        b.set_val("capabilities", parse_json_or_empty_obj(m.capabilities_json))
+        b.set_val("supported_endpoints", parse_json_or_empty_list(m.supported_endpoints_json))
+        b.set_str("fetched_at", m.fetched_at)
+        return b.build()
+    }
+
+    /// Serializes a `SkillSummary` to a deterministic `json.Value`.
+    pub fn skill_summary_to_json(self, s: memory.SkillSummary) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("name", s.name)
+        b.set_str("description", s.description)
+        b.set_str("path", s.path)
+        return b.build()
+    }
+
+    /// Serializes a `RecallHit` to a deterministic `json.Value`.
+    pub fn recall_hit_to_json(self, hit: db.RecallHit) -> json.Value {
+        let b = json_util.obj()
+        b.set_float("rank", hit.rank)
+        b.set_val("message", self.message_to_json(hit.message))
+        return b.build()
+    }
+}

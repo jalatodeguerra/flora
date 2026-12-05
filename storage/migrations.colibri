@@ -1,0 +1,300 @@
+/// Versioned SQLite schema migrations for Flora (SQLite + FTS5).
+import datetime
+import sqlite
+
+const V1_SQL = """
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    is_coordinator INTEGER NOT NULL DEFAULT 0,
+    profile_dir TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT 'native',
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    fast_model TEXT,
+    fallback_models_json TEXT NOT NULL DEFAULT '[]',
+    acp_harness TEXT,
+    toolset TEXT NOT NULL DEFAULT 'coding',
+    mcp_allowlist_json TEXT NOT NULL DEFAULT '[]',
+    workspace_path TEXT,
+    approval_policy TEXT NOT NULL DEFAULT 'balanced',
+    learning_enabled INTEGER NOT NULL DEFAULT 1,
+    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    repo_path TEXT,
+    blueprint TEXT,
+    budget_usd_limit REAL,
+    budget_token_limit INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+    id TEXT PRIMARY KEY,
+    group_id TEXT REFERENCES room_groups(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT '',
+    lead_bot_id TEXT,
+    paused INTEGER NOT NULL DEFAULT 0,
+    max_hops INTEGER NOT NULL DEFAULT 12,
+    budget_usd_limit REAL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, bot_id)
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    title TEXT NOT NULL DEFAULT '',
+    model_override TEXT,
+    acp_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    handoff_note TEXT,
+    tainted INTEGER NOT NULL DEFAULT 0,
+    last_prefix_hash TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    sender_type TEXT NOT NULL DEFAULT 'user',
+    sender_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    from_room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    reasoning_content TEXT,
+    tool_calls_json TEXT,
+    tool_call_id TEXT,
+    model_used TEXT,
+    usage_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    reasoning_content,
+    content='messages',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content, reasoning_content)
+    VALUES (new.rowid, COALESCE(new.content, ''), COALESCE(new.reasoning_content, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, reasoning_content)
+    VALUES ('delete', old.rowid, COALESCE(old.content, ''), COALESCE(old.reasoning_content, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, reasoning_content)
+    VALUES ('delete', old.rowid, COALESCE(old.content, ''), COALESCE(old.reasoning_content, ''));
+    INSERT INTO messages_fts(rowid, content, reasoning_content)
+    VALUES (new.rowid, COALESCE(new.content, ''), COALESCE(new.reasoning_content, ''));
+END;
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES room_groups(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    assignee_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    reviewer_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'backlog',
+    git_branch TEXT,
+    worktree_path TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    depends_on_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, depends_on_task_id)
+);
+
+CREATE TABLE IF NOT EXISTS blackboard_docs (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES room_groups(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    locked INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (group_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    action_payload_json TEXT NOT NULL DEFAULT '{{}}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS routines (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    schedule_expr TEXT,
+    hook_name TEXT,
+    hook_secret_hash TEXT,
+    prompt TEXT NOT NULL,
+    model_override TEXT,
+    mode TEXT NOT NULL DEFAULT 'read_only',
+    quiet_no_reply INTEGER NOT NULL DEFAULT 1,
+    thread_mode TEXT NOT NULL DEFAULT 'reuse',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT,
+    last_run_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS model_cache (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    context_length INTEGER NOT NULL DEFAULT 0,
+    capabilities_json TEXT NOT NULL DEFAULT '{{}}',
+    supported_endpoints_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE,
+    thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    action_summary TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '{{}}',
+    risk_tier TEXT NOT NULL DEFAULT 'ask',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_scope TEXT,
+    resolved_by TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS approval_grants (
+    id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    pattern TEXT,
+    granted_by TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT,
+    thread_id TEXT,
+    room_id TEXT,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{{}}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rooms_group_id ON rooms(group_id);
+CREATE INDEX IF NOT EXISTS idx_threads_bot_id ON threads(bot_id);
+CREATE INDEX IF NOT EXISTS idx_threads_room_id ON threads(room_id);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages(room_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_group_id ON tasks(group_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_status ON drafts(status);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at);
+"""
+
+fn migrations_list() -> List[(int, str)] {
+    return [(1, V1_SQL)]
+}
+
+/// Applies all pending schema migrations idempotently and returns the count applied.
+pub fn migrate(db: sqlite.Database) -> Result[int] {
+    db.exec_batch("PRAGMA foreign_keys = ON;")?
+    db.exec_batch(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        """,
+    )?
+
+    let existing = db.query("SELECT version FROM schema_migrations ORDER BY version ASC")?
+    let applied = Set[int]()
+    for row in existing {
+        applied.add(row.get_int("version")?)
+    }
+
+    let mut newly_applied = 0
+    for (version, sql) in migrations_list() {
+        if applied.contains(version) {
+            continue
+        }
+        let now = datetime.to_iso(datetime.now())
+        db.transaction(
+            fn(tx) {
+                tx.exec_batch(sql)?
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    [.Int(version), .Str(now)],
+                )?
+                return ok(())
+            },
+        )?
+        newly_applied += 1
+    }
+
+    return ok(newly_applied)
+}
+
+/// Returns the highest applied migration version, or `0` if none have been applied.
+pub fn current_version(db: sqlite.Database) -> Result[int] {
+    let exists = db.query_one(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+    )?
+    if exists.is_none() {
+        return ok(0)
+    }
+    let row = db.query_one("SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations")?
+    return match row {
+        some(r) => ok(r.get_int("ver")?)
+        none    => ok(0)
+    }
+}

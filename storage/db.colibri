@@ -1,0 +1,802 @@
+/// SQLite persistence layer for Flora bots, threads, messages, FTS5 recall, model cache, and usage telemetry.
+import datetime
+import fs
+import hex
+import json
+import path
+import rand
+import sqlite
+import core.json_util
+import storage.migrations
+
+/// Stored bot configuration and profile metadata.
+pub struct BotRecord {
+    pub id: str = ""
+    pub name: str
+    pub display_name: str
+    pub role: str
+    pub is_coordinator: bool = false
+    pub profile_dir: str = ""
+    pub engine: str = "native"
+    pub provider_id: str
+    pub model: str
+    pub fast_model: str? = none
+    pub fallback_models_json: str = "[]"
+    pub acp_harness: str? = none
+    pub toolset: str = "coding"
+    pub mcp_allowlist_json: str = "[]"
+    pub workspace_path: str? = none
+    pub approval_policy: str = "balanced"
+    pub learning_enabled: bool = true
+    pub mcp_servers_json: str = "[]"
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+/// Stored conversation or room thread.
+pub struct ThreadRecord {
+    pub id: str = ""
+    pub bot_id: str? = none
+    pub room_id: str? = none
+    pub title: str = ""
+    pub model_override: str? = none
+    pub acp_session_id: str? = none
+    pub status: str = "idle"
+    pub handoff_note: str? = none
+    pub tainted: bool = false
+    pub last_prefix_hash: str? = none
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+/// Stored message within a DM thread or room.
+pub struct MessageRecord {
+    pub id: str = ""
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub sender_type: str = "user"
+    pub sender_bot_id: str? = none
+    pub from_room_id: str? = none
+    pub role: str
+    pub content: str = ""
+    pub reasoning_content: str? = none
+    pub tool_calls_json: str? = none
+    pub tool_call_id: str? = none
+    pub model_used: str? = none
+    pub usage_json: str? = none
+    pub created_at: str = ""
+}
+
+/// Full-text recall result paired with its SQLite FTS5 BM25 score.
+pub struct RecallHit {
+    pub message: MessageRecord
+    pub rank: float
+}
+
+/// Cached provider model catalog record.
+pub struct ModelCacheRecord {
+    pub provider_id: str
+    pub model_id: str
+    pub display_name: str
+    pub context_length: int = 0
+    pub capabilities_json: str = r"{}"
+    pub supported_endpoints_json: str = "[]"
+    pub fetched_at: str = ""
+}
+
+/// Aggregated token usage, cost, and prompt-cache hit-rate statistics.
+pub struct UsageStats {
+    pub input_tokens: int = 0
+    pub cache_read_tokens: int = 0
+    pub cache_write_tokens: int = 0
+    pub output_tokens: int = 0
+    pub estimated_usd: float = 0.0
+    pub cache_hit_pct: float = 0.0
+    pub message_count: int = 0
+}
+
+fn gen_id(prefix: str) -> str {
+    let bb = BytesBuilder()
+    for _ in 0..8 {
+        bb.push(u8(rand.int(0, 256)))
+    }
+    return "{prefix}_{hex.encode(bb.to_bytes())}"
+}
+
+fn now_iso() -> str => datetime.to_iso(datetime.now())
+
+fn opt_str_val(v: str?) -> sqlite.Value {
+    return match v {
+        some(s) => .Str(s)
+        none    => .Null
+    }
+}
+
+fn bool_int(b: bool) -> int {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+fn bool_val(b: bool) -> sqlite.Value => .Int(bool_int(b))
+
+fn row_to_bot(row: sqlite.Row) -> Result[BotRecord] {
+    return ok(
+        BotRecord {
+            id: row.get_str("id")?,
+            name: row.get_str("name")?,
+            display_name: row.get_str("display_name")?,
+            role: row.get_str("role")?,
+            is_coordinator: row.get_int("is_coordinator")? != 0,
+            profile_dir: row.get_str("profile_dir")?,
+            engine: row.get_str("engine")?,
+            provider_id: row.get_str("provider_id")?,
+            model: row.get_str("model")?,
+            fast_model: row.get_opt_str("fast_model")?,
+            fallback_models_json: row.get_str("fallback_models_json")?,
+            acp_harness: row.get_opt_str("acp_harness")?,
+            toolset: row.get_str("toolset")?,
+            mcp_allowlist_json: row.get_str("mcp_allowlist_json")?,
+            workspace_path: row.get_opt_str("workspace_path")?,
+            approval_policy: row.get_str("approval_policy")?,
+            learning_enabled: row.get_int("learning_enabled")? != 0,
+            mcp_servers_json: row.get_str("mcp_servers_json")?,
+            created_at: row.get_str("created_at")?,
+            updated_at: row.get_str("updated_at")?,
+        },
+    )
+}
+
+fn row_to_thread(row: sqlite.Row) -> Result[ThreadRecord] {
+    return ok(
+        ThreadRecord {
+            id: row.get_str("id")?,
+            bot_id: row.get_opt_str("bot_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            title: row.get_str("title")?,
+            model_override: row.get_opt_str("model_override")?,
+            acp_session_id: row.get_opt_str("acp_session_id")?,
+            status: row.get_str("status")?,
+            handoff_note: row.get_opt_str("handoff_note")?,
+            tainted: row.get_int("tainted")? != 0,
+            last_prefix_hash: row.get_opt_str("last_prefix_hash")?,
+            created_at: row.get_str("created_at")?,
+            updated_at: row.get_str("updated_at")?,
+        },
+    )
+}
+
+fn row_to_message(row: sqlite.Row) -> Result[MessageRecord] {
+    return ok(
+        MessageRecord {
+            id: row.get_str("id")?,
+            thread_id: row.get_opt_str("thread_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            sender_type: row.get_str("sender_type")?,
+            sender_bot_id: row.get_opt_str("sender_bot_id")?,
+            from_room_id: row.get_opt_str("from_room_id")?,
+            role: row.get_str("role")?,
+            content: row.get_str("content")?,
+            reasoning_content: row.get_opt_str("reasoning_content")?,
+            tool_calls_json: row.get_opt_str("tool_calls_json")?,
+            tool_call_id: row.get_opt_str("tool_call_id")?,
+            model_used: row.get_opt_str("model_used")?,
+            usage_json: row.get_opt_str("usage_json")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
+fn row_to_model_cache(row: sqlite.Row) -> Result[ModelCacheRecord] {
+    return ok(
+        ModelCacheRecord {
+            provider_id: row.get_str("provider_id")?,
+            model_id: row.get_str("model_id")?,
+            display_name: row.get_str("display_name")?,
+            context_length: row.get_int("context_length")?,
+            capabilities_json: row.get_str("capabilities_json")?,
+            supported_endpoints_json: row.get_str("supported_endpoints_json")?,
+            fetched_at: row.get_str("fetched_at")?,
+        },
+    )
+}
+
+/// High-level SQLite storage handle for Flora.
+pub class FloraDb {
+    db: sqlite.Database
+}
+
+impl FloraDb {
+    /// Opens (or creates) a file-backed Flora SQLite database and runs pending migrations.
+    pub fn open(db_path: str) -> Result[FloraDb] {
+        if let some(parent) = path.parent(db_path) {
+            if !parent.is_empty() && parent != "." {
+                fs.create_dir(parent)?
+            }
+        }
+        let db = sqlite.open(db_path)?
+        let _ = db.exec_batch("PRAGMA journal_mode = WAL;")
+        migrations.migrate(db)?
+        return ok(FloraDb { db: db })
+    }
+
+    /// Opens an in-memory Flora SQLite database and runs pending migrations.
+    pub fn open_memory() -> Result[FloraDb] {
+        let db = sqlite.open_memory()?
+        migrations.migrate(db)?
+        return ok(FloraDb { db: db })
+    }
+
+    /// Returns the underlying `sqlite.Database` handle.
+    pub fn raw(self) -> sqlite.Database => self.db
+
+    /// Closes the database connection.
+    pub fn close(self) -> Result[()] {
+        self.db.close()?
+        return ok(())
+    }
+
+    // ---- Bots ----
+
+    /// Inserts a new bot record and returns the persisted record.
+    pub fn create_bot(self, bot: BotRecord) -> Result[BotRecord] {
+        let now = now_iso()
+        let id = if bot.id.is_empty() { gen_id("bot") } else { bot.id }
+        let created_at = if bot.created_at.is_empty() { now } else { bot.created_at }
+        let updated_at = if bot.updated_at.is_empty() { now } else { bot.updated_at }
+
+        let stored = BotRecord {
+            id: id,
+            name: bot.name,
+            display_name: bot.display_name,
+            role: bot.role,
+            is_coordinator: bot.is_coordinator,
+            profile_dir: bot.profile_dir,
+            engine: bot.engine,
+            provider_id: bot.provider_id,
+            model: bot.model,
+            fast_model: bot.fast_model,
+            fallback_models_json: bot.fallback_models_json,
+            acp_harness: bot.acp_harness,
+            toolset: bot.toolset,
+            mcp_allowlist_json: bot.mcp_allowlist_json,
+            workspace_path: bot.workspace_path,
+            approval_policy: bot.approval_policy,
+            learning_enabled: bot.learning_enabled,
+            mcp_servers_json: bot.mcp_servers_json,
+            created_at: created_at,
+            updated_at: updated_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO bots (
+                    id, name, display_name, role, is_coordinator, profile_dir,
+                    engine, provider_id, model, fast_model, fallback_models_json,
+                    acp_harness, toolset, mcp_allowlist_json, workspace_path,
+                    approval_policy, learning_enabled, mcp_servers_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                .Str(stored.name),
+                .Str(stored.display_name),
+                .Str(stored.role),
+                bool_val(stored.is_coordinator),
+                .Str(stored.profile_dir),
+                .Str(stored.engine),
+                .Str(stored.provider_id),
+                .Str(stored.model),
+                opt_str_val(stored.fast_model),
+                .Str(stored.fallback_models_json),
+                opt_str_val(stored.acp_harness),
+                .Str(stored.toolset),
+                .Str(stored.mcp_allowlist_json),
+                opt_str_val(stored.workspace_path),
+                .Str(stored.approval_policy),
+                bool_val(stored.learning_enabled),
+                .Str(stored.mcp_servers_json),
+                .Str(stored.created_at),
+                .Str(stored.updated_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a bot by its unique ID.
+    pub fn get_bot_by_id(self, id: str) -> Result[BotRecord?] {
+        let row = self.db.query_one("SELECT * FROM bots WHERE id = ?", [.Str(id)])?
+        return match row {
+            some(r) => ok(some(row_to_bot(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Fetches a bot by its unique slug name.
+    pub fn get_bot_by_name(self, name: str) -> Result[BotRecord?] {
+        let row = self.db.query_one("SELECT * FROM bots WHERE name = ?", [.Str(name)])?
+        return match row {
+            some(r) => ok(some(row_to_bot(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists all bots ordered with coordinators first, then alphabetically by name.
+    pub fn list_bots(self) -> Result[List[BotRecord]] {
+        let rows = self.db.query(
+            "SELECT * FROM bots ORDER BY is_coordinator DESC, name ASC",
+        )?
+        let out: List[BotRecord] = []
+        for r in rows {
+            out.push(row_to_bot(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates a single bot's model (and optionally `provider_id`). Returns `true` if the bot existed.
+    pub fn update_bot_model(
+        self,
+        bot_id: str,
+        model: str,
+        provider_id: str? = none,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = match provider_id {
+            some(pid) => self.db.execute(
+                "UPDATE bots SET model = ?, provider_id = ?, updated_at = ? WHERE id = ?",
+                [.Str(model), .Str(pid), .Str(now), .Str(bot_id)],
+            )?
+            none => self.db.execute(
+                "UPDATE bots SET model = ?, updated_at = ? WHERE id = ?",
+                [.Str(model), .Str(now), .Str(bot_id)],
+            )?
+        }
+        return ok(changed > 0)
+    }
+
+    /// Bulk-updates models across bots matching `role`, `bot_names`, or `all = true`.
+    /// Returns the number of bots updated.
+    pub fn bulk_update_models(
+        self,
+        model: str,
+        role: str? = none,
+        bot_names: List[str]? = none,
+        all: bool = false,
+        provider_id: str? = none,
+    ) -> Result[int] {
+        let now = now_iso()
+        let set_clause = if provider_id.is_some() {
+            "UPDATE bots SET model = ?, provider_id = ?, updated_at = ?"
+        } else {
+            "UPDATE bots SET model = ?, updated_at = ?"
+        }
+        let base_params: List[sqlite.Value] = match provider_id {
+            some(pid) => [.Str(model), .Str(pid), .Str(now)]
+            none      => [.Str(model), .Str(now)]
+        }
+
+        if all {
+            let changed = self.db.execute(set_clause, base_params)?
+            return ok(changed)
+        }
+
+        let where_parts: List[str] = []
+        let params = base_params.clone()
+
+        if let some(r) = role {
+            where_parts.push("role = ?")
+            params.push(.Str(r))
+        }
+
+        if let some(names) = bot_names {
+            if names.is_empty() {
+                return ok(0)
+            }
+            let placeholders: List[str] = []
+            for n in names {
+                placeholders.push("?")
+                params.push(.Str(n))
+            }
+            where_parts.push("name IN ({placeholders.join(", ")})")
+        }
+
+        if where_parts.is_empty() {
+            return err("bulk_update_models requires role, bot_names, or all=true")
+        }
+
+        let sql = "{set_clause} WHERE {where_parts.join(" AND ")}"
+        let changed = self.db.execute(sql, params)?
+        return ok(changed)
+    }
+
+    /// Deletes a bot by ID. Returns `true` if a row was removed.
+    pub fn delete_bot(self, bot_id: str) -> Result[bool] {
+        let changed = self.db.execute("DELETE FROM bots WHERE id = ?", [.Str(bot_id)])?
+        return ok(changed > 0)
+    }
+
+    // ---- Threads ----
+
+    /// Creates a new thread and returns the persisted record.
+    pub fn create_thread(self, thread: ThreadRecord) -> Result[ThreadRecord] {
+        let now = now_iso()
+        let id = if thread.id.is_empty() { gen_id("thr") } else { thread.id }
+        let created_at = if thread.created_at.is_empty() { now } else { thread.created_at }
+        let updated_at = if thread.updated_at.is_empty() { now } else { thread.updated_at }
+
+        let stored = ThreadRecord {
+            id: id,
+            bot_id: thread.bot_id,
+            room_id: thread.room_id,
+            title: thread.title,
+            model_override: thread.model_override,
+            acp_session_id: thread.acp_session_id,
+            status: thread.status,
+            handoff_note: thread.handoff_note,
+            tainted: thread.tainted,
+            last_prefix_hash: thread.last_prefix_hash,
+            created_at: created_at,
+            updated_at: updated_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO threads (
+                    id, bot_id, room_id, title, model_override, acp_session_id,
+                    status, handoff_note, tainted, last_prefix_hash,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.bot_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.title),
+                opt_str_val(stored.model_override),
+                opt_str_val(stored.acp_session_id),
+                .Str(stored.status),
+                opt_str_val(stored.handoff_note),
+                bool_val(stored.tainted),
+                opt_str_val(stored.last_prefix_hash),
+                .Str(stored.created_at),
+                .Str(stored.updated_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a thread by ID.
+    pub fn get_thread(self, thread_id: str) -> Result[ThreadRecord?] {
+        let row = self.db.query_one("SELECT * FROM threads WHERE id = ?", [.Str(thread_id)])?
+        return match row {
+            some(r) => ok(some(row_to_thread(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists all threads belonging to `bot_id`, newest first.
+    pub fn list_bot_threads(self, bot_id: str) -> Result[List[ThreadRecord]] {
+        let rows = self.db.query(
+            "SELECT * FROM threads WHERE bot_id = ? ORDER BY updated_at DESC, rowid DESC",
+            [.Str(bot_id)],
+        )?
+        let out: List[ThreadRecord] = []
+        for r in rows {
+            out.push(row_to_thread(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates or clears a thread's `model_override`.
+    pub fn update_thread_model(self, thread_id: str, model_override: str?) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE threads SET model_override = ?, updated_at = ? WHERE id = ?",
+            [opt_str_val(model_override), .Str(now), .Str(thread_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Updates a thread's execution status and optional handoff note.
+    pub fn update_thread_status(
+        self,
+        thread_id: str,
+        status: str,
+        handoff_note: str? = none,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE threads SET status = ?, handoff_note = ?, updated_at = ? WHERE id = ?",
+            [.Str(status), opt_str_val(handoff_note), .Str(now), .Str(thread_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Updates a thread's `last_prefix_hash` for prompt-cache prefix guard checks.
+    pub fn update_thread_prefix_hash(self, thread_id: str, prefix_hash: str) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE threads SET last_prefix_hash = ?, updated_at = ? WHERE id = ?",
+            [.Str(prefix_hash), .Str(now), .Str(thread_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    // ---- Messages & FTS5 Recall ----
+
+    /// Appends a message to a thread or room, triggering FTS5 indexing automatically.
+    pub fn append_message(self, msg: MessageRecord) -> Result[MessageRecord] {
+        let now = now_iso()
+        let id = if msg.id.is_empty() { gen_id("msg") } else { msg.id }
+        let created_at = if msg.created_at.is_empty() { now } else { msg.created_at }
+
+        let stored = MessageRecord {
+            id: id,
+            thread_id: msg.thread_id,
+            room_id: msg.room_id,
+            sender_type: msg.sender_type,
+            sender_bot_id: msg.sender_bot_id,
+            from_room_id: msg.from_room_id,
+            role: msg.role,
+            content: msg.content,
+            reasoning_content: msg.reasoning_content,
+            tool_calls_json: msg.tool_calls_json,
+            tool_call_id: msg.tool_call_id,
+            model_used: msg.model_used,
+            usage_json: msg.usage_json,
+            created_at: created_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO messages (
+                    id, thread_id, room_id, sender_type, sender_bot_id, from_room_id,
+                    role, content, reasoning_content, tool_calls_json, tool_call_id,
+                    model_used, usage_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.thread_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.sender_type),
+                opt_str_val(stored.sender_bot_id),
+                opt_str_val(stored.from_room_id),
+                .Str(stored.role),
+                .Str(stored.content),
+                opt_str_val(stored.reasoning_content),
+                opt_str_val(stored.tool_calls_json),
+                opt_str_val(stored.tool_call_id),
+                opt_str_val(stored.model_used),
+                opt_str_val(stored.usage_json),
+                .Str(stored.created_at),
+            ],
+        )?
+
+        if let some(tid) = stored.thread_id {
+            self.db.execute(
+                "UPDATE threads SET updated_at = ? WHERE id = ?",
+                [.Str(now), .Str(tid)],
+            )?
+        }
+
+        return ok(stored)
+    }
+
+    /// Lists messages in a thread in chronological order.
+    pub fn list_messages(self, thread_id: str, limit: int = 200) -> Result[List[MessageRecord]] {
+        if limit <= 0 {
+            return ok([])
+        }
+        let rows = self.db.query(
+            "SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            [.Str(thread_id), .Int(limit)],
+        )?
+        let out: List[MessageRecord] = []
+        for r in rows {
+            out.push(row_to_message(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Recalls past messages relevant to `bot_id` using SQLite FTS5 `MATCH` ordered by `bm25(messages_fts)`.
+    pub fn recall_messages(
+        self,
+        bot_id: str,
+        query: str,
+        limit: int = 10,
+    ) -> Result[List[RecallHit]] {
+        let trimmed = query.trim()
+        if trimmed.is_empty() || limit <= 0 {
+            return ok([])
+        }
+        let rows = self.db.query(
+            """
+                SELECT m.id, m.thread_id, m.room_id, m.sender_type, m.sender_bot_id,
+                       m.from_room_id, m.role, m.content, m.reasoning_content,
+                       m.tool_calls_json, m.tool_call_id, m.model_used, m.usage_json,
+                       m.created_at, bm25(messages_fts) AS rank
+                FROM messages_fts
+                JOIN messages m ON m.rowid = messages_fts.rowid
+                LEFT JOIN threads t ON t.id = m.thread_id
+                WHERE messages_fts MATCH ?
+                  AND (
+                      t.bot_id = ?
+                      OR m.sender_bot_id = ?
+                      OR EXISTS (
+                          SELECT 1 FROM room_members rm
+                          WHERE rm.room_id = m.room_id AND rm.bot_id = ?
+                      )
+                  )
+                ORDER BY rank ASC
+                LIMIT ?
+                """,
+            [.Str(trimmed), .Str(bot_id), .Str(bot_id), .Str(bot_id), .Int(limit)],
+        )?
+        let out: List[RecallHit] = []
+        for r in rows {
+            out.push(
+                RecallHit {
+                    message: row_to_message(r)?,
+                    rank: r.get_float("rank")?,
+                },
+            )
+        }
+        return ok(out)
+    }
+
+    // ---- Model Cache ----
+
+    /// Inserts or updates cached model records for `provider_id`.
+    pub fn upsert_cached_models(
+        self,
+        provider_id: str,
+        models: List[ModelCacheRecord],
+    ) -> Result[int] {
+        let now = now_iso()
+        let count = self.db.transaction(
+            fn(tx) {
+                let mut n = 0
+                for m in models {
+                    let fetched = if m.fetched_at.is_empty() { now } else { m.fetched_at }
+                    tx.execute(
+                        """
+                                INSERT INTO model_cache (
+                                    provider_id, model_id, display_name, context_length,
+                                    capabilities_json, supported_endpoints_json, fetched_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                                    display_name = excluded.display_name,
+                                    context_length = excluded.context_length,
+                                    capabilities_json = excluded.capabilities_json,
+                                    supported_endpoints_json = excluded.supported_endpoints_json,
+                                    fetched_at = excluded.fetched_at
+                                """,
+                        [
+                            .Str(provider_id),
+                            .Str(m.model_id),
+                            .Str(m.display_name),
+                            .Int(m.context_length),
+                            .Str(m.capabilities_json),
+                            .Str(m.supported_endpoints_json),
+                            .Str(fetched),
+                        ],
+                    )?
+                    n += 1
+                }
+                return ok(n)
+            },
+        )?
+        return ok(count)
+    }
+
+    /// Searches cached models optionally filtered by `provider_id` and substring `query`.
+    pub fn search_cached_models(
+        self,
+        provider_filter: str? = none,
+        query: str? = none,
+    ) -> Result[List[ModelCacheRecord]] {
+        let clauses: List[str] = []
+        let params: List[sqlite.Value] = []
+
+        if let some(p) = provider_filter {
+            let pt = p.trim()
+            if !pt.is_empty() {
+                clauses.push("provider_id = ?")
+                params.push(.Str(pt))
+            }
+        }
+
+        if let some(q) = query {
+            let qt = q.trim().to_lower()
+            if !qt.is_empty() {
+                clauses.push("(LOWER(model_id) LIKE ? OR LOWER(display_name) LIKE ?)")
+                let pattern = "%{qt}%"
+                params.push(.Str(pattern))
+                params.push(.Str(pattern))
+            }
+        }
+
+        let sql = if clauses.is_empty() {
+            "SELECT * FROM model_cache ORDER BY provider_id ASC, model_id ASC"
+        } else {
+            "SELECT * FROM model_cache WHERE {clauses.join(" AND ")} ORDER BY provider_id ASC, model_id ASC"
+        }
+
+        let rows = self.db.query(sql, params)?
+        let out: List[ModelCacheRecord] = []
+        for r in rows {
+            out.push(row_to_model_cache(r)?)
+        }
+        return ok(out)
+    }
+
+    // ---- Usage & Cache Stats ----
+
+    /// Aggregates token usage, estimated USD, and prompt-cache hit percentage from `messages.usage_json`.
+    pub fn get_usage_stats(self, bot_id: str? = none) -> Result[UsageStats] {
+        let rows = match bot_id {
+            some(bid) => self.db.query(
+                """
+                SELECT m.usage_json
+                FROM messages m
+                LEFT JOIN threads t ON t.id = m.thread_id
+                WHERE m.usage_json IS NOT NULL
+                  AND m.usage_json != ''
+                  AND (t.bot_id = ? OR m.sender_bot_id = ?)
+                """,
+                [.Str(bid), .Str(bid)],
+            )?
+            none => self.db.query(
+                """
+                SELECT m.usage_json
+                FROM messages m
+                WHERE m.usage_json IS NOT NULL
+                  AND m.usage_json != ''
+                """,
+            )?
+        }
+
+        let mut input_tokens = 0
+        let mut cache_read_tokens = 0
+        let mut cache_write_tokens = 0
+        let mut output_tokens = 0
+        let mut estimated_usd = 0.0
+        let mut message_count = 0
+
+        for r in rows {
+            let raw = r.get_str("usage_json")?
+            let parsed = match json.parse(raw) {
+                ok(v)  => v
+                err(_) => continue
+            }
+            input_tokens += json_util.get_int(parsed, "input_tokens") or 0
+            cache_read_tokens += json_util.get_int(parsed, "cache_read_tokens") or 0
+            cache_write_tokens += json_util.get_int(parsed, "cache_write_tokens") or 0
+            output_tokens += json_util.get_int(parsed, "output_tokens") or 0
+            estimated_usd += json_util.get_float(parsed, "estimated_usd") or 0.0
+            message_count += 1
+        }
+
+        let total_in = input_tokens + cache_read_tokens + cache_write_tokens
+        let hit_pct = if total_in > 0 {
+            (float(cache_read_tokens) * 100.0) / float(total_in)
+        } else {
+            0.0
+        }
+
+        return ok(
+            UsageStats {
+                input_tokens: input_tokens,
+                cache_read_tokens: cache_read_tokens,
+                cache_write_tokens: cache_write_tokens,
+                output_tokens: output_tokens,
+                estimated_usd: estimated_usd,
+                cache_hit_pct: hit_pct,
+                message_count: message_count,
+            },
+        )
+    }
+}

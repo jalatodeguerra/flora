@@ -1,0 +1,541 @@
+/// Provider presets, model reference parsing, auth resolution, live `/models` discovery,
+/// dual-wire routing, and unified turn execution.
+import flora_native
+import fs
+import json
+import os
+import core.json_util
+import core.types
+import providers.cache_policy
+import providers.provider
+import providers.wire_anthropic
+import providers.wire_openai
+
+pub const USER_AGENT = "flora/0.1.0"
+pub const OPENROUTER_REFERER = "https://github.com/jalatodeguerra/flora"
+pub const OPENROUTER_TITLE = "Flora"
+
+fn trim_trailing_slashes(s: str) -> str {
+    let mut cur = s.trim()
+    while cur.ends_with("/") && cur.len() > 1 {
+        cur = cur[0..(cur.len() - 1)]
+    }
+    return cur
+}
+
+fn has_header_ci(headers: Map[str, str], target_lower: str) -> bool {
+    for k in headers.keys() {
+        if k.to_lower() == target_lower {
+            return true
+        }
+    }
+    return false
+}
+
+fn set_header_if_absent(headers: Map[str, str], key: str, val: str) {
+    if !has_header_ci(headers, key.to_lower()) {
+        headers[key] = val
+    }
+}
+
+/// Built-in preset for Command Code (dual OpenAI / Anthropic routing + auth.json fallback).
+pub fn command_code_spec() -> provider.ProviderSpec {
+    return provider.ProviderSpec {
+        id: "command-code",
+        wire: provider.WireProtocol.OpenAiChat,
+        openai_base_url: "https://api.commandcode.ai/provider/v1",
+        anthropic_base_url: "https://api.commandcode.ai/provider",
+        models_url: "https://api.commandcode.ai/provider/v1/models",
+        api_key_env: "COMMANDCODE_API_KEY",
+        default_headers: Map[str, str](),
+        sticky_routing: false,
+        send_opencode_session: false,
+        explicit_cache_control: true,
+    }
+}
+
+/// Built-in preset for OpenCode Go (`User-Agent`, `x-opencode-session`, dual wire).
+pub fn opencode_go_spec() -> provider.ProviderSpec {
+    return provider.ProviderSpec {
+        id: "opencode-go",
+        wire: provider.WireProtocol.OpenAiChat,
+        openai_base_url: "https://opencode.ai/inference/go/openai/v1",
+        anthropic_base_url: "https://opencode.ai/inference/go/anthropic",
+        models_url: "https://opencode.ai/inference/go/v1/models",
+        api_key_env: "OPENCODE_API_KEY",
+        default_headers: {"User-Agent": USER_AGENT},
+        sticky_routing: false,
+        send_opencode_session: true,
+        explicit_cache_control: true,
+    }
+}
+
+/// Built-in preset for OpenRouter (sticky routing hygiene + Referer/X-Title + selective cache_control).
+pub fn openrouter_spec() -> provider.ProviderSpec {
+    return provider.ProviderSpec {
+        id: "openrouter",
+        wire: provider.WireProtocol.OpenAiChat,
+        openai_base_url: "https://openrouter.ai/api/v1",
+        anthropic_base_url: "",
+        models_url: "https://openrouter.ai/api/v1/models",
+        api_key_env: "OPENROUTER_API_KEY",
+        default_headers: {"HTTP-Referer": OPENROUTER_REFERER, "X-Title": OPENROUTER_TITLE},
+        sticky_routing: true,
+        send_opencode_session: false,
+        explicit_cache_control: true,
+    }
+}
+
+/// Built-in preset for DeepSeek direct (automatic disk cache, never sends `cache_control`).
+pub fn deepseek_spec() -> provider.ProviderSpec {
+    return provider.ProviderSpec {
+        id: "deepseek",
+        wire: provider.WireProtocol.OpenAiChat,
+        openai_base_url: "https://api.deepseek.com/v1",
+        anthropic_base_url: "",
+        models_url: "https://api.deepseek.com/v1/models",
+        api_key_env: "DEEPSEEK_API_KEY",
+        default_headers: Map[str, str](),
+        sticky_routing: false,
+        send_opencode_session: false,
+        explicit_cache_control: false,
+    }
+}
+
+/// Constructs a custom BYOK `ProviderSpec` (e.g., Ollama, vLLM, Anthropic direct, OpenAI direct).
+pub fn custom_provider_spec(
+    id: str,
+    wire: provider.WireProtocol,
+    base_url: str,
+    api_key_env: str = "",
+    default_headers: Map[str, str] = Map[str, str](),
+    explicit_cache_control: bool? = none,
+) -> provider.ProviderSpec {
+    let trimmed = trim_trailing_slashes(base_url)
+    let use_cc = match explicit_cache_control {
+        some(v) => v
+        none    => wire == provider.WireProtocol.AnthropicMessages
+    }
+    return match wire {
+        OpenAiChat => provider.ProviderSpec {
+            id: id,
+            wire: wire,
+            openai_base_url: trimmed,
+            anthropic_base_url: "",
+            models_url: "{trimmed}/models",
+            api_key_env: api_key_env,
+            default_headers: default_headers,
+            sticky_routing: false,
+            send_opencode_session: false,
+            explicit_cache_control: use_cc,
+        }
+        AnthropicMessages => {
+            let m_url = if trimmed.ends_with("/v1") {
+                "{trimmed}/models"
+            } else {
+                "{trimmed}/v1/models"
+            }
+            provider.ProviderSpec {
+                id: id,
+                wire: wire,
+                openai_base_url: "",
+                anthropic_base_url: trimmed,
+                models_url: m_url,
+                api_key_env: api_key_env,
+                default_headers: default_headers,
+                sticky_routing: false,
+                send_opencode_session: false,
+                explicit_cache_control: use_cc,
+            }
+        }
+    }
+}
+
+/// Returns all built-in provider specifications.
+pub fn builtin_providers() -> List[provider.ProviderSpec] {
+    return [
+        command_code_spec(),
+        opencode_go_spec(),
+        openrouter_spec(),
+        deepseek_spec(),
+    ]
+}
+
+/// Looks up a built-in provider specification by ID.
+pub fn get_builtin_provider(id: str) -> provider.ProviderSpec? {
+    return match id.to_lower() {
+        "command-code" => some(command_code_spec())
+        "opencode-go"  => some(opencode_go_spec())
+        "openrouter"   => some(openrouter_spec())
+        "deepseek"     => some(deepseek_spec())
+        _              => none
+    }
+}
+
+/// Splits `"provider/model-id"` on the first `/`, preserving nested slashes inside
+/// OpenRouter model IDs (e.g. `"openrouter/anthropic/claude-sonnet-4.5"` ->
+/// `("openrouter", "anthropic/claude-sonnet-4.5")`).
+pub fn parse_model_ref(spec: str) -> (str, str) {
+    let trimmed = spec.trim()
+    if let some(idx) = trimmed.find("/") {
+        let p = trimmed[0..idx]
+        let m = trimmed[(idx + 1)..trimmed.len()]
+        return (p, m)
+    }
+    return ("", trimmed)
+}
+
+/// Reads an API key/token from a Command Code `auth.json` file
+/// checking `apiKey`, `token`, and `access_token`.
+pub fn read_command_code_auth_file(path: str) -> str? {
+    if !fs.exists(path) {
+        return none
+    }
+    let raw = match fs.read(path) {
+        ok(s)  => s
+        err(_) => return none
+    }
+    let parsed = match json.parse(raw) {
+        ok(v)  => v
+        err(_) => return none
+    }
+    for key in ["apiKey", "token", "access_token"] {
+        if let some(val) = json_util.get_str(parsed, key) {
+            if val.len() > 0 {
+                return some(val)
+            }
+        }
+    }
+    if let some(auth_obj) = parsed.get("auth") {
+        for key in ["apiKey", "token", "access_token"] {
+            if let some(val) = json_util.get_str(auth_obj, key) {
+                if val.len() > 0 {
+                    return some(val)
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// Resolves the API key from explicit override, environment variable, or Command Code
+/// `~/.commandcode/auth.json` fallback.
+pub fn resolve_api_key(spec: provider.ProviderSpec, explicit_key: str?) -> str? {
+    if let some(k) = explicit_key {
+        if k.len() > 0 {
+            return some(k)
+        }
+    }
+    if spec.api_key_env.len() > 0 {
+        if let some(ek) = os.env(spec.api_key_env) {
+            if ek.len() > 0 {
+                return some(ek)
+            }
+        }
+    }
+    if spec.id == "command-code" {
+        if let some(home) = os.env("HOME") {
+            return read_command_code_auth_file("{home}/.commandcode/auth.json")
+        }
+    }
+    return none
+}
+
+/// Resolves the target OpenAI Chat Completions URL from a provider's OpenAI base URL.
+pub fn build_openai_chat_url(base_url: str) -> str {
+    let trimmed = trim_trailing_slashes(base_url)
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed
+    }
+    return "{trimmed}/chat/completions"
+}
+
+/// Resolves the target Anthropic Messages URL from a provider's Anthropic base URL.
+pub fn build_anthropic_messages_url(base_url: str) -> str {
+    let trimmed = trim_trailing_slashes(base_url)
+    if trimmed.ends_with("/v1/messages") {
+        return trimmed
+    }
+    if trimmed.ends_with("/v1") {
+        return "{trimmed}/messages"
+    }
+    return "{trimmed}/v1/messages"
+}
+
+/// Determines the wire protocol to use for a specific model on a provider,
+/// inspecting `supported_endpoints` from `/models` if available or model ID conventions.
+pub fn resolve_wire_for_model(
+    spec: provider.ProviderSpec,
+    model_id: str,
+    catalog: List[provider.ModelInfo] = [],
+) -> provider.WireProtocol {
+    for entry in catalog {
+        let id_match = entry.model_id == model_id
+            && (entry.provider_id.len() == 0 || entry.provider_id == spec.id)
+        if id_match && entry.supported_endpoints.len() > 0 {
+            let mut has_messages = false
+            let mut has_chat = false
+            for ep in entry.supported_endpoints {
+                let low = ep.to_lower()
+                if low == "/messages" || low.ends_with("/messages") {
+                    has_messages = true
+                }
+                if low == "/chat/completions" || low.ends_with("/chat/completions") {
+                    has_chat = true
+                }
+            }
+            if has_messages && !has_chat && spec.anthropic_base_url.len() > 0 {
+                return provider.WireProtocol.AnthropicMessages
+            }
+            if has_chat && spec.openai_base_url.len() > 0 {
+                return provider.WireProtocol.OpenAiChat
+            }
+        }
+    }
+
+    if spec.id == "command-code" || spec.id == "opencode-go" {
+        let low = model_id.to_lower()
+        if low.contains("claude") && spec.anthropic_base_url.len() > 0 {
+            return provider.WireProtocol.AnthropicMessages
+        }
+    }
+
+    return spec.wire
+}
+
+fn parse_model_entry(spec: provider.ProviderSpec, item: json.Value) -> provider.ModelInfo? {
+    let model_id = match json_util.get_str(item, "id") {
+        some(s) => s
+        none => match json_util.get_str(item, "name") {
+            some(s2) => s2
+            none     => return none
+        }
+    }
+    let display_name = match json_util.get_str(item, "name") {
+        some(n) => n
+        none    => json_util.get_str(item, "display_name") or model_id
+    }
+    let context_length = json_util.get_int(item, "context_length")
+        or (
+            json_util.get_int(item, "context_window")
+                or (json_util.get_int(item, "max_context_tokens") or 0)
+        )
+
+    let supported_endpoints: List[str] = []
+    if let some(eps) = json_util.get_list(item, "supported_endpoints") {
+        for ep in eps {
+            if let some(ep_str) = ep.as_str() {
+                supported_endpoints.push(ep_str)
+            }
+        }
+    }
+
+    let mut supports_tools = json_util.get_bool(item, "supports_tools") or false
+    let mut supports_vision = json_util.get_bool(item, "supports_vision") or false
+    let mut supports_reasoning = json_util.get_bool(item, "supports_reasoning") or false
+
+    if let some(caps) = item.get("capabilities") {
+        if let some(b) = json_util.get_bool(caps, "tools") {
+            supports_tools = supports_tools || b
+        }
+        if let some(b) = json_util.get_bool(caps, "vision") {
+            supports_vision = supports_vision || b
+        }
+        if let some(b) = json_util.get_bool(caps, "reasoning") {
+            supports_reasoning = supports_reasoning || b
+        }
+    }
+
+    if let some(params) = json_util.get_list(item, "supported_parameters") {
+        for p in params {
+            if let some(ps) = p.as_str() {
+                if ps == "tools" {
+                    supports_tools = true
+                }
+                if ps == "reasoning" || ps == "include_reasoning" {
+                    supports_reasoning = true
+                }
+            }
+        }
+    }
+
+    let modal_list = match json_util.get_list(item, "input_modalities") {
+        some(l) => some(l)
+        none => match item.get("architecture") {
+            some(arch) => json_util.get_list(arch, "input_modalities")
+            none       => none
+        }
+    }
+    if let some(mods) = modal_list {
+        for m in mods {
+            if let some(ms) = m.as_str() {
+                if ms == "image" || ms == "vision" {
+                    supports_vision = true
+                }
+            }
+        }
+    }
+
+    let low = model_id.to_lower()
+    if low.contains("reasoner") || low.contains("thinking") || low.contains("-r1") {
+        supports_reasoning = true
+    }
+
+    return some(
+        provider.ModelInfo {
+            provider_id: spec.id,
+            model_id: model_id,
+            display_name: display_name,
+            context_length: context_length,
+            supports_tools: supports_tools,
+            supports_vision: supports_vision,
+            supports_reasoning: supports_reasoning,
+            supported_endpoints: supported_endpoints,
+        },
+    )
+}
+
+/// Fetches and parses a provider's live `/models` catalog.
+pub fn fetch_provider_models(
+    spec: provider.ProviderSpec,
+    api_key: str?,
+    timeout_secs: float,
+) -> Result[List[provider.ModelInfo]] {
+    let resolved_key = resolve_api_key(spec, api_key)
+    let headers = spec.default_headers.clone()
+    set_header_if_absent(headers, "accept", "application/json")
+    if spec.send_opencode_session {
+        set_header_if_absent(headers, "User-Agent", USER_AGENT)
+    }
+    if let some(k) = resolved_key {
+        if k.len() > 0 {
+            let is_direct_anth = spec.wire == provider.WireProtocol.AnthropicMessages
+                && spec.id != "command-code"
+                && spec.id != "opencode-go"
+            if is_direct_anth {
+                set_header_if_absent(headers, "x-api-key", k)
+                set_header_if_absent(headers, "anthropic-version", "2023-06-01")
+            } else {
+                set_header_if_absent(headers, "authorization", "Bearer {k}")
+            }
+        }
+    }
+
+    let stream = flora_native.http_stream_open("GET", spec.models_url, headers, "", timeout_secs)?
+    defer stream.close()
+
+    let status = stream.status()
+    let body = stream.read_all()?
+    if status < 200 || status >= 300 {
+        return err("HTTP {status} fetching models from {spec.models_url}: {body}")
+    }
+
+    let parsed = json.parse(body)?
+    let raw_items = match json_util.get_list(parsed, "data") {
+        some(xs) => xs
+        none => match json_util.get_list(parsed, "models") {
+            some(ms) => ms
+            none     => parsed.as_list() or []
+        }
+    }
+
+    let models: List[provider.ModelInfo] = []
+    for item in raw_items {
+        if let some(info) = parse_model_entry(spec, item) {
+            models.push(info)
+        }
+    }
+    return ok(models)
+}
+
+fn build_turn_headers(spec: provider.ProviderSpec, req: provider.TurnRequest) -> Map[str, str] {
+    let headers = spec.default_headers.clone()
+    if spec.send_opencode_session || spec.id == "opencode-go" {
+        set_header_if_absent(headers, "User-Agent", USER_AGENT)
+        if req.thread_id.len() > 0 {
+            set_header_if_absent(headers, "x-opencode-session", req.thread_id)
+        }
+    }
+    if spec.id == "openrouter" {
+        set_header_if_absent(headers, "HTTP-Referer", OPENROUTER_REFERER)
+        set_header_if_absent(headers, "X-Title", OPENROUTER_TITLE)
+    }
+    return headers
+}
+
+/// Executes a streaming LLM turn against `spec` using an optional model catalog for
+/// endpoint-based wire routing, full provider headers, and deterministic cache policy.
+pub fn execute_turn_with_catalog(
+    spec: provider.ProviderSpec,
+    api_key: str?,
+    req: provider.TurnRequest,
+    catalog: List[provider.ModelInfo],
+    timeout_secs: float,
+    on_event: fn(types.StreamEvent),
+) -> Result[provider.TurnResult] {
+    let resolved_key = resolve_api_key(spec, api_key)
+    let wire = resolve_wire_for_model(spec, req.model_id, catalog)
+    let headers = build_turn_headers(spec, req)
+
+    let prefix_hash = cache_policy.compute_static_prefix_hash(req.tools, req.system_frozen)
+    let prefix_mutated = cache_policy.check_prefix_stability(
+        req.previous_prefix_hash,
+        prefix_hash,
+    )
+
+    return match wire {
+        AnthropicMessages => {
+            let url = build_anthropic_messages_url(spec.anthropic_base_url)
+            wire_anthropic.stream_anthropic_messages(
+                url,
+                resolved_key,
+                headers,
+                req,
+                spec,
+                timeout_secs,
+                on_event,
+            )
+        }
+        OpenAiChat => {
+            let url = build_openai_chat_url(spec.openai_base_url)
+            let allow_cc = spec.explicit_cache_control
+                && cache_policy.should_use_explicit_cache_control(
+                    spec.id,
+                    req.model_id,
+                    wire,
+                )
+            let payload = cache_policy.build_openai_payload(req, spec, allow_cc)
+            let res = wire_openai.stream_openai_chat(
+                url,
+                resolved_key,
+                headers,
+                payload,
+                timeout_secs,
+                on_event,
+            )?
+            ok(
+                provider.TurnResult {
+                    text: res.text,
+                    reasoning: res.reasoning,
+                    tool_calls: res.tool_calls,
+                    finish_reason: res.finish_reason,
+                    usage: res.usage,
+                    prefix_hash: prefix_hash,
+                    prefix_mutated: prefix_mutated,
+                    degraded_cache_control: res.degraded_cache_control,
+                },
+            )
+        }
+    }
+}
+
+/// Executes a streaming LLM turn against `spec` with full headers and cache policy.
+pub fn execute_turn(
+    spec: provider.ProviderSpec,
+    api_key: str?,
+    req: provider.TurnRequest,
+    timeout_secs: float,
+    on_event: fn(types.StreamEvent),
+) -> Result[provider.TurnResult] {
+    return execute_turn_with_catalog(spec, api_key, req, [], timeout_secs, on_event)
+}

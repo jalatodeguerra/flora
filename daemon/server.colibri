@@ -1,0 +1,53 @@
+/// HTTP + SSE daemon router builder, CORS/error middleware, and TCP listener binding.
+import httpd
+import daemon.context
+import daemon.routes_bots
+import daemon.routes_ops
+
+/// Formats a host and port into a `host:port` (or `[ipv6]:port`) bind address.
+pub fn format_bind_addr(host: str, port: int) -> str {
+    let h = host.trim()
+    if h.is_empty() {
+        return "127.0.0.1:{port}"
+    }
+    if h.contains(":") && !h.starts_with("[") {
+        return "[{h}]:{port}"
+    }
+    return "{h}:{port}"
+}
+
+/// Builds the `httpd.Router` with all `florad` v1 routes and JSON 404/405 handlers.
+pub fn build_router(ctx: context.DaemonContext) -> httpd.Router {
+    let router = httpd.Router()
+    router.not_found(fn(req) => ok(ctx.json_error(404, "not found: {req.path}")))
+    router.method_not_allowed(
+        fn(req, _allowed) => ok(ctx.json_error(405, "method not allowed: {req.method} {req.path}")),
+    )
+
+    routes_ops.register(router, ctx)
+    routes_bots.register(router, ctx)
+    return router
+}
+
+/// Wraps the daemon router with CORS headers and uniform JSON error envelopes.
+pub fn build_handler(ctx: context.DaemonContext) -> httpd.Handler {
+    let inner = build_router(ctx).handler()
+    return fn(req) {
+        return match inner(req) {
+            ok(resp) => ok(context.apply_cors(resp))
+            err(e) => match e.as[httpd.Failure]() {
+                some(f) => ok(ctx.json_error(f.status, f.message))
+                none    => ok(ctx.json_error(500, e.message()))
+            }
+        }
+    }
+}
+
+/// Binds an `httpd.Server` on `host:port` (pass `port = 0` for an ephemeral test port).
+pub fn start_server(
+    _ctx: context.DaemonContext,
+    host: str,
+    port: int,
+) -> Result[httpd.Server] {
+    return httpd.listen(format_bind_addr(host, port))
+}

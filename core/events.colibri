@@ -1,0 +1,164 @@
+/// In-process pub/sub event bus and SSE frame formatting for `florad`.
+import json
+import core.json_util
+
+/// Multiplexed daemon event emitted over `GET /v1/events`.
+pub struct DaemonEvent {
+    pub id: int
+    pub event_type: str
+    pub bot_id: str? = none
+    pub thread_id: str? = none
+    pub room_id: str? = none
+    pub payload_json: str = r"{}"
+}
+
+/// Formats a `DaemonEvent` as a single Server-Sent Events frame (`id`, `event`, `data`).
+pub fn format_sse(ev: DaemonEvent) -> str {
+    let b = json_util.obj()
+    b.set_int("id", ev.id)
+    b.set_str("event_type", ev.event_type)
+    b.set_str_opt("bot_id", ev.bot_id)
+    b.set_str_opt("thread_id", ev.thread_id)
+    b.set_str_opt("room_id", ev.room_id)
+
+    let raw_payload = ev.payload_json.trim()
+    if raw_payload.is_empty() {
+        b.set_val("payload", json.Value.map(Map[str, json.Value]()))
+    } else {
+        match json.parse(raw_payload) {
+            ok(v)  => b.set_val("payload", v)
+            err(_) => b.set_str("payload", ev.payload_json)
+        }
+    }
+
+    let data_json = b.to_stable_json()
+    return "id: {ev.id}\nevent: {ev.event_type}\ndata: {data_json}\n\n"
+}
+
+/// Non-blocking fan-out event bus backed by bounded per-subscriber channels.
+pub class EventBus {
+    next_event_id: int
+    next_sub_id: int
+    capacity: int
+    subscribers: Map[int, Channel[DaemonEvent]]
+    closed: bool
+}
+
+impl EventBus {
+    /// Creates a new `EventBus` with bounded per-subscriber channel capacity.
+    pub fn new(capacity: int = 128) -> EventBus {
+        let cap = if capacity < 1 { 1 } else { capacity }
+        return EventBus {
+            next_event_id: 1,
+            next_sub_id: 1,
+            capacity: cap,
+            subscribers: Map[int, Channel[DaemonEvent]](),
+            closed: false,
+        }
+    }
+
+    /// Registers a new subscriber and returns `(sub_id, channel)`.
+    pub fn subscribe(self) -> (int, Channel[DaemonEvent]) {
+        let sub_id = self.next_sub_id
+        self.next_sub_id += 1
+        let ch = Channel[DaemonEvent](capacity: self.capacity)
+        if self.closed {
+            ch.close()
+            return (sub_id, ch)
+        }
+        self.subscribers[sub_id] = ch
+        return (sub_id, ch)
+    }
+
+    /// Removes and closes the subscriber channel for `sub_id`.
+    pub fn unsubscribe(self, sub_id: int) {
+        if let some(ch) = self.subscribers.remove(sub_id) {
+            ch.close()
+        }
+    }
+
+    /// Returns the number of active subscribers.
+    pub fn subscriber_count(self) -> int => self.subscribers.len()
+
+    /// Closes all active subscriber channels and marks the bus closed.
+    pub fn close_all(self) {
+        self.closed = true
+        let keys = self.subscribers.keys()
+        for k in keys {
+            if let some(ch) = self.subscribers.remove(k) {
+                ch.close()
+            }
+        }
+    }
+
+    /// Publishes an event to all subscribers using non-blocking `try_send`
+    /// so slow SSE clients never stall publishers.
+    pub fn publish(
+        self,
+        event_type: str,
+        bot_id: str?,
+        thread_id: str?,
+        room_id: str?,
+        payload_json: str,
+    ) -> DaemonEvent {
+        let ev = DaemonEvent {
+            id: self.next_event_id,
+            event_type: event_type,
+            bot_id: bot_id,
+            thread_id: thread_id,
+            room_id: room_id,
+            payload_json: payload_json,
+        }
+        self.next_event_id += 1
+
+        if self.closed {
+            return ev
+        }
+
+        let keys = self.subscribers.keys()
+        for sub_id in keys {
+            if let some(ch) = self.subscribers.get(sub_id) {
+                let _ = ch.try_send(ev)
+            }
+        }
+        return ev
+    }
+
+    /// Formats a `DaemonEvent` into an SSE wire frame.
+    pub fn format_sse(ev: DaemonEvent) -> str => format_sse(ev)
+}
+
+test "EventBus fans out non-blockingly and formats valid SSE frames" {
+    let bus = EventBus.new(capacity: 2)
+    let (id1, ch1) = bus.subscribe()
+    let (id2, ch2) = bus.subscribe()
+    assert_eq(bus.subscriber_count(), 2)
+
+    let ev1 = bus.publish("bot_created", some("bot_1"), none, none, r#"{"name":"chief"}"#)
+    let ev2 = bus.publish("bot_updated", some("bot_1"), none, none, r#"{"model":"kimi-k3"}"#)
+    // Third event overflows capacity=2 on unread ch2 without blocking publisher
+    let ev3 = bus.publish("bot_deleted", some("bot_1"), none, none, r#"{"id":"bot_1"}"#)
+
+    assert_eq(ev1.id, 1)
+    assert_eq(ev2.id, 2)
+    assert_eq(ev3.id, 3)
+
+    let r1 = ch1.try_recv().expect("ch1 ev1")
+    assert_eq(r1.event_type, "bot_created")
+    let r2 = ch2.try_recv().expect("ch2 ev1")
+    assert_eq(r2.id, 1)
+
+    let sse = EventBus.format_sse(ev1)
+    assert(sse.starts_with("id: 1\nevent: bot_created\ndata: "))
+    assert(sse.ends_with("\n\n"))
+    assert(sse.contains(r#""name":"chief""#))
+
+    bus.unsubscribe(id1)
+    assert_eq(bus.subscriber_count(), 1)
+    assert_eq(ch1.recv().expect("queued ev2").id, 2)
+    assert(ch1.recv().is_none())
+
+    bus.close_all()
+    assert_eq(bus.subscriber_count(), 0)
+    let _ = id2
+}

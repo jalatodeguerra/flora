@@ -1,0 +1,894 @@
+/// Bot, profile (USER/SOUL/MEMORY/skills), FTS5 recall, thread, and message routes for `florad`.
+import datetime
+import httpd
+import json
+import path
+import sqlite
+import str
+import core.config
+import core.json_util
+import core.memory
+import core.types
+import daemon.context
+import providers.registry
+import storage.db
+
+fn is_valid_bot_slug(name: str) -> bool {
+    if name.is_empty() || name == "bulk-model" || name == "." || name == ".." {
+        return false
+    }
+    for c in name.chars() {
+        let ok_ch = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok_ch {
+            return false
+        }
+    }
+    return true
+}
+
+fn opt_str_sql(v: str?) -> sqlite.Value {
+    return match v {
+        some(s) => .Str(s)
+        none    => .Null
+    }
+}
+
+fn bool_sql(b: bool) -> sqlite.Value {
+    if b {
+        return .Int(1)
+    }
+    return .Int(0)
+}
+
+fn parse_str_array_json(
+    cfg: config.FloraConfig,
+    val: json.Value,
+    resolve_aliases: bool,
+) -> Result[str] {
+    let items = match val.as_list() {
+        some(xs) => xs
+        none     => return err(httpd.fail(400, "expected a JSON array of strings"))
+    }
+    let out: List[json.Value] = []
+    for item in items {
+        let s = match item.as_str() {
+            some(v) => v.trim()
+            none    => return err(httpd.fail(400, "array items must be strings"))
+        }
+        if s.is_empty() {
+            continue
+        }
+        let final_s = if resolve_aliases { config.resolve_alias(cfg, s) } else { s }
+        out.push(json.Value.str(final_s))
+    }
+    return ok(json_util.stable_encode(json.Value.list(out)))
+}
+
+fn opt_str_field(body: json.Value, key: str, current: str?) -> Result[str?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(s) = val.as_str() {
+            let t = s.trim()
+            if t.is_empty() {
+                return ok(none)
+            }
+            return ok(some(t))
+        }
+        return err(httpd.fail(400, "field '{key}' must be a string or null"))
+    }
+    return ok(current)
+}
+
+fn handle_get_user(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let content = memory.read_user_md(ctx.home)?
+    let b = json_util.obj()
+    b.set_str("content", content)
+    b.set_str("path", path.join(ctx.home, "USER.md"))
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_put_user(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    memory.write_user_md(ctx.home, content)?
+    let ev_payload = json_util.obj()
+    ev_payload.set_str("path", path.join(ctx.home, "USER.md"))
+    let _ = ctx.bus.publish("user_updated", none, none, none, ev_payload.to_stable_json())
+
+    let b = json_util.obj()
+    b.set_str("content", content)
+    b.set_str("path", path.join(ctx.home, "USER.md"))
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_list_bots(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bots = ctx.db.list_bots()?
+    let items: List[json.Value] = []
+    for bot in bots {
+        items.push(ctx.bot_to_json(bot))
+    }
+    let b = json_util.obj()
+    b.set_list("bots", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let raw_name = match json_util.get_str(body, "name") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required field 'name'"))
+    }
+    if !is_valid_bot_slug(raw_name) {
+        return err(
+            httpd.fail(
+                400,
+                "invalid bot name '{raw_name}': use alphanumeric characters, '-' or '_'",
+            ),
+        )
+    }
+
+    if ctx.db.get_bot_by_name(raw_name)?.is_some() {
+        return err(httpd.fail(409, "bot '{raw_name}' already exists"))
+    }
+
+    let role = match json_util.get_str(body, "role") {
+        some(r) => {
+            let rt = r.trim()
+            if types.BotRole.from_str(rt).is_none() {
+                return err(httpd.fail(400, "invalid bot role '{rt}'"))
+            }
+            rt
+        }
+        none => "implementer"
+    }
+
+    let is_coordinator = match json_util.get_bool(body, "is_coordinator") {
+        some(v) => v
+        none    => role == "coordinator"
+    }
+
+    let display_name = match json_util.get_str(body, "display_name") {
+        some(d) => {
+            let dt = d.trim()
+            if dt.is_empty() { raw_name } else { dt }
+        }
+        none => raw_name
+    }
+
+    let engine = match json_util.get_str(body, "engine") {
+        some(e) => {
+            let et = e.trim()
+            if types.BotEngine.from_str(et).is_none() {
+                return err(httpd.fail(400, "invalid bot engine '{et}'"))
+            }
+            et
+        }
+        none => "native"
+    }
+
+    let approval_policy = match json_util.get_str(body, "approval_policy") {
+        some(ap) => {
+            let apt = ap.trim()
+            if types.ApprovalPolicy.from_str(apt).is_none() {
+                return err(httpd.fail(400, "invalid approval_policy '{apt}'"))
+            }
+            apt
+        }
+        none => "balanced"
+    }
+
+    let raw_model = match json_util.get_str(body, "model") {
+        some(m) => {
+            let mt = m.trim()
+            if mt.is_empty() {
+                ctx.config.role_models.get(role) or ctx.config.default_model
+            } else {
+                mt
+            }
+        }
+        none => ctx.config.role_models.get(role) or ctx.config.default_model
+    }
+    let resolved_model = config.resolve_alias(ctx.config, raw_model)
+
+    let (parsed_provider, _) = registry.parse_model_ref(resolved_model)
+    let provider_id = match json_util.get_str(body, "provider_id") {
+        some(p) => {
+            let pt = p.trim()
+            if pt.is_empty() {
+                if !parsed_provider.is_empty() {
+                    parsed_provider
+                } else {
+                    let (dp, _) = registry.parse_model_ref(ctx.config.default_model)
+                    if dp.is_empty() { "deepseek" } else { dp }
+                }
+            } else {
+                pt
+            }
+        }
+        none => if !parsed_provider.is_empty() {
+            parsed_provider
+        } else {
+            let (dp, _) = registry.parse_model_ref(ctx.config.default_model)
+            if dp.is_empty() { "deepseek" } else { dp }
+        }
+    }
+
+    let fast_model = match json_util.get_str(body, "fast_model") {
+        some(fm) => {
+            let fmt = fm.trim()
+            if fmt.is_empty() { none } else { some(config.resolve_alias(ctx.config, fmt)) }
+        }
+        none => none
+    }
+
+    let fallback_models_json = match body.get("fallback_models") {
+        some(v) => parse_str_array_json(ctx.config, v, true)?
+        none    => "[]"
+    }
+
+    let mcp_allowlist_json = match body.get("mcp_allowlist") {
+        some(v) => parse_str_array_json(ctx.config, v, false)?
+        none    => "[]"
+    }
+
+    let mcp_servers_json = match body.get("mcp_servers") {
+        some(v) => {
+            if v.kind() != "list" {
+                return err(httpd.fail(400, "field 'mcp_servers' must be a JSON array"))
+            }
+            json_util.stable_encode(v)
+        }
+        none => "[]"
+    }
+
+    let toolset = match json_util.get_str(body, "toolset") {
+        some(ts) => {
+            let tst = ts.trim()
+            if tst.is_empty() {
+                if is_coordinator { "coordinator" } else { "coding" }
+            } else {
+                tst
+            }
+        }
+        none => if is_coordinator { "coordinator" } else { "coding" }
+    }
+
+    let acp_harness = opt_str_field(body, "acp_harness", none)?
+    let workspace_path = opt_str_field(body, "workspace_path", none)?
+    let learning_enabled = json_util.get_bool(body, "learning_enabled") or true
+
+    let profile_dir = memory.ensure_bot_profile(ctx.home, raw_name, role, is_coordinator)?
+
+    let created = ctx.db.create_bot(
+        db.BotRecord {
+            name: raw_name,
+            display_name: display_name,
+            role: role,
+            is_coordinator: is_coordinator,
+            profile_dir: profile_dir,
+            engine: engine,
+            provider_id: provider_id,
+            model: resolved_model,
+            fast_model: fast_model,
+            fallback_models_json: fallback_models_json,
+            acp_harness: acp_harness,
+            toolset: toolset,
+            mcp_allowlist_json: mcp_allowlist_json,
+            workspace_path: workspace_path,
+            approval_policy: approval_policy,
+            learning_enabled: learning_enabled,
+            mcp_servers_json: mcp_servers_json,
+        },
+    )?
+
+    let bot_val = ctx.bot_to_json(created)
+    let _ = ctx.bus.publish(
+        "bot_created",
+        some(created.id),
+        none,
+        none,
+        json_util.stable_encode(bot_val),
+    )
+
+    return ok(ctx.json_created(bot_val))
+}
+
+fn handle_get_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_name = req.param("id").expect("route param id")
+    let bot = ctx.resolve_bot(id_or_name)?
+    return ok(ctx.json_ok(ctx.bot_to_json(bot)))
+}
+
+fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_name = req.param("id").expect("route param id")
+    let existing = ctx.resolve_bot(id_or_name)?
+    let body = ctx.parse_json_body(req)?
+
+    let mut model = existing.model
+    let mut provider_id = existing.provider_id
+    let mut model_changed = false
+
+    if let some(m_val) = body.get("model") {
+        let raw_m = match m_val.as_str() {
+            some(s) => s.trim()
+            none    => return err(httpd.fail(400, "field 'model' must be a non-empty string"))
+        }
+        if raw_m.is_empty() {
+            return err(httpd.fail(400, "field 'model' must not be empty"))
+        }
+        model = config.resolve_alias(ctx.config, raw_m)
+        model_changed = true
+        if body.get("provider_id").is_none() {
+            let (inferred_pid, _) = registry.parse_model_ref(model)
+            if !inferred_pid.is_empty() {
+                provider_id = inferred_pid
+            }
+        }
+    }
+
+    if let some(p_val) = body.get("provider_id") {
+        let p_str = match p_val.as_str() {
+            some(s) => s.trim()
+            none    => return err(httpd.fail(400, "field 'provider_id' must be a string"))
+        }
+        if p_str.is_empty() {
+            return err(httpd.fail(400, "field 'provider_id' must not be empty"))
+        }
+        provider_id = p_str
+    }
+
+    let mut fast_model = existing.fast_model
+    if let some(fm_val) = body.get("fast_model") {
+        if fm_val.kind() == "null" {
+            fast_model = none
+        } else if let some(fm_str) = fm_val.as_str() {
+            let t = fm_str.trim()
+            fast_model = if t.is_empty() {
+                none
+            } else {
+                some(config.resolve_alias(ctx.config, t))
+            }
+        } else {
+            return err(httpd.fail(400, "field 'fast_model' must be a string or null"))
+        }
+    }
+
+    let mut fallback_models_json = existing.fallback_models_json
+    if let some(fb_val) = body.get("fallback_models") {
+        fallback_models_json = parse_str_array_json(ctx.config, fb_val, true)?
+    } else if let some(fb_raw) = json_util.get_str(body, "fallback_models_json") {
+        let parsed_fb = match json.parse(fb_raw) {
+            ok(v)  => v
+            err(_) => return err(httpd.fail(400, "invalid fallback_models_json"))
+        }
+        fallback_models_json = parse_str_array_json(ctx.config, parsed_fb, true)?
+    }
+
+    let display_name = match json_util.get_str(body, "display_name") {
+        some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                return err(httpd.fail(400, "field 'display_name' must not be empty"))
+            }
+            t
+        }
+        none => existing.display_name
+    }
+
+    let role = match json_util.get_str(body, "role") {
+        some(r) => {
+            let rt = r.trim()
+            if types.BotRole.from_str(rt).is_none() {
+                return err(httpd.fail(400, "invalid bot role '{rt}'"))
+            }
+            rt
+        }
+        none => existing.role
+    }
+
+    let engine = match json_util.get_str(body, "engine") {
+        some(e) => {
+            let et = e.trim()
+            if types.BotEngine.from_str(et).is_none() {
+                return err(httpd.fail(400, "invalid bot engine '{et}'"))
+            }
+            et
+        }
+        none => existing.engine
+    }
+
+    let approval_policy = match json_util.get_str(body, "approval_policy") {
+        some(ap) => {
+            let apt = ap.trim()
+            if types.ApprovalPolicy.from_str(apt).is_none() {
+                return err(httpd.fail(400, "invalid approval_policy '{apt}'"))
+            }
+            apt
+        }
+        none => existing.approval_policy
+    }
+
+    let toolset = match json_util.get_str(body, "toolset") {
+        some(ts) => {
+            let tst = ts.trim()
+            if tst.is_empty() {
+                return err(httpd.fail(400, "field 'toolset' must not be empty"))
+            }
+            tst
+        }
+        none => existing.toolset
+    }
+
+    let learning_enabled = match body.get("learning_enabled") {
+        some(v) => match v.as_bool() {
+            some(b) => b
+            none    => return err(httpd.fail(400, "field 'learning_enabled' must be a boolean"))
+        }
+        none => existing.learning_enabled
+    }
+
+    let acp_harness = opt_str_field(body, "acp_harness", existing.acp_harness)?
+    let workspace_path = opt_str_field(body, "workspace_path", existing.workspace_path)?
+
+    let now = datetime.to_iso(datetime.now())
+    let _ = ctx.db.raw().execute(
+        """
+            UPDATE bots SET
+                display_name = ?,
+                role = ?,
+                engine = ?,
+                provider_id = ?,
+                model = ?,
+                fast_model = ?,
+                fallback_models_json = ?,
+                acp_harness = ?,
+                toolset = ?,
+                workspace_path = ?,
+                approval_policy = ?,
+                learning_enabled = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+        [
+            .Str(display_name),
+            .Str(role),
+            .Str(engine),
+            .Str(provider_id),
+            .Str(model),
+            opt_str_sql(fast_model),
+            .Str(fallback_models_json),
+            opt_str_sql(acp_harness),
+            .Str(toolset),
+            opt_str_sql(workspace_path),
+            .Str(approval_policy),
+            bool_sql(learning_enabled),
+            .Str(now),
+            .Str(existing.id),
+        ],
+    )?
+
+    let updated = ctx.db.get_bot_by_id(existing.id)?.expect("updated bot exists")
+    let bot_val = ctx.bot_to_json(updated)
+    let _ = ctx.bus.publish(
+        "bot_updated",
+        some(updated.id),
+        none,
+        none,
+        json_util.stable_encode(bot_val),
+    )
+    let _ = model_changed
+    return ok(ctx.json_ok(bot_val))
+}
+
+fn handle_delete_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_name = req.param("id").expect("route param id")
+    let existing = ctx.resolve_bot(id_or_name)?
+    let removed = ctx.db.delete_bot(existing.id)?
+    if !removed {
+        return err(httpd.fail(404, "bot not found: {id_or_name}"))
+    }
+
+    let p = json_util.obj()
+    p.set_str("id", existing.id)
+    p.set_str("name", existing.name)
+    let _ = ctx.bus.publish("bot_deleted", some(existing.id), none, none, p.to_stable_json())
+
+    let resp = json_util.obj()
+    resp.set_bool("deleted", true)
+    resp.set_str("id", existing.id)
+    resp.set_str("name", existing.name)
+    return ok(ctx.json_ok(resp.build()))
+}
+
+fn handle_bulk_model(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let raw_model = match json_util.get_str(body, "model") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'model'"))
+    }
+    if raw_model.is_empty() {
+        return err(httpd.fail(400, "field 'model' must not be empty"))
+    }
+    let resolved_model = config.resolve_alias(ctx.config, raw_model)
+
+    let explicit_pid = match json_util.get_str(body, "provider_id") {
+        some(p) => {
+            let pt = p.trim()
+            if pt.is_empty() { none } else { some(pt) }
+        }
+        none => none
+    }
+    let provider_id = match explicit_pid {
+        some(p) => some(p)
+        none => {
+            let (inferred, _) = registry.parse_model_ref(resolved_model)
+            if inferred.is_empty() { none } else { some(inferred) }
+        }
+    }
+
+    let role = match json_util.get_str(body, "role") {
+        some(r) => {
+            let rt = r.trim()
+            if rt.is_empty() { none } else { some(rt) }
+        }
+        none => none
+    }
+
+    let bot_names: List[str]? = match body.get("bot_names") {
+        some(v) => {
+            let xs = match v.as_list() {
+                some(l) => l
+                none    => return err(httpd.fail(400, "field 'bot_names' must be a JSON array"))
+            }
+            let names: List[str] = []
+            for item in xs {
+                let s = match item.as_str() {
+                    some(n) => n.trim()
+                    none    => return err(httpd.fail(400, "bot_names entries must be strings"))
+                }
+                if !s.is_empty() {
+                    names.push(s)
+                }
+            }
+            some(names)
+        }
+        none => none
+    }
+
+    let all = json_util.get_bool(body, "all") or false
+    if !all && role.is_none() && bot_names.is_none() {
+        return err(httpd.fail(400, "bulk-model requires 'role', 'bot_names', or 'all: true'"))
+    }
+
+    let updated = ctx.db.bulk_update_models(
+        model: resolved_model,
+        role: role,
+        bot_names: bot_names,
+        all: all,
+        provider_id: provider_id,
+    )?
+
+    let ev_b = json_util.obj()
+    ev_b.set_str("model", resolved_model)
+    ev_b.set_str_opt("provider_id", provider_id)
+    ev_b.set_str_opt("role", role)
+    ev_b.set_bool("all", all)
+    ev_b.set_int("updated", updated)
+    let _ = ctx.bus.publish("models_updated", none, none, none, ev_b.to_stable_json())
+
+    let out = json_util.obj()
+    out.set_int("updated", updated)
+    out.set_str("model", resolved_model)
+    out.set_str_opt("provider_id", provider_id)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_get_soul(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let content = memory.read_bot_soul(bot.profile_dir)?
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("name", bot.name)
+    b.set_str("content", content)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_put_soul(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    memory.write_bot_soul(bot.profile_dir, content)?
+
+    let ev_b = json_util.obj()
+    ev_b.set_str("bot_id", bot.id)
+    ev_b.set_str("name", bot.name)
+    let _ = ctx.bus.publish("bot_soul_updated", some(bot.id), none, none, ev_b.to_stable_json())
+
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("name", bot.name)
+    b.set_str("content", content)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_get_memory(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let content = memory.read_bot_memory(bot.profile_dir)?
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("name", bot.name)
+    b.set_str("content", content)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_put_memory(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    memory.write_bot_memory(bot.profile_dir, content)?
+
+    let ev_b = json_util.obj()
+    ev_b.set_str("bot_id", bot.id)
+    ev_b.set_str("name", bot.name)
+    let _ = ctx.bus.publish("bot_memory_updated", some(bot.id), none, none, ev_b.to_stable_json())
+
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("name", bot.name)
+    b.set_str("content", content)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_get_skills(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let summaries = memory.list_bot_skill_summaries(bot.profile_dir)?
+    let items: List[json.Value] = []
+    for s in summaries {
+        items.push(ctx.skill_summary_to_json(s))
+    }
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("name", bot.name)
+    b.set_list("skills", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_recall(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let query = req.query_value("q") or ""
+    let mut limit = match req.query_value("limit") {
+        some(s) => str.parse_int(s.trim()) or 10
+        none    => 10
+    }
+    if limit > 100 {
+        limit = 100
+    }
+
+    let items: List[json.Value] = []
+    if !query.trim().is_empty() && limit > 0 {
+        let hits = match ctx.db.recall_messages(bot.id, query, limit) {
+            ok(hs) => hs
+            err(e) => return err(httpd.fail(400, "recall query failed: {e.message()}"))
+        }
+        for hit in hits {
+            items.push(ctx.recall_hit_to_json(hit))
+        }
+    }
+
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_str("query", query)
+    b.set_list("hits", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_list_bot_threads(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let threads = ctx.db.list_bot_threads(bot.id)?
+    let items: List[json.Value] = []
+    for t in threads {
+        items.push(ctx.thread_to_json(t))
+    }
+    let b = json_util.obj()
+    b.set_str("bot_id", bot.id)
+    b.set_list("threads", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+fn handle_create_bot_thread(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let bot = ctx.resolve_bot(req.param("id").expect("route param id"))?
+    let body_opt = ctx.parse_opt_json_body(req)?
+
+    let mut title = ""
+    let mut model_override: str? = none
+    if let some(body) = body_opt {
+        if let some(t) = json_util.get_str(body, "title") {
+            title = t.trim()
+        }
+        if let some(mo) = json_util.get_str(body, "model_override") {
+            let mot = mo.trim()
+            if !mot.is_empty() {
+                model_override = some(config.resolve_alias(ctx.config, mot))
+            }
+        }
+    }
+
+    let created = ctx.db.create_thread(
+        db.ThreadRecord {
+            bot_id: some(bot.id),
+            title: title,
+            model_override: model_override,
+        },
+    )?
+
+    let t_val = ctx.thread_to_json(created)
+    let _ = ctx.bus.publish(
+        "thread_created",
+        some(bot.id),
+        some(created.id),
+        created.room_id,
+        json_util.stable_encode(t_val),
+    )
+    return ok(ctx.json_created(t_val))
+}
+
+fn handle_patch_thread(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let thread_id = req.param("id").expect("route param id")
+    let existing = match ctx.db.get_thread(thread_id)? {
+        some(t) => t
+        none    => return err(httpd.fail(404, "thread not found: {thread_id}"))
+    }
+    let body = ctx.parse_json_body(req)?
+
+    if let some(mo_val) = body.get("model_override") {
+        if mo_val.kind() == "null" {
+            let _ = ctx.db.update_thread_model(existing.id, none)?
+        } else if let some(mo_str) = mo_val.as_str() {
+            let t = mo_str.trim()
+            let next_mo = if t.is_empty() {
+                none
+            } else {
+                some(config.resolve_alias(ctx.config, t))
+            }
+            let _ = ctx.db.update_thread_model(existing.id, next_mo)?
+        } else {
+            return err(httpd.fail(400, "field 'model_override' must be a string or null"))
+        }
+    }
+
+    let has_status = body.get("status").is_some()
+    let has_handoff = body.get("handoff_note").is_some()
+    if has_status || has_handoff {
+        let next_status = match body.get("status") {
+            some(st_val) => match st_val.as_str() {
+                some(st) => {
+                    let stt = st.trim()
+                    if types.ThreadStatus.from_str(stt).is_none() {
+                        return err(httpd.fail(400, "invalid thread status '{stt}'"))
+                    }
+                    stt
+                }
+                none => return err(httpd.fail(400, "field 'status' must be a string"))
+            }
+            none => existing.status
+        }
+        let next_note = opt_str_field(body, "handoff_note", existing.handoff_note)?
+        let _ = ctx.db.update_thread_status(existing.id, next_status, next_note)?
+    }
+
+    if let some(t_val) = body.get("title") {
+        let title_str = match t_val.as_str() {
+            some(s) => s.trim()
+            none    => return err(httpd.fail(400, "field 'title' must be a string"))
+        }
+        let now = datetime.to_iso(datetime.now())
+        let _ = ctx.db.raw().execute(
+            "UPDATE threads SET title = ?, updated_at = ? WHERE id = ?",
+            [.Str(title_str), .Str(now), .Str(existing.id)],
+        )?
+    }
+
+    let updated = ctx.db.get_thread(existing.id)?.expect("updated thread exists")
+    let t_json = ctx.thread_to_json(updated)
+    let _ = ctx.bus.publish(
+        "thread_updated",
+        updated.bot_id,
+        some(updated.id),
+        updated.room_id,
+        json_util.stable_encode(t_json),
+    )
+    return ok(ctx.json_ok(t_json))
+}
+
+fn handle_list_thread_messages(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let thread_id = req.param("id").expect("route param id")
+    let thread = match ctx.db.get_thread(thread_id)? {
+        some(t) => t
+        none    => return err(httpd.fail(404, "thread not found: {thread_id}"))
+    }
+    let mut limit = match req.query_value("limit") {
+        some(s) => str.parse_int(s.trim()) or 200
+        none    => 200
+    }
+    if limit > 1000 {
+        limit = 1000
+    }
+    let msgs = ctx.db.list_messages(thread.id, limit)?
+    let items: List[json.Value] = []
+    for m in msgs {
+        items.push(ctx.message_to_json(m))
+    }
+    let b = json_util.obj()
+    b.set_str("thread_id", thread.id)
+    b.set_list("messages", items)
+    return ok(ctx.json_ok(b.build()))
+}
+
+/// Registers all bot, profile, memory, recall, and thread routes on `router`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/v1/user", fn(req) => handle_get_user(ctx, req))
+    router.put("/v1/user", fn(req) => handle_put_user(ctx, req))
+
+    router.get("/v1/bots", fn(req) => handle_list_bots(ctx, req))
+    router.post("/v1/bots", fn(req) => handle_create_bot(ctx, req))
+    router.post("/v1/bots/bulk-model", fn(req) => handle_bulk_model(ctx, req))
+    router.get("/v1/bots/:id", fn(req) => handle_get_bot(ctx, req))
+    router.patch("/v1/bots/:id", fn(req) => handle_patch_bot(ctx, req))
+    router.delete("/v1/bots/:id", fn(req) => handle_delete_bot(ctx, req))
+
+    router.get("/v1/bots/:id/soul", fn(req) => handle_get_soul(ctx, req))
+    router.put("/v1/bots/:id/soul", fn(req) => handle_put_soul(ctx, req))
+    router.get("/v1/bots/:id/memory", fn(req) => handle_get_memory(ctx, req))
+    router.put("/v1/bots/:id/memory", fn(req) => handle_put_memory(ctx, req))
+    router.get("/v1/bots/:id/skills", fn(req) => handle_get_skills(ctx, req))
+    router.get("/v1/bots/:id/recall", fn(req) => handle_recall(ctx, req))
+
+    router.get("/v1/bots/:id/threads", fn(req) => handle_list_bot_threads(ctx, req))
+    router.post("/v1/bots/:id/threads", fn(req) => handle_create_bot_thread(ctx, req))
+    router.patch("/v1/threads/:id", fn(req) => handle_patch_thread(ctx, req))
+    router.get("/v1/threads/:id/messages", fn(req) => handle_list_thread_messages(ctx, req))
+}

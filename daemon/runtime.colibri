@@ -1,0 +1,193 @@
+/// Daemon lifecycle management: home initialization, coordinator bootstrap, PID file, and blocking serve loop.
+import datetime
+import fs
+import httpd
+import log
+import os
+import path
+import str
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.server
+import providers.registry
+import storage.db
+
+pub const DAEMON_VERSION = "0.1.0"
+
+/// Returns the path to `<home>/daemon.pid`.
+pub fn pid_file_path(home: str) -> str => path.join(home, "daemon.pid")
+
+fn current_pid() -> int {
+    if !fs.is_file("/proc/self/stat") {
+        return 0
+    }
+    if let ok(raw) = fs.read("/proc/self/stat") {
+        if let some((pid_str, _)) = raw.trim().split_once(" ") {
+            if let ok(pid) = str.parse_int(pid_str) {
+                return pid
+            }
+        }
+    }
+    return 0
+}
+
+/// Writes `<home>/daemon.pid` with PID, listen address, mode, and start timestamp.
+pub fn write_pid_file(home: str, addr: str = "", mode: str = "local") -> Result[()] {
+    fs.create_dir(home)?
+    let b = json_util.obj()
+    b.set_int("pid", current_pid())
+    b.set_str("addr", addr)
+    b.set_str("mode", mode)
+    b.set_str("started_at", datetime.to_iso(datetime.now()))
+    fs.write(pid_file_path(home), b.to_stable_json() + "\n")?
+    return ok(())
+}
+
+/// Removes `<home>/daemon.pid` if it exists.
+pub fn remove_pid_file(home: str) {
+    let p = pid_file_path(home)
+    if fs.is_file(p) {
+        let _ = fs.remove(p)
+    }
+}
+
+/// Ensures the default coordinator bot (e.g. `chief`) exists on first daemon boot.
+pub fn ensure_coordinator_bot(
+    home: str,
+    cfg: config.FloraConfig,
+    fdb: db.FloraDb,
+) -> Result[db.BotRecord] {
+    let coord_name = if cfg.coordinator_bot.trim().is_empty() {
+        "chief"
+    } else {
+        cfg.coordinator_bot.trim()
+    }
+
+    if let some(existing) = fdb.get_bot_by_name(coord_name)? {
+        let _ = memory.ensure_bot_profile(home, existing.name, existing.role, true)?
+        return ok(existing)
+    }
+
+    let profile_dir = memory.ensure_bot_profile(home, coord_name, "coordinator", true)?
+    let raw_model = cfg.role_models.get("coordinator") or cfg.default_model
+    let model = config.resolve_alias(cfg, raw_model)
+    let (parsed_pid, _) = registry.parse_model_ref(model)
+    let provider_id = if parsed_pid.is_empty() { "command-code" } else { parsed_pid }
+    let fast_model = config.resolve_alias(cfg, "@fast")
+
+    let display_name = if coord_name == "chief" { "Chief" } else { coord_name }
+
+    return fdb.create_bot(
+        db.BotRecord {
+            name: coord_name,
+            display_name: display_name,
+            role: "coordinator",
+            is_coordinator: true,
+            profile_dir: profile_dir,
+            engine: "native",
+            provider_id: provider_id,
+            model: model,
+            fast_model: some(fast_model),
+            toolset: "coordinator",
+            approval_policy: "balanced",
+        },
+    )
+}
+
+/// Resolves the daemon bearer token from explicit `--token`, `FLORA_API_TOKEN`,
+/// or `<home>/daemon.token` (local mode only).
+pub fn resolve_bearer_token(
+    home: str,
+    explicit_token: str?,
+    is_remote: bool,
+) -> Result[str] {
+    if let some(tok) = explicit_token {
+        let trimmed = tok.trim()
+        if !trimmed.is_empty() {
+            return ok(trimmed)
+        }
+    }
+    if let some(env_tok) = os.env("FLORA_API_TOKEN") {
+        let trimmed = env_tok.trim()
+        if !trimmed.is_empty() {
+            return ok(trimmed)
+        }
+    }
+    if is_remote {
+        return err(error("remote daemon mode requires --token or FLORA_API_TOKEN"))
+    }
+    return config.ensure_daemon_token(home)
+}
+
+/// Initializes home files, config, SQLite DB + migrations, coordinator bot, and `DaemonContext`.
+pub fn init_daemon_context(
+    home: str,
+    explicit_token: str?,
+    is_remote: bool,
+    version: str = DAEMON_VERSION,
+) -> Result[context.DaemonContext] {
+    memory.ensure_home_files(home)?
+    let cfg = config.load_config(home)?
+    let token = resolve_bearer_token(home, explicit_token, is_remote)?
+
+    let db_path = path.join(home, "flora.db")
+    let fdb = db.FloraDb.open(db_path)?
+    let _ = ensure_coordinator_bot(home, cfg, fdb)?
+
+    let bus = events.EventBus.new()
+    let mode = if is_remote { "remote" } else { "local" }
+    return ok(context.DaemonContext.new(home, cfg, fdb, bus, token, mode, version))
+}
+
+fn shutdown_watcher(sig_ch: Channel[str], bus: events.EventBus, srv: httpd.Server) {
+    if let some(sig) = sig_ch.recv() {
+        log.info_with("florad received shutdown signal", {"signal": sig})
+        bus.close_all()
+        srv.stop(5.0)
+    }
+}
+
+/// Starts `florad` and blocks until interrupted or stopped, cleaning up PID and DB on exit.
+pub fn run_daemon_blocking(
+    home: str,
+    host: str,
+    port: int,
+    explicit_token: str?,
+    is_remote: bool,
+) -> Result[()] {
+    let ctx = init_daemon_context(home, explicit_token, is_remote)?
+    defer {
+        ctx.bus.close_all()
+        let _ = ctx.db.close()
+    }
+
+    let bind_host = if host.trim().is_empty() {
+        if is_remote { "0.0.0.0" } else { ctx.config.daemon_host }
+    } else {
+        host.trim()
+    }
+    let bind_port = if port < 0 { ctx.config.daemon_port } else { port }
+
+    let srv = server.start_server(ctx, bind_host, bind_port)?
+    let addr = srv.addr()
+    write_pid_file(home, addr, ctx.mode)?
+    defer remove_pid_file(home)
+
+    log.info_with(
+        "florad listening",
+        {"addr": addr, "mode": ctx.mode, "home": home},
+    )
+
+    let sig_ch = os.interrupted()
+    let group = CoGroup()
+    group.go(shutdown_watcher(sig_ch, ctx.bus, srv))
+
+    let serve_res = srv.serve(server.build_handler(ctx))
+    sig_ch.close()
+    group.cancel()
+    serve_res?
+    return ok(())
+}

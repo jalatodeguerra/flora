@@ -1,0 +1,340 @@
+/// OpenAI Chat Completions HTTP+SSE streaming wire adapter (supports OpenAI, OpenRouter,
+/// DeepSeek `reasoning_content` + cache hit/miss tokens, Command Code, OpenCode Go, and BYOK).
+import flora_native
+import json
+import core.json_util
+import core.types
+import providers.provider
+
+class ToolCallAcc {
+    index: int
+    id: str
+    name: str
+    args: StrBuilder
+    started: bool
+}
+
+fn has_header_ci(headers: Map[str, str], target_lower: str) -> bool {
+    for k in headers.keys() {
+        if k.to_lower() == target_lower {
+            return true
+        }
+    }
+    return false
+}
+
+fn extract_json_error(err_val: json.Value) -> str {
+    match err_val.kind() {
+        "string" => return err_val.as_str() or "unknown error"
+        "map" => {
+            if let some(msg) = json_util.get_str(err_val, "message") {
+                if let some(code) = json_util.get_str(err_val, "code") {
+                    return "{msg} ({code})"
+                }
+                return msg
+            }
+            if let some(inner) = err_val.get("error") {
+                return extract_json_error(inner)
+            }
+            return json_util.stable_encode(err_val)
+        }
+        _ => return json_util.stable_encode(err_val)
+    }
+}
+
+fn extract_http_error(status: int, body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return "HTTP {status} from OpenAI-compatible endpoint"
+    }
+    if let ok(parsed) = json.parse(trimmed) {
+        if let some(err_val) = parsed.get("error") {
+            let msg = extract_json_error(err_val)
+            return "HTTP {status}: {msg}"
+        }
+        if let some(msg) = json_util.get_str(parsed, "message") {
+            return "HTTP {status}: {msg}"
+        }
+    }
+    let snippet = if trimmed.len() > 300 { trimmed[0..300] } else { trimmed }
+    return "HTTP {status}: {snippet}"
+}
+
+fn parse_openai_usage(u: json.Value) -> types.Usage {
+    let completion_tokens = json_util.get_int(u, "completion_tokens") or 0
+    let prompt_tokens = json_util.get_int(u, "prompt_tokens") or 0
+
+    let ds_hit = json_util.get_int(u, "prompt_cache_hit_tokens")
+    let ds_miss = json_util.get_int(u, "prompt_cache_miss_tokens")
+
+    let mut input_uncached = 0
+    let mut cache_read = 0
+    let mut cache_write = 0
+
+    if ds_hit.is_some() || ds_miss.is_some() {
+        cache_read = ds_hit or 0
+        input_uncached = match ds_miss {
+            some(m) => m
+            none => {
+                let rem = prompt_tokens - cache_read
+                if rem > 0 { rem } else { 0 }
+            }
+        }
+    } else {
+        let details = u.get("prompt_tokens_details")
+        cache_read = match details {
+            some(d) => json_util.get_int(d, "cached_tokens") or 0
+            none    => 0
+        }
+        cache_write = match details {
+            some(d) => json_util.get_int(d, "cache_write_tokens") or 0
+            none    => 0
+        }
+        let rem = prompt_tokens - cache_read - cache_write
+        input_uncached = if rem > 0 { rem } else { 0 }
+    }
+
+    let est_usd = json_util.get_float(u, "cost") or 0.0
+    return types.Usage {
+        input_tokens: input_uncached,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        output_tokens: completion_tokens,
+        estimated_usd: est_usd,
+    }
+}
+
+fn process_sse_payload(
+    data_str: str,
+    text_sb: StrBuilder,
+    reasoning_sb: StrBuilder,
+    tool_accs: Map[int, ToolCallAcc],
+    finish_out: List[str],
+    usage_out: List[types.Usage],
+    on_event: fn(types.StreamEvent),
+) -> Result[bool] {
+    let trimmed = data_str.trim()
+    if trimmed.len() == 0 {
+        return ok(false)
+    }
+    if trimmed == "[DONE]" {
+        return ok(true)
+    }
+
+    let parsed = json.parse(trimmed)?
+    if let some(err_val) = parsed.get("error") {
+        if err_val.kind() != "null" {
+            let msg = extract_json_error(err_val)
+            on_event(types.StreamEvent.Error(msg))
+            return err(msg)
+        }
+    }
+
+    if let some(choices) = json_util.get_list(parsed, "choices") {
+        if choices.len() > 0 {
+            let c0 = choices[0]
+            if let some(fr) = json_util.get_str(c0, "finish_reason") {
+                if fr.len() > 0 {
+                    finish_out[0] = fr
+                }
+            }
+            if let some(delta) = c0.get("delta") {
+                if let some(txt) = json_util.get_str(delta, "content") {
+                    if txt.len() > 0 {
+                        text_sb.push(txt)
+                        on_event(types.StreamEvent.TextDelta(txt))
+                    }
+                }
+                let reasoning_opt = match json_util.get_str(delta, "reasoning_content") {
+                    some(r) => some(r)
+                    none    => json_util.get_str(delta, "reasoning")
+                }
+                if let some(r) = reasoning_opt {
+                    if r.len() > 0 {
+                        reasoning_sb.push(r)
+                        on_event(types.StreamEvent.ReasoningDelta(r))
+                    }
+                }
+                if let some(tcs) = json_util.get_list(delta, "tool_calls") {
+                    for tc_val in tcs {
+                        let idx = json_util.get_int(tc_val, "index") or 0
+                        let acc = match tool_accs.get(idx) {
+                            some(existing) => existing
+                            none => {
+                                let created = ToolCallAcc {
+                                    index: idx,
+                                    id: "",
+                                    name: "",
+                                    args: StrBuilder(),
+                                    started: false,
+                                }
+                                tool_accs[idx] = created
+                                created
+                            }
+                        }
+                        if let some(id_s) = json_util.get_str(tc_val, "id") {
+                            if id_s.len() > 0 {
+                                acc.id = id_s
+                            }
+                        }
+                        if let some(fn_val) = tc_val.get("function") {
+                            if let some(name_s) = json_util.get_str(fn_val, "name") {
+                                if name_s.len() > 0 {
+                                    acc.name = "{acc.name}{name_s}"
+                                }
+                            }
+                            if !acc.started && (acc.name.len() > 0 || acc.id.len() > 0) {
+                                acc.started = true
+                                on_event(types.StreamEvent.ToolCallStart(idx, acc.id, acc.name))
+                            }
+                            if let some(args_s) = json_util.get_str(fn_val, "arguments") {
+                                if args_s.len() > 0 {
+                                    acc.args.push(args_s)
+                                    on_event(types.StreamEvent.ToolCallDelta(idx, args_s))
+                                }
+                            }
+                        } else if !acc.started && acc.id.len() > 0 && acc.name.len() > 0 {
+                            acc.started = true
+                            on_event(types.StreamEvent.ToolCallStart(idx, acc.id, acc.name))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let some(u) = parsed.get("usage") {
+        if u.kind() == "map" {
+            let parsed_u = parse_openai_usage(u)
+            usage_out[0] = parsed_u
+            on_event(types.StreamEvent.Usage(parsed_u))
+        }
+    }
+
+    return ok(false)
+}
+
+/// Opens an HTTP POST SSE stream to an OpenAI-compatible Chat Completions endpoint,
+/// emits normalized `StreamEvent` items incrementally, and returns the aggregated `TurnResult`.
+pub fn stream_openai_chat(
+    url: str,
+    api_key: str?,
+    extra_headers: Map[str, str],
+    payload_json: str,
+    timeout_secs: float,
+    on_event: fn(types.StreamEvent),
+) -> Result[provider.TurnResult] {
+    let headers = extra_headers.clone()
+    if !has_header_ci(headers, "content-type") {
+        headers["content-type"] = "application/json"
+    }
+    if !has_header_ci(headers, "accept") {
+        headers["accept"] = "text/event-stream"
+    }
+    if let some(key) = api_key {
+        if key.len() > 0 && !has_header_ci(headers, "authorization") {
+            headers["authorization"] = "Bearer {key}"
+        }
+    }
+
+    let stream = flora_native.http_stream_open("POST", url, headers, payload_json, timeout_secs)?
+    defer stream.close()
+
+    let status = stream.status()
+    if status < 200 || status >= 300 {
+        let body = stream.read_all() or ""
+        let msg = extract_http_error(status, body)
+        on_event(types.StreamEvent.Error(msg))
+        return err(msg)
+    }
+
+    let text_sb = StrBuilder()
+    let reasoning_sb = StrBuilder()
+    let tool_accs = Map[int, ToolCallAcc]()
+    let finish_out = [""]
+    let usage_out = [types.Usage.empty()]
+    let data_lines: List[str] = []
+    let mut done_seen = false
+
+    while true {
+        match stream.read_line()? {
+            some(line) => {
+                if line == "" {
+                    if data_lines.len() > 0 {
+                        let joined = data_lines.join("\n")
+                        data_lines.clear()
+                        let is_done = process_sse_payload(
+                            joined,
+                            text_sb,
+                            reasoning_sb,
+                            tool_accs,
+                            finish_out,
+                            usage_out,
+                            on_event,
+                        )?
+                        if is_done {
+                            done_seen = true
+                            break
+                        }
+                    }
+                } else if line.starts_with(":") {
+                    continue
+                } else if line.starts_with("data:") {
+                    let after = line[5..line.len()]
+                    let val = if after.starts_with(" ") {
+                        after[1..after.len()]
+                    } else {
+                        after
+                    }
+                    data_lines.push(val)
+                }
+            }
+            none => break
+        }
+    }
+
+    if !done_seen && data_lines.len() > 0 {
+        let joined = data_lines.join("\n")
+        let _ = process_sse_payload(
+            joined,
+            text_sb,
+            reasoning_sb,
+            tool_accs,
+            finish_out,
+            usage_out,
+            on_event,
+        )?
+    }
+
+    let indices = tool_accs.keys()
+    indices.sort()
+    let final_tools: List[types.ToolCall] = []
+    for idx in indices {
+        if let some(acc) = tool_accs.get(idx) {
+            let args_s = acc.args.to_str()
+            final_tools.push(
+                types.ToolCall {
+                    id: acc.id,
+                    name: acc.name,
+                    arguments_json: if args_s.len() > 0 { args_s } else { r"{}" },
+                },
+            )
+        }
+    }
+
+    let mut finish = finish_out[0]
+    if finish.len() == 0 {
+        finish = if final_tools.len() > 0 { "tool_calls" } else { "stop" }
+    }
+    on_event(types.StreamEvent.Done(finish))
+
+    return ok(
+        provider.TurnResult {
+            text: text_sb.to_str(),
+            reasoning: reasoning_sb.to_str(),
+            tool_calls: final_tools,
+            finish_reason: finish,
+            usage: usage_out[0],
+        },
+    )
+}

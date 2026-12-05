@@ -1,0 +1,141 @@
+/// Normalized LLM provider types, request/response envelopes, and model metadata.
+import json
+import core.types
+
+/// Wire protocol used to communicate with an LLM provider endpoint.
+pub enum WireProtocol {
+    OpenAiChat
+    AnthropicMessages
+}
+
+impl WireProtocol {
+    pub fn to_str(self) -> str {
+        return match self {
+            OpenAiChat        => "openai_chat"
+            AnthropicMessages => "anthropic_messages"
+        }
+    }
+
+    pub fn from_str(s: str) -> WireProtocol? {
+        return match s {
+            "openai_chat"        => some(.OpenAiChat)
+            "anthropic_messages" => some(.AnthropicMessages)
+            _                    => none
+        }
+    }
+}
+
+/// Static configuration and routing capabilities for an LLM provider.
+pub struct ProviderSpec {
+    pub id: str
+    pub wire: WireProtocol
+    pub openai_base_url: str
+    pub anthropic_base_url: str
+    pub models_url: str
+    pub api_key_env: str
+    pub default_headers: Map[str, str] = Map[str, str]()
+    pub sticky_routing: bool = false
+    pub send_opencode_session: bool = false
+    pub explicit_cache_control: bool = false
+}
+
+/// Normalized tool definition sent to an LLM provider.
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema: json.Value
+}
+
+/// Normalized conversation message independent of provider wire format.
+pub struct ChatMsg {
+    pub role: str
+    pub content: str
+    pub reasoning_content: str? = none
+    pub tool_calls: List[types.ToolCall] = []
+    pub tool_call_id: str? = none
+    pub name: str? = none
+}
+
+impl ChatMsg {
+    pub fn user(content: str) -> ChatMsg => ChatMsg { role: "user", content: content }
+
+    pub fn assistant(content: str) -> ChatMsg => ChatMsg { role: "assistant", content: content }
+
+    pub fn tool_result(tool_call_id: str, name: str?, content: str) -> ChatMsg {
+        return ChatMsg {
+            role: "tool",
+            content: content,
+            tool_call_id: some(tool_call_id),
+            name: name,
+        }
+    }
+}
+
+/// Discovered model entry from a provider's `/models` catalog.
+pub struct ModelInfo {
+    pub provider_id: str
+    pub model_id: str
+    pub display_name: str
+    pub context_length: int = 0
+    pub supports_tools: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
+    pub supported_endpoints: List[str] = []
+}
+
+/// Complete normalized input for one streaming LLM turn.
+pub struct TurnRequest {
+    pub provider_id: str
+    pub model_id: str
+    pub thread_id: str
+    pub system_frozen: str
+    pub tools: List[ToolDef] = []
+    pub history: List[ChatMsg] = []
+    pub tail_context: str? = none
+    pub max_tokens: int? = none
+    pub temperature: float? = none
+    pub cache_ttl_1h: bool = false
+    pub previous_prefix_hash: str? = none
+}
+
+/// Normalized output of one completed streaming LLM turn.
+pub struct TurnResult {
+    pub text: str = ""
+    pub reasoning: str = ""
+    pub tool_calls: List[types.ToolCall] = []
+    pub finish_reason: str = ""
+    pub usage: types.Usage = types.Usage.empty()
+    pub prefix_hash: str = ""
+    pub prefix_mutated: bool = false
+    pub degraded_cache_control: bool = false
+}
+
+test "WireProtocol roundtrips and ProviderSpec defaults construct cleanly" {
+    assert_eq(
+        WireProtocol.from_str(WireProtocol.OpenAiChat.to_str()),
+        some(WireProtocol.OpenAiChat),
+    )
+    assert_eq(
+        WireProtocol.from_str(WireProtocol.AnthropicMessages.to_str()),
+        some(WireProtocol.AnthropicMessages),
+    )
+    assert_eq(WireProtocol.from_str("unknown"), none)
+
+    let spec = ProviderSpec {
+        id: "deepseek",
+        wire: WireProtocol.OpenAiChat,
+        openai_base_url: "https://api.deepseek.com/v1",
+        anthropic_base_url: "",
+        models_url: "https://api.deepseek.com/v1/models",
+        api_key_env: "DEEPSEEK_API_KEY",
+    }
+    assert_eq(spec.id, "deepseek")
+    assert(!spec.explicit_cache_control)
+    assert(!spec.sticky_routing)
+
+    let u = ChatMsg.user("hello")
+    assert_eq(u.role, "user")
+    assert_eq(u.content, "hello")
+    assert(u.reasoning_content.is_none())
+    assert_eq(u.tool_calls.len(), 0)
+}

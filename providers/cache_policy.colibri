@@ -1,0 +1,523 @@
+/// First-class 4-layer deterministic prompt assembly, provider-exact caching breakpoints,
+/// and prefix-stability hash guards.
+import hash
+import json
+import core.json_util
+import providers.provider
+
+/// Returns a new deterministically sorted copy of `tools` ordered by tool `name`
+/// (and `description` as tie-breaker), never mutating the caller's list.
+pub fn sort_tools(tools: List[provider.ToolDef]) -> List[provider.ToolDef] {
+    let out: List[provider.ToolDef] = []
+    for t in tools {
+        out.push(t)
+    }
+    out.sort_by(
+        fn(a, b) {
+            let c = a.name.cmp(b.name)
+            if c != 0 {
+                return c
+            }
+            return a.description.cmp(b.description)
+        },
+    )
+    return out
+}
+
+fn serialize_tool_canonical(t: provider.ToolDef) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("name", t.name)
+    b.set_str("description", t.description)
+    b.set_val("input_schema", t.input_schema)
+    return b.build()
+}
+
+fn serialize_tools_canonical(tools: List[provider.ToolDef]) -> List[json.Value] {
+    let sorted = sort_tools(tools)
+    let out: List[json.Value] = []
+    for t in sorted {
+        out.push(serialize_tool_canonical(t))
+    }
+    return out
+}
+
+fn serialize_chat_msg_canonical(msg: provider.ChatMsg) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("role", msg.role)
+    b.set_str("content", msg.content)
+    b.set_str_opt("reasoning_content", msg.reasoning_content)
+    b.set_str_opt("tool_call_id", msg.tool_call_id)
+    b.set_str_opt("name", msg.name)
+    if msg.tool_calls.len() > 0 {
+        let tcs: List[json.Value] = []
+        for tc in msg.tool_calls {
+            let tcb = json_util.obj()
+            tcb.set_str("id", tc.id)
+            tcb.set_str("name", tc.name)
+            tcb.set_str("arguments_json", tc.arguments_json)
+            tcs.push(tcb.build())
+        }
+        b.set_list("tool_calls", tcs)
+    }
+    return b.build()
+}
+
+/// Computes SHA-256 hex digest over Layer 1 (sorted tools) + Layer 2 (`system_frozen`),
+/// independent of message history and dynamic `tail_context`.
+pub fn compute_static_prefix_hash(
+    tools: List[provider.ToolDef],
+    system_frozen: str,
+) -> str {
+    let b = json_util.obj()
+    b.set_list("tools", serialize_tools_canonical(tools))
+    b.set_str("system_frozen", system_frozen)
+    return hash.sha256_hex(b.to_stable_json().to_bytes())
+}
+
+/// Computes SHA-256 hex digest over `[tools, system_frozen, prior_history]`
+/// (excluding the newest turn and dynamic `tail_context`).
+pub fn compute_prefix_hash(
+    tools: List[provider.ToolDef],
+    system_frozen: str,
+    prior_history: List[provider.ChatMsg],
+) -> str {
+    let b = json_util.obj()
+    b.set_list("tools", serialize_tools_canonical(tools))
+    b.set_str("system_frozen", system_frozen)
+    let hist_vals: List[json.Value] = []
+    for msg in prior_history {
+        hist_vals.push(serialize_chat_msg_canonical(msg))
+    }
+    b.set_list("prior_history", hist_vals)
+    return hash.sha256_hex(b.to_stable_json().to_bytes())
+}
+
+/// Computes the prefix hash over `[tools, system_frozen, messages[0..count]]`
+/// so callers can verify Layer 3 append-only stability across growing histories.
+pub fn compute_history_prefix_hash(
+    tools: List[provider.ToolDef],
+    system_frozen: str,
+    messages: List[provider.ChatMsg],
+    count: int,
+) -> str {
+    let n = if count <= 0 {
+        0
+    } else if count >= messages.len() {
+        messages.len()
+    } else {
+        count
+    }
+    let slice = messages[0..n]
+    return compute_prefix_hash(tools, system_frozen, slice)
+}
+
+/// Returns `true` when an unexpected `CACHE_PREFIX_MUTATION` occurred
+/// (`prev_hash` is `some(p)` and `p != curr_hash`).
+pub fn check_prefix_stability(prev_hash: str?, curr_hash: str) -> bool {
+    if let some(prev) = prev_hash {
+        return prev != curr_hash
+    }
+    return false
+}
+
+/// Determines whether explicit `cache_control` breakpoints should be attached for the
+/// given provider, model, and wire protocol.
+pub fn should_use_explicit_cache_control(
+    provider_id: str,
+    model_id: str,
+    wire: provider.WireProtocol,
+) -> bool {
+    if wire == provider.WireProtocol.AnthropicMessages {
+        return true
+    }
+    let pid = provider_id.to_lower()
+    let mid = model_id.to_lower()
+    if pid == "openrouter" {
+        return mid.contains("claude")
+            || mid.starts_with("anthropic/")
+            || mid.contains("qwen")
+            || mid.starts_with("alibaba/")
+    }
+    return false
+}
+
+/// Builds a deterministic `cache_control` JSON value (`{"type":"ephemeral"}` or with `"ttl":"1h"`).
+pub fn make_cache_control(ttl_1h: bool) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("type", "ephemeral")
+    if ttl_1h {
+        b.set_str("ttl", "1h")
+    }
+    return b.build()
+}
+
+/// Builds a deterministic sorted-key OpenAI Chat Completions JSON payload following the
+/// 4-layer prompt-caching layout and provider-specific hygiene rules.
+pub fn build_openai_payload(
+    req: provider.TurnRequest,
+    _spec: provider.ProviderSpec,
+    allow_cache_control: bool,
+) -> str {
+    let root = json_util.obj()
+    root.set_str("model", req.model_id)
+    root.set_bool("stream", true)
+    root.set_int_opt("max_tokens", req.max_tokens)
+    root.set_float_opt("temperature", req.temperature)
+
+    // Layer 1: deterministically sorted tools
+    if req.tools.len() > 0 {
+        let sorted = sort_tools(req.tools)
+        let tool_vals: List[json.Value] = []
+        for t in sorted {
+            let fn_obj = json_util.obj()
+            fn_obj.set_str("name", t.name)
+            fn_obj.set_str("description", t.description)
+            fn_obj.set_val("parameters", t.input_schema)
+
+            let tool_obj = json_util.obj()
+            tool_obj.set_str("type", "function")
+            tool_obj.set_val("function", fn_obj.build())
+            tool_vals.push(tool_obj.build())
+        }
+        root.set_list("tools", tool_vals)
+    }
+
+    let msgs: List[json.Value] = []
+
+    // Layer 2: frozen system prompt using role "system" (never "developer")
+    if req.system_frozen.len() > 0 {
+        let sys_msg = json_util.obj()
+        sys_msg.set_str("role", "system")
+        if allow_cache_control {
+            let block = json_util.obj()
+            block.set_str("type", "text")
+            block.set_str("text", req.system_frozen)
+            block.set_val("cache_control", make_cache_control(req.cache_ttl_1h))
+            sys_msg.set_list("content", [block.build()])
+        } else {
+            sys_msg.set_str("content", req.system_frozen)
+        }
+        msgs.push(sys_msg.build())
+    }
+
+    // Layer 3 & 4: append-only history + optional tail_context strictly at the tail
+    let tail_text = match req.tail_context {
+        some(tc) => if tc.len() > 0 { some(tc) } else { none }
+        none     => none
+    }
+    let hist_len = req.history.len()
+    let merge_tail_into_last = if let some(_) = tail_text {
+        hist_len > 0 && req.history[hist_len - 1].role == "user"
+    } else {
+        false
+    }
+
+    // Identify last stable prior message before the newest turn for breakpoint placement
+    let mut cache_msg_idx: int? = none
+    if allow_cache_control && hist_len >= 2 {
+        let mut idx = hist_len - 2
+        while idx >= 0 {
+            if req.history[idx].content.len() > 0 {
+                cache_msg_idx = some(idx)
+                break
+            }
+            if idx == 0 {
+                break
+            }
+            idx = idx - 1
+        }
+    }
+
+    for (i, msg) in req.history.iter().enumerate() {
+        let m = json_util.obj()
+        m.set_str("role", msg.role)
+        m.set_str_opt("name", msg.name)
+        m.set_str_opt("tool_call_id", msg.tool_call_id)
+        m.set_str_opt("reasoning_content", msg.reasoning_content)
+
+        if msg.tool_calls.len() > 0 {
+            let tc_vals: List[json.Value] = []
+            for tc in msg.tool_calls {
+                let f = json_util.obj()
+                f.set_str("name", tc.name)
+                f.set_str("arguments", tc.arguments_json)
+
+                let tcb = json_util.obj()
+                tcb.set_str("id", tc.id)
+                tcb.set_str("type", "function")
+                tcb.set_val("function", f.build())
+                tc_vals.push(tcb.build())
+            }
+            m.set_list("tool_calls", tc_vals)
+        }
+
+        let is_cc = if let some(ci) = cache_msg_idx { ci == i } else { false }
+        let is_tail_merge = merge_tail_into_last && i == hist_len - 1
+
+        if is_cc {
+            let block = json_util.obj()
+            block.set_str("type", "text")
+            block.set_str("text", msg.content)
+            block.set_val("cache_control", make_cache_control(req.cache_ttl_1h))
+            m.set_list("content", [block.build()])
+        } else if is_tail_merge {
+            if let some(tc) = tail_text {
+                if allow_cache_control {
+                    let blocks: List[json.Value] = []
+                    if msg.content.len() > 0 {
+                        let b1 = json_util.obj()
+                        b1.set_str("type", "text")
+                        b1.set_str("text", msg.content)
+                        blocks.push(b1.build())
+                    }
+                    let b2 = json_util.obj()
+                    b2.set_str("type", "text")
+                    b2.set_str("text", tc)
+                    blocks.push(b2.build())
+                    m.set_list("content", blocks)
+                } else {
+                    let combined = if msg.content.len() > 0 {
+                        "{msg.content}\n\n{tc}"
+                    } else {
+                        tc
+                    }
+                    m.set_str("content", combined)
+                }
+            }
+        } else {
+            m.set_str("content", msg.content)
+        }
+
+        msgs.push(m.build())
+    }
+
+    if !merge_tail_into_last {
+        if let some(tc) = tail_text {
+            let tm = json_util.obj()
+            tm.set_str("role", "user")
+            tm.set_str("content", tc)
+            msgs.push(tm.build())
+        }
+    }
+
+    root.set_list("messages", msgs)
+    return root.to_stable_json()
+}
+
+class AnthMsg {
+    role: str
+    blocks: List[json_util.ObjBuilder]
+    from_tool_result: bool
+}
+
+/// Builds a deterministic sorted-key Anthropic Messages JSON payload with:
+/// - `system` always as a block array `[{"type":"text","text":...}]`
+/// - 3 strategic `cache_control` breakpoints when `allow_cache_control` is true
+/// - `tail_context` placed strictly at the tail of the newest user turn
+pub fn build_anthropic_payload(
+    req: provider.TurnRequest,
+    _spec: provider.ProviderSpec,
+    allow_cache_control: bool,
+) -> str {
+    let root = json_util.obj()
+    root.set_str("model", req.model_id)
+    root.set_bool("stream", true)
+    root.set_int("max_tokens", req.max_tokens or 4096)
+    root.set_float_opt("temperature", req.temperature)
+
+    // Layer 1 + Breakpoint 1: sorted tools, cache_control on the last tool
+    if req.tools.len() > 0 {
+        let sorted = sort_tools(req.tools)
+        let tool_vals: List[json.Value] = []
+        for (i, t) in sorted.iter().enumerate() {
+            let tb = json_util.obj()
+            tb.set_str("name", t.name)
+            tb.set_str("description", t.description)
+            tb.set_val("input_schema", t.input_schema)
+            if allow_cache_control && i == sorted.len() - 1 {
+                tb.set_val("cache_control", make_cache_control(req.cache_ttl_1h))
+            }
+            tool_vals.push(tb.build())
+        }
+        root.set_list("tools", tool_vals)
+    }
+
+    // Layer 2 + Breakpoint 2: system always as block-array
+    if req.system_frozen.len() > 0 {
+        let sb = json_util.obj()
+        sb.set_str("type", "text")
+        sb.set_str("text", req.system_frozen)
+        if allow_cache_control {
+            sb.set_val("cache_control", make_cache_control(req.cache_ttl_1h))
+        }
+        root.set_list("system", [sb.build()])
+    }
+
+    // Layer 3: convert history to Anthropic messages
+    let anth_msgs: List[AnthMsg] = []
+    for msg in req.history {
+        if msg.role == "system" {
+            continue
+        }
+        if msg.role == "tool" {
+            let tr = json_util.obj()
+            tr.set_str("type", "tool_result")
+            tr.set_str("tool_use_id", msg.tool_call_id or "")
+            tr.set_str("content", msg.content)
+
+            let n = anth_msgs.len()
+            if n > 0 && anth_msgs[n - 1].from_tool_result {
+                anth_msgs[n - 1].blocks.push(tr)
+            } else {
+                anth_msgs.push(
+                    AnthMsg { role: "user", blocks: [tr], from_tool_result: true },
+                )
+            }
+        } else if msg.role == "assistant" {
+            let blocks: List[json_util.ObjBuilder] = []
+            if msg.content.len() > 0 {
+                let tb = json_util.obj()
+                tb.set_str("type", "text")
+                tb.set_str("text", msg.content)
+                blocks.push(tb)
+            }
+            for tc in msg.tool_calls {
+                let ub = json_util.obj()
+                ub.set_str("type", "tool_use")
+                ub.set_str("id", tc.id)
+                ub.set_str("name", tc.name)
+                let parsed_in = match json.parse(tc.arguments_json) {
+                    ok(v)  => v
+                    err(_) => json_util.obj().build()
+                }
+                ub.set_val("input", parsed_in)
+                blocks.push(ub)
+            }
+            if blocks.len() == 0 {
+                let tb = json_util.obj()
+                tb.set_str("type", "text")
+                tb.set_str("text", "")
+                blocks.push(tb)
+            }
+            anth_msgs.push(
+                AnthMsg { role: "assistant", blocks: blocks, from_tool_result: false },
+            )
+        } else {
+            let blocks: List[json_util.ObjBuilder] = []
+            if msg.content.len() > 0 {
+                let tb = json_util.obj()
+                tb.set_str("type", "text")
+                tb.set_str("text", msg.content)
+                blocks.push(tb)
+            }
+            anth_msgs.push(
+                AnthMsg { role: "user", blocks: blocks, from_tool_result: false },
+            )
+        }
+    }
+
+    // Layer 4: tail_context strictly at the tail of the newest user turn
+    if let some(tc) = req.tail_context {
+        if tc.len() > 0 {
+            let tail_block = json_util.obj()
+            tail_block.set_str("type", "text")
+            tail_block.set_str("text", tc)
+            let n = anth_msgs.len()
+            if n > 0 && anth_msgs[n - 1].role == "user" {
+                anth_msgs[n - 1].blocks.push(tail_block)
+            } else {
+                anth_msgs.push(
+                    AnthMsg { role: "user", blocks: [tail_block], from_tool_result: false },
+                )
+            }
+        }
+    }
+
+    // Breakpoint 3: last stable message block before the newest user/tool turn
+    if allow_cache_control && anth_msgs.len() >= 2 {
+        let stable_msg = anth_msgs[anth_msgs.len() - 2]
+        if stable_msg.blocks.len() > 0 {
+            let last_blk = stable_msg.blocks[stable_msg.blocks.len() - 1]
+            last_blk.set_val("cache_control", make_cache_control(req.cache_ttl_1h))
+        }
+    }
+
+    let msg_vals: List[json.Value] = []
+    for am in anth_msgs {
+        let m = json_util.obj()
+        m.set_str("role", am.role)
+        let block_vals: List[json.Value] = []
+        if am.blocks.len() == 0 {
+            let empty_blk = json_util.obj()
+            empty_blk.set_str("type", "text")
+            empty_blk.set_str("text", "")
+            block_vals.push(empty_blk.build())
+        } else {
+            for b in am.blocks {
+                block_vals.push(b.build())
+            }
+        }
+        m.set_list("content", block_vals)
+        msg_vals.push(m.build())
+    }
+    root.set_list("messages", msg_vals)
+    return root.to_stable_json()
+}
+
+test "sort_tools is deterministic and does not mutate caller list" {
+    let schema = json_util.obj().build()
+    let t_b = provider.ToolDef { name: "zeta", description: "z", input_schema: schema }
+    let t_a = provider.ToolDef { name: "alpha", description: "a", input_schema: schema }
+    let orig = [t_b, t_a]
+    let sorted = sort_tools(orig)
+
+    assert_eq(orig[0].name, "zeta")
+    assert_eq(orig[1].name, "alpha")
+    assert_eq(sorted[0].name, "alpha")
+    assert_eq(sorted[1].name, "zeta")
+}
+
+test "should_use_explicit_cache_control obeys provider and model rules" {
+    assert(
+        should_use_explicit_cache_control(
+            "command-code",
+            "claude-sonnet-4.5",
+            provider.WireProtocol.AnthropicMessages,
+        ),
+    )
+    assert(
+        should_use_explicit_cache_control(
+            "openrouter",
+            "anthropic/claude-sonnet-4.5",
+            provider.WireProtocol.OpenAiChat,
+        ),
+    )
+    assert(
+        should_use_explicit_cache_control(
+            "openrouter",
+            "qwen/qwen3-coder",
+            provider.WireProtocol.OpenAiChat,
+        ),
+    )
+    assert(
+        !should_use_explicit_cache_control(
+            "openrouter",
+            "openai/gpt-4o",
+            provider.WireProtocol.OpenAiChat,
+        ),
+    )
+    assert(
+        !should_use_explicit_cache_control(
+            "deepseek",
+            "deepseek-reasoner",
+            provider.WireProtocol.OpenAiChat,
+        ),
+    )
+    assert(
+        !should_use_explicit_cache_control(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            provider.WireProtocol.OpenAiChat,
+        ),
+    )
+}
