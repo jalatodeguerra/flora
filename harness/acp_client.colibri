@@ -1,0 +1,1219 @@
+/// Agent Client Protocol (ACP v1/v2) JSON-RPC 2.0 client bridge over `flora_native.PipeChild`.
+///
+/// Supports spawning external ACP harnesses (OpenCode, Claude Code, Command Code, Codex),
+/// session lifecycle (`initialize`, `session/resume`/`session/load`/`session/new`,
+/// `session/set_config_option`), streaming `session/update` notifications onto `EventBus`,
+/// bridging `session/request_permission` and `fs/*` callbacks through `ApprovalGatekeeper`,
+/// workspace containment, secret redaction, and cooperative `session/cancel`.
+import flora_native
+import fs
+import json
+import path
+import core.approvals
+import core.events
+import core.json_util
+import core.redaction
+import core.types
+import harness.harness
+import tools.fs_tools
+
+/// Configuration for spawning an external ACP harness subprocess.
+pub struct AcpHarnessConfig {
+    pub name: str
+    pub command: str
+    pub args: List[str] = []
+    pub env_overrides: Map[str, str] = Map[str, str]()
+    pub clear_env: bool = false
+}
+
+/// Built-in ACP preset for OpenCode (`opencode acp`).
+pub fn preset_opencode() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "opencode", command: "opencode", args: ["acp"] }
+}
+
+/// Built-in ACP preset for Claude Code (`claude-agent-acp`).
+pub fn preset_claude() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "claude", command: "claude-agent-acp", args: [] }
+}
+
+/// Built-in ACP preset for Command Code (`cmd acp`).
+pub fn preset_commandcode() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "commandcode", command: "cmd", args: ["acp"] }
+}
+
+/// Built-in ACP preset for Codex (`codex-acp`).
+pub fn preset_codex() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "codex", command: "codex-acp", args: [] }
+}
+
+/// Looks up a built-in ACP preset by harness name (`opencode`, `claude`, `commandcode`, `codex`).
+pub fn preset_by_name(name: str) -> AcpHarnessConfig? {
+    return match name.trim().to_lower() {
+        "opencode"                             => some(preset_opencode())
+        "claude" | "claude-code"               => some(preset_claude())
+        "commandcode" | "command-code" | "cmd" => some(preset_commandcode())
+        "codex"                                => some(preset_codex())
+        _                                      => none
+    }
+}
+
+enum StdoutItem {
+    Line(text: str)
+    Eof
+    ReadErr(message: str)
+}
+
+enum RpcCallOutcome {
+    OkResult(result: json.Value)
+    RpcError(code: int, message: str)
+}
+
+fn stdout_reader_loop(child: flora_native.PipeChild, ch: Channel[StdoutItem]) {
+    while true {
+        match child.read_stdout_line() {
+            ok(some(line)) => {
+                ch.send(StdoutItem.Line(line))
+            }
+            ok(none) => {
+                let _ = ch.try_send(StdoutItem.Eof)
+                break
+            }
+            err(e) => {
+                let _ = ch.try_send(StdoutItem.ReadErr(e.message()))
+                break
+            }
+        }
+    }
+    ch.close()
+}
+
+fn send_json_rpc_request(
+    child: flora_native.PipeChild,
+    id: int,
+    method: str,
+    params: json.Value,
+) -> Result[()] {
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_int("id", id)
+    msg.set_str("method", method)
+    msg.set_val("params", params)
+    return child.write_line(msg.to_stable_json())
+}
+
+fn send_json_rpc_notification(
+    child: flora_native.PipeChild,
+    method: str,
+    params: json.Value,
+) -> Result[()] {
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_str("method", method)
+    msg.set_val("params", params)
+    return child.write_line(msg.to_stable_json())
+}
+
+fn send_json_rpc_result(
+    child: flora_native.PipeChild,
+    id_val: json.Value,
+    result: json.Value,
+) -> Result[()] {
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_val("id", id_val)
+    msg.set_val("result", result)
+    return child.write_line(msg.to_stable_json())
+}
+
+fn send_json_rpc_error(
+    child: flora_native.PipeChild,
+    id_val: json.Value,
+    code: int,
+    message: str,
+) -> Result[()] {
+    let err_obj = json_util.obj()
+    err_obj.set_int("code", code)
+    err_obj.set_str("message", message)
+
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_val("id", id_val)
+    msg.set_val("error", err_obj.build())
+    return child.write_line(msg.to_stable_json())
+}
+
+fn id_matches(msg: json.Value, expected_id: int) -> bool {
+    let id_val = match msg.get("id") {
+        some(v) => v
+        none    => return false
+    }
+    if let some(i) = id_val.as_int() {
+        return i == expected_id
+    }
+    if let some(s) = id_val.as_str() {
+        return s == expected_id.to_str()
+    }
+    return false
+}
+
+fn has_non_null_id(msg: json.Value) -> bool {
+    return match msg.get("id") {
+        some(v) => v.kind() != "null"
+        none    => false
+    }
+}
+
+fn extract_rpc_error(err_val: json.Value) -> (int, str) {
+    let code = json_util.get_int(err_val, "code") or -32000
+    let message = json_util.get_str(err_val, "message") or json_util.stable_encode(err_val)
+    return (code, message)
+}
+
+fn is_truthy_cap(v: json.Value?) -> bool {
+    return match v {
+        none => false
+        some(val) => match val.kind() {
+            "null" => false
+            "bool" => val.as_bool() or false
+            _      => true
+        }
+    }
+}
+
+fn supports_session_resume(caps: json.Value) -> bool {
+    if is_truthy_cap(caps.get("resumeSession")) {
+        return true
+    }
+    if let some(sc) = caps.get("sessionCapabilities") {
+        if is_truthy_cap(sc.get("resume")) {
+            return true
+        }
+    }
+    if let some(s) = caps.get("session") {
+        if is_truthy_cap(s.get("resume")) {
+            return true
+        }
+    }
+    return false
+}
+
+fn supports_session_load(caps: json.Value) -> bool {
+    if is_truthy_cap(caps.get("loadSession")) {
+        return true
+    }
+    if let some(sc) = caps.get("sessionCapabilities") {
+        if is_truthy_cap(sc.get("load")) {
+            return true
+        }
+    }
+    if let some(s) = caps.get("session") {
+        if is_truthy_cap(s.get("load")) {
+            return true
+        }
+    }
+    return false
+}
+
+fn extract_chunk_text(upd: json.Value) -> str {
+    if let some(c) = upd.get("content") {
+        match c.kind() {
+            "string" => return c.as_str() or ""
+            "map" => {
+                if let some(t) = json_util.get_str(c, "text") {
+                    return t
+                }
+            }
+            "list" => {
+                let parts: List[str] = []
+                for item in c.as_list() or [] {
+                    if let some(t) = json_util.get_str(item, "text") {
+                        parts.push(t)
+                    } else if let some(s) = item.as_str() {
+                        parts.push(s)
+                    }
+                }
+                return parts.join("")
+            }
+            _ => {}
+        }
+    }
+    if let some(t) = json_util.get_str(upd, "text") {
+        return t
+    }
+    if let some(d) = json_util.get_str(upd, "delta") {
+        return d
+    }
+    return ""
+}
+
+fn flatten_tool_output(upd: json.Value) -> str {
+    if let some(raw_out) = upd.get("rawOutput") {
+        if raw_out.kind() != "null" {
+            return match raw_out.kind() {
+                "string" => raw_out.as_str() or ""
+                _        => json_util.stable_encode(raw_out)
+            }
+        }
+    }
+    if let some(out_val) = upd.get("output") {
+        if out_val.kind() != "null" {
+            return match out_val.kind() {
+                "string" => out_val.as_str() or ""
+                _        => json_util.stable_encode(out_val)
+            }
+        }
+    }
+    if let some(c) = upd.get("content") {
+        match c.kind() {
+            "string" => return c.as_str() or ""
+            "map" => {
+                if let some(t) = json_util.get_str(c, "text") {
+                    return t
+                }
+                if let some(inner) = c.get("content") {
+                    if let some(t) = json_util.get_str(inner, "text") {
+                        return t
+                    }
+                }
+                return json_util.stable_encode(c)
+            }
+            "list" => {
+                let parts: List[str] = []
+                for item in c.as_list() or [] {
+                    if let some(t) = json_util.get_str(item, "text") {
+                        parts.push(t)
+                    } else if let some(inner) = item.get("content") {
+                        if let some(t) = json_util.get_str(inner, "text") {
+                            parts.push(t)
+                        } else {
+                            parts.push(json_util.stable_encode(inner))
+                        }
+                    } else if let some(s) = item.as_str() {
+                        parts.push(s)
+                    } else {
+                        parts.push(json_util.stable_encode(item))
+                    }
+                }
+                return parts.join("\n")
+            }
+            _ => {}
+        }
+    }
+    return ""
+}
+
+fn map_acp_kind_to_risk(kind: str) -> str {
+    return match kind.trim().to_lower() {
+        "read" | "search" | "think"          => "readonly"
+        "edit" | "delete" | "move" | "write" => "write"
+        "execute"                            => "shell"
+        _                                    => "external"
+    }
+}
+
+fn extract_target_path(params: json.Value, tool_call: json.Value) -> str? {
+    if let some(locs) = json_util.get_list(tool_call, "locations") {
+        for loc in locs {
+            if let some(p) = json_util.get_str(loc, "path") {
+                if !p.trim().is_empty() {
+                    return some(p)
+                }
+            }
+        }
+    }
+    let raw_input_opt = match tool_call.get("rawInput") {
+        some(v) => some(v)
+        none => match tool_call.get("input") {
+            some(v) => some(v)
+            none    => tool_call.get("arguments")
+        }
+    }
+    if let some(ri) = raw_input_opt {
+        for key in ["path", "file_path", "filePath", "file", "target_path"] {
+            if let some(p) = json_util.get_str(ri, key) {
+                if !p.trim().is_empty() {
+                    return some(p)
+                }
+            }
+        }
+    }
+    if let some(p) = json_util.get_str(tool_call, "path") {
+        if !p.trim().is_empty() {
+            return some(p)
+        }
+    }
+    if let some(p) = json_util.get_str(params, "path") {
+        if !p.trim().is_empty() {
+            return some(p)
+        }
+    }
+    return none
+}
+
+fn extract_command(params: json.Value, tool_call: json.Value, kind: str, title: str) -> str? {
+    let raw_input_opt = match tool_call.get("rawInput") {
+        some(v) => some(v)
+        none => match tool_call.get("input") {
+            some(v) => some(v)
+            none    => tool_call.get("arguments")
+        }
+    }
+    if let some(ri) = raw_input_opt {
+        for key in ["command", "cmd", "script"] {
+            if let some(c) = json_util.get_str(ri, key) {
+                if !c.trim().is_empty() {
+                    return some(c)
+                }
+            }
+        }
+    }
+    if let some(c) = json_util.get_str(tool_call, "command") {
+        if !c.trim().is_empty() {
+            return some(c)
+        }
+    }
+    if let some(c) = json_util.get_str(params, "command") {
+        if !c.trim().is_empty() {
+            return some(c)
+        }
+    }
+    if kind.trim().to_lower() == "execute" && !title.trim().is_empty() {
+        return some(title)
+    }
+    return none
+}
+
+fn find_allow_option_id(options: List[json.Value]) -> str? {
+    for opt in options {
+        let kind = (json_util.get_str(opt, "kind") or "").to_lower()
+        if kind == "allow_once" {
+            if let some(oid) = json_util.get_str(opt, "optionId") {
+                return some(oid)
+            }
+        }
+    }
+    for opt in options {
+        let kind = (json_util.get_str(opt, "kind") or "").to_lower()
+        if kind == "allow_always" || kind == "allow" {
+            if let some(oid) = json_util.get_str(opt, "optionId") {
+                return some(oid)
+            }
+        }
+    }
+    for opt in options {
+        if let some(oid) = json_util.get_str(opt, "optionId") {
+            if oid.to_lower().contains("allow") {
+                return some(oid)
+            }
+        }
+    }
+    return none
+}
+
+fn find_reject_option_id(options: List[json.Value]) -> str? {
+    for opt in options {
+        let kind = (json_util.get_str(opt, "kind") or "").to_lower()
+        if kind == "reject_once" {
+            if let some(oid) = json_util.get_str(opt, "optionId") {
+                return some(oid)
+            }
+        }
+    }
+    for opt in options {
+        let kind = (json_util.get_str(opt, "kind") or "").to_lower()
+        if kind == "reject_always" || kind == "reject" {
+            if let some(oid) = json_util.get_str(opt, "optionId") {
+                return some(oid)
+            }
+        }
+    }
+    for opt in options {
+        if let some(oid) = json_util.get_str(opt, "optionId") {
+            let low = oid.to_lower()
+            if low.contains("reject") || low.contains("deny") {
+                return some(oid)
+            }
+        }
+    }
+    return none
+}
+
+fn build_selected_permission_result(option_id: str) -> json.Value {
+    let outcome = json_util.obj()
+    outcome.set_str("outcome", "selected")
+    outcome.set_str("optionId", option_id)
+    let res = json_util.obj()
+    res.set_val("outcome", outcome.build())
+    return res.build()
+}
+
+fn build_cancelled_permission_result() -> json.Value {
+    let outcome = json_util.obj()
+    outcome.set_str("outcome", "cancelled")
+    let res = json_util.obj()
+    res.set_val("outcome", outcome.build())
+    return res.build()
+}
+
+fn slice_lines_1based(content: str, line_opt: int?, limit_opt: int?) -> str {
+    if line_opt.is_none() && limit_opt.is_none() {
+        return content
+    }
+    let all_lines = content.lines()
+    let start_1 = line_opt or 1
+    let start_idx = if start_1 <= 1 { 0 } else { start_1 - 1 }
+    if start_idx >= all_lines.len() {
+        return ""
+    }
+    let max_lines = limit_opt or (all_lines.len() - start_idx)
+    if max_lines <= 0 {
+        return ""
+    }
+    let end_idx = if start_idx + max_lines > all_lines.len() {
+        all_lines.len()
+    } else {
+        start_idx + max_lines
+    }
+    return all_lines[start_idx..end_idx].join("\n")
+}
+
+/// Live Agent Client Protocol (ACP v1/v2) session wrapping a managed subprocess.
+pub class AcpSession {
+    child: flora_native.PipeChild
+    stdout_ch: Channel[StdoutItem]
+    next_id: int
+    pub protocol_version: int
+    pub agent_capabilities: json.Value
+    pub session_id: str?
+    pub cwd: str
+    closed: bool
+    tainted: bool
+}
+
+impl AcpSession {
+    fn alloc_id(self) -> int {
+        let id = self.next_id
+        self.next_id += 1
+        return id
+    }
+
+    fn call_simple(self, method: str, params: json.Value) -> Result[RpcCallOutcome] {
+        if self.closed {
+            return err("ACP session is closed")
+        }
+        let req_id = self.alloc_id()
+        send_json_rpc_request(self.child, req_id, method, params)?
+
+        while true {
+            let item = match self.stdout_ch.recv() {
+                some(it) => it
+                none     => return err("ACP subprocess closed stdout during '{method}'")
+            }
+            match item {
+                Eof        => return err("ACP subprocess exited before '{method}' response")
+                ReadErr(m) => return err("ACP stdout read error during '{method}': {m}")
+                Line(raw_line) => {
+                    let trimmed = raw_line.trim()
+                    if trimmed.is_empty() || !trimmed.starts_with(r"{") {
+                        continue
+                    }
+                    let msg = match json.parse(trimmed) {
+                        ok(v)  => v
+                        err(_) => continue
+                    }
+                    let has_method = json_util.get_str(msg, "method").is_some()
+                    if !has_method && id_matches(msg, req_id) {
+                        if let some(err_val) = msg.get("error") {
+                            if err_val.kind() != "null" {
+                                let (code, emsg) = extract_rpc_error(err_val)
+                                return ok(RpcCallOutcome.RpcError(code, emsg))
+                            }
+                        }
+                        let res = msg.get("result") or json.Value.null()
+                        return ok(RpcCallOutcome.OkResult(res))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spawns the configured ACP harness in `cwd` and completes the `initialize` handshake.
+    pub fn connect(cfg: AcpHarnessConfig, cwd: str) -> Result[AcpSession] {
+        let spawn_cwd: str? = if cwd.trim().is_empty() { none } else { some(cwd) }
+        let child = flora_native.pipe_spawn(
+            program: cfg.command,
+            args: cfg.args,
+            cwd: spawn_cwd,
+            env_overrides: cfg.env_overrides,
+            clear_env: cfg.clear_env,
+        )?
+
+        let ch = Channel[StdoutItem](capacity: 256)
+        go stdout_reader_loop(child, ch)
+
+        let session = AcpSession {
+            child: child,
+            stdout_ch: ch,
+            next_id: 1,
+            protocol_version: 1,
+            agent_capabilities: json.Value.map(Map[str, json.Value]()),
+            session_id: none,
+            cwd: cwd,
+            closed: false,
+            tainted: false,
+        }
+
+        let fs_caps = json_util.obj()
+        fs_caps.set_bool("readTextFile", true)
+        fs_caps.set_bool("writeTextFile", true)
+        let client_caps = json_util.obj()
+        client_caps.set_val("fs", fs_caps.build())
+
+        let client_info = json_util.obj()
+        client_info.set_str("name", "flora")
+        client_info.set_str("version", "0.1.0")
+
+        let init_params = json_util.obj()
+        init_params.set_int("protocolVersion", 1)
+        init_params.set_val("clientInfo", client_info.build())
+        init_params.set_val("clientCapabilities", client_caps.build())
+
+        let outcome = match session.call_simple("initialize", init_params.build()) {
+            ok(o) => o
+            err(e) => {
+                session.close()
+                return err(e.message())
+            }
+        }
+
+        match outcome {
+            RpcError(code, msg) => {
+                session.close()
+                return err("ACP initialize failed ({code}): {msg}")
+            }
+            OkResult(res) => {
+                let pv = json_util.get_int(res, "protocolVersion") or 1
+                let caps = res.get("agentCapabilities") or json.Value.map(Map[str, json.Value]())
+                session.protocol_version = pv
+                session.agent_capabilities = caps
+            }
+        }
+
+        return ok(session)
+    }
+
+    /// Resumes/loads `existing_session_id` (when advertised) or creates a new ACP session,
+    /// and optionally forwards `model_config_id` via `session/set_config_option`.
+    pub fn ensure_session(
+        self,
+        existing_session_id: str?,
+        mcp_servers: List[json.Value],
+        model_config_id: str?,
+    ) -> Result[str] {
+        if self.closed {
+            return err("ACP session is closed")
+        }
+
+        let mut active_sid: str? = none
+
+        if let some(raw_sid) = existing_session_id {
+            let sid = raw_sid.trim()
+            if !sid.is_empty() {
+                if supports_session_resume(self.agent_capabilities) {
+                    let p = json_util.obj()
+                    p.set_str("sessionId", sid)
+                    p.set_str("cwd", self.cwd)
+                    p.set_list("mcpServers", mcp_servers)
+                    if let ok(OkResult(res)) = self.call_simple("session/resume", p.build()) {
+                        active_sid = some(json_util.get_str(res, "sessionId") or sid)
+                    }
+                }
+                if active_sid.is_none() && supports_session_load(self.agent_capabilities) {
+                    let p = json_util.obj()
+                    p.set_str("sessionId", sid)
+                    p.set_str("cwd", self.cwd)
+                    p.set_list("mcpServers", mcp_servers)
+                    if let ok(OkResult(res)) = self.call_simple("session/load", p.build()) {
+                        active_sid = some(json_util.get_str(res, "sessionId") or sid)
+                    }
+                }
+            }
+        }
+
+        if active_sid.is_none() {
+            let p = json_util.obj()
+            p.set_str("cwd", self.cwd)
+            p.set_list("mcpServers", mcp_servers)
+            match self.call_simple("session/new", p.build())? {
+                OkResult(res) => {
+                    let sid = json_util.get_str(res, "sessionId") or ""
+                    if sid.trim().is_empty() {
+                        return err("ACP session/new response missing sessionId")
+                    }
+                    active_sid = some(sid)
+                }
+                RpcError(code, msg) => return err("ACP session/new error ({code}): {msg}")
+            }
+        }
+
+        let sid = active_sid.expect("active session id")
+        self.session_id = some(sid)
+
+        if let some(raw_model) = model_config_id {
+            let m = raw_model.trim()
+            if !m.is_empty() {
+                let p = json_util.obj()
+                p.set_str("sessionId", sid)
+                p.set_str("configId", "model")
+                p.set_str("value", m)
+                match self.call_simple("session/set_config_option", p.build())? {
+                    OkResult(_) => {}
+                    RpcError(code, msg) => {
+                        // -32601 Method Not Found is expected on harnesses without dynamic config options.
+                        if code != -32601 {
+                            return err("ACP session/set_config_option error ({code}): {msg}")
+                        }
+                    }
+                }
+            }
+        }
+
+        return ok(sid)
+    }
+
+    fn handle_session_update(
+        self,
+        params: json.Value,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        bus: events.EventBus,
+        text_sb: StrBuilder,
+        reasoning_sb: StrBuilder,
+        steps_out: List[int],
+    ) {
+        let upd = params.get("update") or params
+        let kind = (json_util.get_str(upd, "sessionUpdate") or json_util.get_str(upd, "type") or "")
+            .trim()
+            .to_lower()
+
+        if kind == "agent_message_chunk" {
+            let chunk = extract_chunk_text(upd)
+            if !chunk.is_empty() {
+                text_sb.push(chunk)
+                let p = json_util.obj()
+                p.set_str("text", chunk)
+                let _ = bus.publish(
+                    "text_delta",
+                    some(bot_id),
+                    some(thread_id),
+                    room_id,
+                    p.to_stable_json(),
+                )
+            }
+            return
+        }
+
+        if kind == "agent_thought_chunk" || kind == "thought" || kind == "agent_thought" {
+            let chunk = extract_chunk_text(upd)
+            if !chunk.is_empty() {
+                reasoning_sb.push(chunk)
+                let p = json_util.obj()
+                p.set_str("text", chunk)
+                let _ = bus.publish(
+                    "reasoning_delta",
+                    some(bot_id),
+                    some(thread_id),
+                    room_id,
+                    p.to_stable_json(),
+                )
+            }
+            return
+        }
+
+        if kind == "tool_call" {
+            steps_out[0] = steps_out[0] + 1
+            let call_id = json_util.get_str(upd, "toolCallId") or json_util.get_str(upd, "id") or ""
+            let title = json_util.get_str(upd, "title") or json_util.get_str(upd, "name") or "tool"
+            let tool_kind = json_util.get_str(upd, "kind") or "other"
+            let args_json = match upd.get("rawInput") {
+                some(v) => json_util.stable_encode(v)
+                none => match upd.get("arguments") {
+                    some(v) => json_util.stable_encode(v)
+                    none    => r"{}"
+                }
+            }
+            let p = json_util.obj()
+            p.set_str("id", call_id)
+            p.set_str("name", title)
+            p.set_str("kind", tool_kind)
+            p.set_str("arguments_json", args_json)
+            let _ = bus.publish(
+                "tool_call",
+                some(bot_id),
+                some(thread_id),
+                room_id,
+                p.to_stable_json(),
+            )
+            return
+        }
+
+        if kind == "tool_call_update" {
+            let call_id = json_util.get_str(upd, "toolCallId") or json_util.get_str(upd, "id") or ""
+            let title = json_util.get_str(upd, "title") or json_util.get_str(upd, "name") or "tool"
+            let status = (json_util.get_str(upd, "status") or "completed").trim().to_lower()
+            let raw_output = flatten_tool_output(upd)
+            let scrubbed = redaction.scrub_text(raw_output).text
+            let is_error = status == "failed" || status == "error"
+
+            let p = json_util.obj()
+            p.set_str("id", call_id)
+            p.set_str("name", title)
+            p.set_str("status", status)
+            p.set_str("content", scrubbed)
+            p.set_bool("is_error", is_error)
+            let _ = bus.publish(
+                "tool_result",
+                some(bot_id),
+                some(thread_id),
+                room_id,
+                p.to_stable_json(),
+            )
+            return
+        }
+
+        if kind == "plan" {
+            let _ = bus.publish(
+                "acp_plan",
+                some(bot_id),
+                some(thread_id),
+                room_id,
+                json_util.stable_encode(upd),
+            )
+        }
+    }
+
+    fn handle_permission_request(
+        self,
+        id_val: json.Value,
+        params: json.Value,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        gatekeeper: approvals.ApprovalGatekeeper,
+        bot_policy: types.ApprovalPolicy,
+        rules: approvals.PolicyRules,
+    ) -> Result[()] {
+        let tool_call = params.get("toolCall") or params
+        let title = json_util.get_str(tool_call, "title")
+            or json_util.get_str(tool_call, "name")
+            or "acp_tool"
+        let kind = json_util.get_str(tool_call, "kind") or "other"
+        let tool_name = json_util.get_str(tool_call, "name") or title
+        let risk_level = map_acp_kind_to_risk(kind)
+
+        let target_path = extract_target_path(params, tool_call)
+        let command = extract_command(params, tool_call, kind, title)
+        let options = json_util.get_list(params, "options") or []
+
+        let dec = gatekeeper.evaluate_static(
+            bot_policy,
+            rules,
+            bot_id,
+            thread_id,
+            tool_name,
+            risk_level,
+            target_path,
+            command,
+            self.tainted,
+        )?
+
+        let args_b = json_util.obj()
+        args_b.set_str("title", title)
+        args_b.set_str("kind", kind)
+        args_b.set_str_opt("path", target_path)
+        args_b.set_str_opt("command", command)
+        if let some(ri) = tool_call.get("rawInput") {
+            args_b.set_val("rawInput", ri)
+        }
+        let args_json = args_b.to_stable_json()
+
+        match dec.tier {
+            Never => {
+                let audit_d = json_util.obj()
+                audit_d.set_str("tool_name", tool_name)
+                audit_d.set_str("reason", dec.reason)
+                audit_d.set_str("args_json", args_json)
+                let _ = gatekeeper.log_audit(
+                    some(bot_id),
+                    some(thread_id),
+                    room_id,
+                    "policy_blocked",
+                    "bot:{bot_id}",
+                    audit_d.to_stable_json(),
+                )
+                let resp_val = match find_reject_option_id(options) {
+                    some(rid) => build_selected_permission_result(rid)
+                    none      => build_cancelled_permission_result()
+                }
+                return send_json_rpc_result(self.child, id_val, resp_val)
+            }
+            Allow => {
+                let resp_val = match find_allow_option_id(options) {
+                    some(aid) => build_selected_permission_result(aid)
+                    none      => build_cancelled_permission_result()
+                }
+                return send_json_rpc_result(self.child, id_val, resp_val)
+            }
+            Ask => {
+                let approved = gatekeeper.request_and_wait(
+                    bot_id,
+                    thread_id,
+                    room_id,
+                    tool_name,
+                    title,
+                    args_json,
+                )?
+                if !approved {
+                    let _ = gatekeeper.db.update_thread_status(thread_id, "running", none)
+                    return send_json_rpc_result(
+                        self.child,
+                        id_val,
+                        build_cancelled_permission_result(),
+                    )
+                }
+                let resp_val = match find_allow_option_id(options) {
+                    some(aid) => build_selected_permission_result(aid)
+                    none      => build_cancelled_permission_result()
+                }
+                return send_json_rpc_result(self.child, id_val, resp_val)
+            }
+        }
+    }
+
+    fn handle_fs_read_request(
+        self,
+        id_val: json.Value,
+        params: json.Value,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        gatekeeper: approvals.ApprovalGatekeeper,
+        bot_policy: types.ApprovalPolicy,
+        rules: approvals.PolicyRules,
+    ) -> Result[()] {
+        let raw_path = match json_util.get_str(params, "path") {
+            some(p) => p
+            none    => return send_json_rpc_error(self.child, id_val, -32602, "missing 'path'")
+        }
+
+        let dec = gatekeeper.evaluate_static(
+            bot_policy,
+            rules,
+            bot_id,
+            thread_id,
+            "fs/read_text_file",
+            "readonly",
+            some(raw_path),
+            none,
+            self.tainted,
+        )?
+        if dec.tier == types.ActionTier.Never {
+            let audit_d = json_util.obj()
+            audit_d.set_str("tool_name", "fs/read_text_file")
+            audit_d.set_str("reason", dec.reason)
+            audit_d.set_str("path", raw_path)
+            let _ = gatekeeper.log_audit(
+                some(bot_id),
+                some(thread_id),
+                room_id,
+                "policy_blocked",
+                "bot:{bot_id}",
+                audit_d.to_stable_json(),
+            )
+            return send_json_rpc_error(self.child, id_val, -32003, dec.reason)
+        }
+
+        let resolved = match fs_tools.resolve_workspace_path(self.cwd, raw_path) {
+            ok(p)  => p
+            err(e) => return send_json_rpc_error(self.child, id_val, -32003, e.message())
+        }
+        if !fs.is_file(resolved) {
+            return send_json_rpc_error(self.child, id_val, -32002, "file not found: {raw_path}")
+        }
+        let raw_content = match fs.read(resolved) {
+            ok(c)  => c
+            err(e) => return send_json_rpc_error(self.child, id_val, -32000, e.message())
+        }
+
+        let line_opt = json_util.get_int(params, "line")
+        let limit_opt = json_util.get_int(params, "limit")
+        let selected = slice_lines_1based(raw_content, line_opt, limit_opt)
+        let scrubbed = redaction.scrub_text(selected).text
+
+        let res = json_util.obj()
+        res.set_str("content", scrubbed)
+        return send_json_rpc_result(self.child, id_val, res.build())
+    }
+
+    fn handle_fs_write_request(
+        self,
+        id_val: json.Value,
+        params: json.Value,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        gatekeeper: approvals.ApprovalGatekeeper,
+        bot_policy: types.ApprovalPolicy,
+        rules: approvals.PolicyRules,
+    ) -> Result[()] {
+        let raw_path = match json_util.get_str(params, "path") {
+            some(p) => p
+            none    => return send_json_rpc_error(self.child, id_val, -32602, "missing 'path'")
+        }
+        let content = match json_util.get_str(params, "content") {
+            some(c) => c
+            none    => return send_json_rpc_error(self.child, id_val, -32602, "missing 'content'")
+        }
+
+        let dec = gatekeeper.evaluate_static(
+            bot_policy,
+            rules,
+            bot_id,
+            thread_id,
+            "fs/write_text_file",
+            "write",
+            some(raw_path),
+            none,
+            self.tainted,
+        )?
+        match dec.tier {
+            Never => {
+                let audit_d = json_util.obj()
+                audit_d.set_str("tool_name", "fs/write_text_file")
+                audit_d.set_str("reason", dec.reason)
+                audit_d.set_str("path", raw_path)
+                let _ = gatekeeper.log_audit(
+                    some(bot_id),
+                    some(thread_id),
+                    room_id,
+                    "policy_blocked",
+                    "bot:{bot_id}",
+                    audit_d.to_stable_json(),
+                )
+                return send_json_rpc_error(self.child, id_val, -32003, dec.reason)
+            }
+            Ask => {
+                let args_b = json_util.obj()
+                args_b.set_str("path", raw_path)
+                args_b.set_int("bytes", content.len())
+                let approved = gatekeeper.request_and_wait(
+                    bot_id,
+                    thread_id,
+                    room_id,
+                    "fs/write_text_file",
+                    "Write file {raw_path}",
+                    args_b.to_stable_json(),
+                )?
+                if !approved {
+                    let _ = gatekeeper.db.update_thread_status(thread_id, "running", none)
+                    return send_json_rpc_error(self.child, id_val, -32003, "Denied by user")
+                }
+            }
+            Allow => {}
+        }
+
+        let resolved = match fs_tools.resolve_workspace_path(self.cwd, raw_path) {
+            ok(p)  => p
+            err(e) => return send_json_rpc_error(self.child, id_val, -32003, e.message())
+        }
+        if let some(parent) = path.parent(resolved) {
+            if !parent.is_empty() && !fs.exists(parent) {
+                fs.create_dir(parent)?
+            }
+        }
+        if let err(e) = fs.write(resolved, content) {
+            return send_json_rpc_error(self.child, id_val, -32000, e.message())
+        }
+        return send_json_rpc_result(self.child, id_val, json.Value.map(Map[str, json.Value]()))
+    }
+
+    /// Sends `session/prompt`, streams `session/update` notifications onto `bus`, handles
+    /// interleaved Agent->Client `session/request_permission` and `fs/*` callbacks via
+    /// `gatekeeper`, and forwards `cancel` as a `session/cancel` notification.
+    pub fn prompt(
+        self,
+        text: str,
+        bot_id: str,
+        thread_id: str,
+        room_id: str?,
+        bus: events.EventBus,
+        gatekeeper: approvals.ApprovalGatekeeper,
+        bot_policy: types.ApprovalPolicy,
+        rules: approvals.PolicyRules,
+        cancel: harness.CancelFlag,
+    ) -> Result[harness.TurnOutcome] {
+        if self.closed {
+            return err("ACP session is closed")
+        }
+        let sid = match self.session_id {
+            some(s) => s
+            none    => return err("ACP session not initialized; call ensure_session first")
+        }
+
+        let part = json_util.obj()
+        part.set_str("type", "text")
+        part.set_str("text", text)
+
+        let params = json_util.obj()
+        params.set_str("sessionId", sid)
+        params.set_list("prompt", [part.build()])
+
+        let req_id = self.alloc_id()
+        send_json_rpc_request(self.child, req_id, "session/prompt", params.build())?
+
+        let text_sb = StrBuilder()
+        let reasoning_sb = StrBuilder()
+        let steps_box = [0]
+        let mut cancel_sent = false
+
+        while true {
+            if cancel.is_cancelled() && !cancel_sent {
+                cancel_sent = true
+                let cp = json_util.obj()
+                cp.set_str("sessionId", sid)
+                let _ = send_json_rpc_notification(self.child, "session/cancel", cp.build())
+            }
+
+            let sel = task.select([self.stdout_ch], timeout: 0.05)
+            let item = match sel {
+                none => continue
+                some((_, none)) => {
+                    return err("ACP stdout closed before session/prompt response")
+                }
+                some((_, some(it))) => it
+            }
+
+            let raw_line = match item {
+                Line(l)    => l
+                Eof        => return err("ACP subprocess exited before session/prompt response")
+                ReadErr(m) => return err("ACP stdout read error: {m}")
+            }
+
+            let trimmed = raw_line.trim()
+            if trimmed.is_empty() || !trimmed.starts_with(r"{") {
+                continue
+            }
+            let msg = match json.parse(trimmed) {
+                ok(v)  => v
+                err(_) => continue
+            }
+
+            let method_opt = json_util.get_str(msg, "method")
+            match method_opt {
+                none => {
+                    if id_matches(msg, req_id) {
+                        if let some(err_val) = msg.get("error") {
+                            if err_val.kind() != "null" {
+                                let (code, emsg) = extract_rpc_error(err_val)
+                                return err("ACP session/prompt error ({code}): {emsg}")
+                            }
+                        }
+                        let res = msg.get("result") or json.Value.null()
+                        let stop_reason = json_util.get_str(res, "stopReason")
+                            or if cancel_sent { "cancelled" } else { "end_turn" }
+
+                        let final_text = text_sb.to_str()
+                        let done_p = json_util.obj()
+                        done_p.set_str("text", final_text)
+                        done_p.set_str("finish_reason", stop_reason)
+                        let _ = bus.publish(
+                            "done",
+                            some(bot_id),
+                            some(thread_id),
+                            room_id,
+                            done_p.to_stable_json(),
+                        )
+
+                        return ok(
+                            harness.TurnOutcome {
+                                text: final_text,
+                                reasoning: reasoning_sb.to_str(),
+                                finish_reason: stop_reason,
+                                usage: types.Usage.empty(),
+                                steps: steps_box[0],
+                            },
+                        )
+                    }
+                }
+                some(method) => {
+                    let req_params = msg.get("params") or json.Value.map(Map[str, json.Value]())
+                    if has_non_null_id(msg) {
+                        let cb_id = msg.get("id").expect("has non-null id")
+                        match method {
+                            "session/request_permission" => self.handle_permission_request(
+                                cb_id,
+                                req_params,
+                                bot_id,
+                                thread_id,
+                                room_id,
+                                gatekeeper,
+                                bot_policy,
+                                rules,
+                            )?
+                            "fs/read_text_file" => self.handle_fs_read_request(
+                                cb_id,
+                                req_params,
+                                bot_id,
+                                thread_id,
+                                room_id,
+                                gatekeeper,
+                                bot_policy,
+                                rules,
+                            )?
+                            "fs/write_text_file" => self.handle_fs_write_request(
+                                cb_id,
+                                req_params,
+                                bot_id,
+                                thread_id,
+                                room_id,
+                                gatekeeper,
+                                bot_policy,
+                                rules,
+                            )?
+                            _ => send_json_rpc_error(
+                                self.child,
+                                cb_id,
+                                -32601,
+                                "Method not found: {method}",
+                            )?
+                        }
+                    } else if method == "session/update" {
+                        self.handle_session_update(
+                            req_params,
+                            bot_id,
+                            thread_id,
+                            room_id,
+                            bus,
+                            text_sb,
+                            reasoning_sb,
+                            steps_box,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// Closes stdin and terminates the underlying ACP subprocess cleanly.
+    pub fn close(self) {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        let _ = self.child.close_stdin()
+        let _ = self.child.kill()
+        while self.stdout_ch.try_recv().is_some() {}
+        self.stdout_ch.close()
+    }
+}

@@ -1,0 +1,570 @@
+/// Model Context Protocol (MCP) JSON-RPC 2.0 client supporting Stdio (`PipeChild`)
+/// and Streamable HTTP (`application/json` + `text/event-stream` SSE responses).
+///
+/// Discovered tools are filtered by `McpServerConfig.allowlist`, prefixed as
+/// `mcp__<server_name>__<tool_name>`, sorted deterministically for Layer 1 prompt-cache
+/// stability, marked `risk_level = "external"`, scrubbed via `core.redaction`, and
+/// tagged `marks_tainted = true`.
+import flora_native
+import json
+import os
+import core.json_util
+import core.redaction
+import providers.provider
+import tools.tool
+
+const MCP_PROTOCOL_VERSION = "2025-03-26"
+const DEFAULT_HTTP_TIMEOUT_SECS = 30.0
+
+/// Transport configuration for an MCP server.
+pub enum McpTransport {
+    Stdio(command: str, args: List[str], env: Map[str, str])
+    Http(url: str, headers: Map[str, str])
+}
+
+/// Configuration for connecting to an MCP server and filtering its exposed tools.
+pub struct McpServerConfig {
+    pub name: str
+    pub transport: McpTransport
+    pub allowlist: List[str] = []
+}
+
+fn safe_mcp_env(overrides: Map[str, str]) -> Map[str, str] {
+    let env = Map[str, str]()
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER"] {
+        if let some(val) = os.env(key) {
+            env[key] = val
+        }
+    }
+    if !env.contains_key("PATH") {
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    }
+    for (k, v) in overrides {
+        env[k] = v
+    }
+    return env
+}
+
+fn normalize_json_value(v: json.Value) -> json.Value {
+    return match v.kind() {
+        "list" => {
+            let out: List[json.Value] = []
+            for item in v.as_list() or [] {
+                out.push(normalize_json_value(item))
+            }
+            json.Value.list(out)
+        }
+        "map" => {
+            let m = v.as_map() or Map[str, json.Value]()
+            let ks = m.keys()
+            ks.sort()
+            let sorted = Map[str, json.Value]()
+            for k in ks {
+                if let some(val) = m.get(k) {
+                    sorted[k] = normalize_json_value(val)
+                }
+            }
+            json.Value.map(sorted)
+        }
+        _ => v
+    }
+}
+
+fn id_matches(msg: json.Value, expected_id: int) -> bool {
+    let id_val = match msg.get("id") {
+        some(v) => v
+        none    => return false
+    }
+    if let some(i) = id_val.as_int() {
+        return i == expected_id
+    }
+    if let some(s) = id_val.as_str() {
+        return s == expected_id.to_str()
+    }
+    return false
+}
+
+fn extract_rpc_error(err_val: json.Value) -> (int, str) {
+    let code = json_util.get_int(err_val, "code") or -32000
+    let message = json_util.get_str(err_val, "message") or json_util.stable_encode(err_val)
+    return (code, message)
+}
+
+fn has_header_ci(headers: Map[str, str], target_lower: str) -> bool {
+    for k in headers.keys() {
+        if k.to_lower() == target_lower {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_tool_allowed(
+    server_name: str,
+    raw_name: str,
+    prefixed_name: str,
+    allowlist: List[str],
+) -> bool {
+    if allowlist.is_empty() {
+        return true
+    }
+    for entry in allowlist {
+        let pat = entry.trim()
+        if pat.is_empty() {
+            continue
+        }
+        if pat == "*" || pat == raw_name || pat == prefixed_name {
+            return true
+        }
+        if pat == "{server_name}/*" || pat == "mcp__{server_name}__*" {
+            return true
+        }
+    }
+    return false
+}
+
+fn flatten_mcp_content(result: json.Value) -> str {
+    if let some(blocks) = json_util.get_list(result, "content") {
+        let parts: List[str] = []
+        for block in blocks {
+            match block.kind() {
+                "string" => parts.push(block.as_str() or "")
+                "map" => {
+                    if let some(txt) = json_util.get_str(block, "text") {
+                        parts.push(txt)
+                    } else if let some(res) = block.get("resource") {
+                        if let some(rtxt) = json_util.get_str(res, "text") {
+                            parts.push(rtxt)
+                        } else {
+                            parts.push(json_util.stable_encode(block))
+                        }
+                    } else if json_util.get_str(block, "type") == some("image") {
+                        let mime = json_util.get_str(block, "mimeType") or "image/*"
+                        parts.push("[image: {mime}]")
+                    } else {
+                        parts.push(json_util.stable_encode(block))
+                    }
+                }
+                _ => parts.push(json_util.stable_encode(block))
+            }
+        }
+        return parts.join("\n")
+    }
+    if let some(sc) = result.get("structuredContent") {
+        if sc.kind() != "null" {
+            return json_util.stable_encode(sc)
+        }
+    }
+    if let some(txt) = json_util.get_str(result, "text") {
+        return txt
+    }
+    return ""
+}
+
+fn build_rpc_request_json(id: int, method: str, params: json.Value) -> str {
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_int("id", id)
+    msg.set_str("method", method)
+    msg.set_val("params", params)
+    return msg.to_stable_json()
+}
+
+fn build_rpc_notification_json(method: str, params: json.Value) -> str {
+    let msg = json_util.obj()
+    msg.set_str("jsonrpc", "2.0")
+    msg.set_str("method", method)
+    msg.set_val("params", params)
+    return msg.to_stable_json()
+}
+
+/// Connected MCP client supporting Stdio and Streamable HTTP transports.
+pub class McpClient {
+    pub config: McpServerConfig
+    child: flora_native.PipeChild?
+    http_url: str?
+    http_headers: Map[str, str]
+    http_session_id: str?
+    next_id: int
+    pub protocol_version: str
+    pub server_capabilities: json.Value
+    closed: bool
+}
+
+impl McpClient {
+    fn alloc_id(self) -> int {
+        let id = self.next_id
+        self.next_id += 1
+        return id
+    }
+
+    fn build_http_headers(self) -> Map[str, str] {
+        let hdrs = Map[str, str]()
+        for (k, v) in self.http_headers {
+            hdrs[k] = v
+        }
+        if !has_header_ci(hdrs, "content-type") {
+            hdrs["content-type"] = "application/json"
+        }
+        if !has_header_ci(hdrs, "accept") {
+            hdrs["accept"] = "application/json, text/event-stream"
+        }
+        if let some(sid) = self.http_session_id {
+            if !sid.is_empty() && !has_header_ci(hdrs, "mcp-session-id") {
+                hdrs["mcp-session-id"] = sid
+            }
+        }
+        return hdrs
+    }
+
+    fn parse_rpc_response_msg(self, msg: json.Value, req_id: int) -> Result[json.Value?] {
+        let has_method = json_util.get_str(msg, "method").is_some()
+        if has_method || !id_matches(msg, req_id) {
+            return ok(none)
+        }
+        if let some(err_val) = msg.get("error") {
+            if err_val.kind() != "null" {
+                let (code, emsg) = extract_rpc_error(err_val)
+                return err("MCP JSON-RPC error ({code}): {emsg}")
+            }
+        }
+        let res = msg.get("result") or json.Value.null()
+        return ok(some(res))
+    }
+
+    fn http_request(
+        self,
+        req_id: int,
+        payload_json: str,
+        is_notification: bool,
+    ) -> Result[json.Value] {
+        let url = match self.http_url {
+            some(u) => u
+            none    => return err("MCP HTTP url is missing")
+        }
+        let stream = flora_native.http_stream_open(
+            method: "POST",
+            url: url,
+            headers: self.build_http_headers(),
+            body: payload_json,
+            timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
+        )?
+        defer stream.close()
+
+        if let some(sid) = stream.header("mcp-session-id") {
+            let trimmed_sid = sid.trim()
+            if !trimmed_sid.is_empty() {
+                self.http_session_id = some(trimmed_sid)
+            }
+        }
+
+        let status = stream.status()
+        if status >= 400 {
+            let err_body = stream.read_all() or ""
+            return err("MCP HTTP {status}: {err_body.trim()}")
+        }
+        if is_notification {
+            return ok(json.Value.null())
+        }
+
+        let ctype = (stream.header("content-type") or "").to_lower()
+        if ctype.contains("text/event-stream") {
+            let data_lines: List[str] = []
+            while true {
+                match stream.read_line()? {
+                    some(line) => {
+                        if line.trim().is_empty() {
+                            if !data_lines.is_empty() {
+                                let raw_data = data_lines.join("\n").trim()
+                                data_lines.clear()
+                                if !raw_data.is_empty() && raw_data != "[DONE]" {
+                                    if let ok(msg) = json.parse(raw_data) {
+                                        if let some(res) = self.parse_rpc_response_msg(
+                                            msg,
+                                            req_id,
+                                        )? {
+                                            return ok(res)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if line.starts_with(":") {
+                            continue
+                        } else if line.starts_with("data:") {
+                            let after = line[5..line.len()]
+                            let val = if after.starts_with(" ") {
+                                after[1..after.len()]
+                            } else {
+                                after
+                            }
+                            data_lines.push(val)
+                        }
+                    }
+                    none => {
+                        if !data_lines.is_empty() {
+                            let raw_data = data_lines.join("\n").trim()
+                            data_lines.clear()
+                            if !raw_data.is_empty() && raw_data != "[DONE]" {
+                                if let ok(msg) = json.parse(raw_data) {
+                                    if let some(res) = self.parse_rpc_response_msg(msg, req_id)? {
+                                        return ok(res)
+                                    }
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            return err("MCP SSE stream closed without response for request id {req_id}")
+        }
+
+        let raw_body = stream.read_all()?.trim()
+        if raw_body.is_empty() {
+            return ok(json.Value.null())
+        }
+        let msg = json.parse(raw_body)?
+        if let some(err_val) = msg.get("error") {
+            if err_val.kind() != "null" {
+                let (code, emsg) = extract_rpc_error(err_val)
+                return err("MCP JSON-RPC error ({code}): {emsg}")
+            }
+        }
+        return ok(msg.get("result") or json.Value.null())
+    }
+
+    fn stdio_request(self, req_id: int, payload_json: str) -> Result[json.Value] {
+        let ch = match self.child {
+            some(c) => c
+            none    => return err("MCP stdio child handle is missing")
+        }
+        ch.write_line(payload_json)?
+
+        while true {
+            let line = match ch.read_stdout_line()? {
+                some(l) => l
+                none    => return err("MCP stdio server '{self.config.name}' closed stdout")
+            }
+            let trimmed = line.trim()
+            if trimmed.is_empty() || !trimmed.starts_with(r"{") {
+                continue
+            }
+            let msg = match json.parse(trimmed) {
+                ok(v)  => v
+                err(_) => continue
+            }
+            if let some(res) = self.parse_rpc_response_msg(msg, req_id)? {
+                return ok(res)
+            }
+        }
+    }
+
+    fn rpc_call(self, method: str, params: json.Value) -> Result[json.Value] {
+        if self.closed {
+            return err("MCP client '{self.config.name}' is closed")
+        }
+        let req_id = self.alloc_id()
+        let payload = build_rpc_request_json(req_id, method, params)
+        if self.child.is_some() {
+            return self.stdio_request(req_id, payload)
+        }
+        return self.http_request(req_id, payload, false)
+    }
+
+    fn rpc_notify(self, method: str, params: json.Value) -> Result[()] {
+        if self.closed {
+            return err("MCP client '{self.config.name}' is closed")
+        }
+        let payload = build_rpc_notification_json(method, params)
+        if let some(ch) = self.child {
+            return ch.write_line(payload)
+        }
+        let _ = self.http_request(0, payload, true)?
+        return ok(())
+    }
+
+    /// Connects to an MCP server over Stdio or Streamable HTTP and completes the
+    /// `initialize` + `notifications/initialized` handshake.
+    pub fn connect(cfg: McpServerConfig) -> Result[McpClient] {
+        let mut child_opt: flora_native.PipeChild? = none
+        let mut url_opt: str? = none
+        let mut hdrs = Map[str, str]()
+
+        match cfg.transport {
+            Stdio(command, args, env) => {
+                let c = flora_native.pipe_spawn(
+                    program: command,
+                    args: args,
+                    cwd: none,
+                    env_overrides: safe_mcp_env(env),
+                    clear_env: true,
+                )?
+                child_opt = some(c)
+            }
+            Http(url, headers) => {
+                url_opt = some(url)
+                hdrs = headers
+            }
+        }
+
+        let client = McpClient {
+            config: cfg,
+            child: child_opt,
+            http_url: url_opt,
+            http_headers: hdrs,
+            http_session_id: none,
+            next_id: 1,
+            protocol_version: MCP_PROTOCOL_VERSION,
+            server_capabilities: json.Value.map(Map[str, json.Value]()),
+            closed: false,
+        }
+
+        let client_info = json_util.obj()
+        client_info.set_str("name", "flora")
+        client_info.set_str("version", "0.1.0")
+
+        let init_params = json_util.obj()
+        init_params.set_str("protocolVersion", MCP_PROTOCOL_VERSION)
+        init_params.set_val("clientInfo", client_info.build())
+        init_params.set_val("capabilities", json.Value.map(Map[str, json.Value]()))
+
+        let init_res = match client.rpc_call("initialize", init_params.build()) {
+            ok(r) => r
+            err(e) => {
+                client.close()
+                return err(e.message())
+            }
+        }
+
+        if let some(pv) = json_util.get_str(init_res, "protocolVersion") {
+            if !pv.trim().is_empty() {
+                client.protocol_version = pv.trim()
+            }
+        }
+        if let some(caps) = init_res.get("capabilities") {
+            client.server_capabilities = caps
+        }
+
+        if let err(e) = client.rpc_notify(
+            "notifications/initialized",
+            json.Value.map(Map[str, json.Value]()),
+        ) {
+            client.close()
+            return err(e.message())
+        }
+
+        return ok(client)
+    }
+
+    /// Discovers tools via `tools/list`, filters by `config.allowlist` (when non-empty),
+    /// prefixes names as `mcp__<server_name>__<tool_name>`, sets `risk_level = "external"`,
+    /// and sorts deterministically for Layer 1 prompt-cache stability.
+    pub fn list_tools(self) -> Result[List[tool.ToolSpec]] {
+        let specs: List[tool.ToolSpec] = []
+        let seen = Set[str]()
+        let mut cursor: str? = none
+
+        for _page in 0..32 {
+            let p = json_util.obj()
+            p.set_str_opt("cursor", cursor)
+            let res = self.rpc_call("tools/list", p.build())?
+
+            if let some(tools_arr) = json_util.get_list(res, "tools") {
+                for t in tools_arr {
+                    let raw_name = (json_util.get_str(t, "name") or "").trim()
+                    if raw_name.is_empty() {
+                        continue
+                    }
+                    let prefixed = "mcp__{self.config.name}__{raw_name}"
+                    if !is_tool_allowed(
+                        self.config.name,
+                        raw_name,
+                        prefixed,
+                        self.config.allowlist,
+                    ) {
+                        continue
+                    }
+                    if seen.contains(prefixed) {
+                        continue
+                    }
+                    seen.add(prefixed)
+
+                    let desc = json_util.get_str(t, "description") or ""
+                    let raw_schema = t.get("inputSchema")
+                        or tool.object_schema(Map[str, json.Value](), [])
+                    let norm_schema = normalize_json_value(raw_schema)
+
+                    specs.push(
+                        tool.ToolSpec {
+                            def: provider.ToolDef {
+                                name: prefixed,
+                                description: desc,
+                                input_schema: norm_schema,
+                            },
+                            risk_level: "external",
+                        },
+                    )
+                }
+            }
+
+            let next_c = json_util.get_str(res, "nextCursor")
+            match next_c {
+                some(nc) => {
+                    if nc.trim().is_empty() {
+                        break
+                    }
+                    cursor = some(nc)
+                }
+                none => break
+            }
+        }
+
+        specs.sort_by(
+            fn(a, b) {
+                let c = a.def.name.cmp(b.def.name)
+                if c != 0 {
+                    return c
+                }
+                return a.def.description.cmp(b.def.description)
+            },
+        )
+        return ok(specs)
+    }
+
+    /// Invokes `tools/call` for `raw_tool_name`, flattens text content blocks,
+    /// redacts secrets/OTPs/auth-links via `redaction.scrub_text`, and returns
+    /// a `ToolOutput` with `marks_tainted: true`.
+    pub fn call_tool(self, raw_tool_name: str, arguments: json.Value) -> Result[tool.ToolOutput] {
+        let prefix = "mcp__{self.config.name}__"
+        let effective_name = if raw_tool_name.starts_with(prefix) {
+            raw_tool_name[prefix.len()..raw_tool_name.len()]
+        } else {
+            raw_tool_name
+        }
+
+        let p = json_util.obj()
+        p.set_str("name", effective_name)
+        p.set_val("arguments", arguments)
+
+        let res = self.rpc_call("tools/call", p.build())?
+        let is_error = json_util.get_bool(res, "isError") or false
+        let flattened = flatten_mcp_content(res)
+        let scrubbed = redaction.scrub_text(flattened).text
+
+        return ok(
+            tool.ToolOutput { content: scrubbed, is_error: is_error, marks_tainted: true },
+        )
+    }
+
+    /// Closes the MCP transport cleanly (closing stdin and terminating stdio child if any).
+    pub fn close(self) {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        if let some(ch) = self.child {
+            let _ = ch.close_stdin()
+            let _ = ch.kill()
+        }
+    }
+}

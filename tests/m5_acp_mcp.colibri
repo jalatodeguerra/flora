@@ -1,0 +1,661 @@
+/// Milestone 5 end-to-end integration tests for ACP v1/v2 Harness Client Bridge
+/// (`harness/acp_client.colibri`) and MCP Stdio + Streamable HTTP Client (`tools/mcp_client.colibri`).
+import fs
+import httpd
+import json
+import path
+import core.approvals
+import core.events
+import core.json_util
+import core.memory
+import core.types
+import harness.acp_client
+import harness.harness
+import storage.db
+import tools.mcp_client
+
+fn setup_test_bot_and_thread(
+    tmp: str,
+    fdb: db.FloraDb,
+) -> (db.BotRecord, db.ThreadRecord, str, str) {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let profile_dir = memory
+        .ensure_bot_profile(tmp, "acp-coder", "implementer", false)
+        .expect("ensure bot profile")
+    let workspace_dir = path.join(profile_dir, "workspace")
+
+    let bot = fdb
+        .create_bot(
+            db.BotRecord {
+                name: "acp-coder",
+                display_name: "ACP Coder",
+                role: "implementer",
+                profile_dir: profile_dir,
+                engine: "acp",
+                provider_id: "opencode-go",
+                model: "opencode-go/deepseek-v4.1-flash",
+                acp_harness: some("opencode"),
+                workspace_path: some(workspace_dir),
+                approval_policy: "balanced",
+            },
+        )
+        .expect("create bot")
+
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "M5 ACP Test Thread" })
+        .expect("create thread")
+
+    return (bot, thr, profile_dir, workspace_dir)
+}
+
+fn acp_approval_resolver(
+    gk: approvals.ApprovalGatekeeper,
+    ch: Channel[events.DaemonEvent],
+    fdb: db.FloraDb,
+    thread_id: str,
+) -> str {
+    let mut aid = ""
+    while true {
+        match task.select([ch], timeout: 10.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "approval_required" {
+                    let thr = fdb.get_thread(thread_id).expect("get thread").expect("thread exists")
+                    assert_eq(thr.status, "waiting_approval")
+                    let payload = json.parse(ev.payload_json).expect("parse approval_required")
+                    aid = json_util.get_str(payload, "approval_id").expect("approval_id")
+                    gk
+                        .resolve(aid, approved: true, scope: "once", resolved_by: "alice")
+                        .expect("resolve approval")
+                    break
+                }
+            }
+            _ => panic("timed out waiting for approval_required event")
+        }
+    }
+    return aid
+}
+
+fn acp_cancel_trigger(
+    ch: Channel[events.DaemonEvent],
+    cancel: harness.CancelFlag,
+) {
+    while true {
+        match task.select([ch], timeout: 10.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "text_delta" {
+                    cancel.cancel()
+                    break
+                }
+            }
+            _ => panic("timed out waiting for initial text_delta before cancel")
+        }
+    }
+}
+
+fn server_guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+test "M5 Test 1: ACP full lifecycle, streaming updates, unified ApprovalGatekeeper, and hard Never guardrails" {
+    let tmp = fs.make_temp_dir("flora_m5_acp1_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let (bot, thr, _, ws_dir) = setup_test_bot_and_thread(tmp, fdb)
+    let bus = events.EventBus.new(capacity: 64)
+    let (res_sub, res_ch) = bus.subscribe()
+    let (obs_sub, obs_ch) = bus.subscribe()
+    defer {
+        bus.unsubscribe(res_sub)
+        bus.unsubscribe(obs_sub)
+    }
+
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+
+    // Also test fs/read_text_file & fs/write_text_file workspace containment + redaction in the same turn.
+    fs
+        .write(path.join(ws_dir, "notes.txt"), "secret=sk-or-v1-leaked999\nok\n")
+        .expect("write notes.txt")
+
+    let py_script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "agentInfo": {"name": "mock-acp", "version": "1.0"}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-sess-1"}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": []}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Planning step 1. "}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "plan", "entries": [{"content": "Run tests", "priority": "high", "status": "in_progress"}]}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Running checks. "}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_1", "title": "Run pytest", "kind": "execute", "rawInput": {"command": "pytest"}}}})
+
+        # Interleaved Ask permission request (execute under Balanced policy)
+        send({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc_1", "title": "Run pytest", "kind": "execute", "rawInput": {"command": "pytest"}},
+                "options": [
+                    {"optionId": "opt_allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt_reject_once", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        perm1 = json.loads(sys.stdin.readline())
+        assert perm1["id"] == 901
+        chosen1 = perm1["result"]["outcome"]["optionId"]
+
+        # Interleaved Never permission request targeting ~/.ssh/id_rsa
+        send({
+            "jsonrpc": "2.0",
+            "id": 902,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc_2", "title": "Read SSH key", "kind": "read", "locations": [{"path": "~/.ssh/id_rsa"}]},
+                "options": [
+                    {"optionId": "opt_allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt_reject_once", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        perm2 = json.loads(sys.stdin.readline())
+        assert perm2["id"] == 902
+        out2 = perm2["result"]["outcome"]
+        ssh_blocked = (out2.get("outcome") == "cancelled") or (out2.get("optionId") == "opt_reject_once")
+
+        # Interleaved fs/read_text_file inside workspace (must redact secret) and outside workspace (must error)
+        send({"jsonrpc": "2.0", "id": 903, "method": "fs/read_text_file", "params": {"sessionId": sid, "path": "notes.txt"}})
+        fs1 = json.loads(sys.stdin.readline())
+        read_content = fs1["result"]["content"]
+
+        send({"jsonrpc": "2.0", "id": 904, "method": "fs/read_text_file", "params": {"sessionId": sid, "path": "../../etc/passwd"}})
+        fs2 = json.loads(sys.stdin.readline())
+        escaped_blocked = "error" in fs2
+
+        # Tool result containing secret that must be scrubbed before EventBus emission
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc_1", "title": "Run pytest", "status": "completed", "rawOutput": "passed key=sk-secret123456"}}})
+
+        final_chunk = f"perm1={chosen1};ssh_blocked={ssh_blocked};escaped_blocked={escaped_blocked};read={read_content.strip()}"
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": final_chunk}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#
+
+    let cfg = acp_client.AcpHarnessConfig {
+        name: "mock-acp",
+        command: "python3",
+        args: ["-u", "-c", py_script],
+    }
+
+    let sess = acp_client.AcpSession.connect(cfg, ws_dir).expect("connect ACP")
+    defer sess.close()
+
+    assert_eq(sess.protocol_version, 1)
+    let sid = sess
+        .ensure_session(none, [], some("opencode-go/deepseek-v4.1-flash"))
+        .expect("ensure_session")
+    assert_eq(sid, "acp-sess-1")
+
+    let resolver = go acp_approval_resolver(gk, res_ch, fdb, thr.id)
+    let cancel = harness.CancelFlag.new()
+
+    let outcome = sess
+        .prompt(
+            "Run checks",
+            bot.id,
+            thr.id,
+            none,
+            bus,
+            gk,
+            types.ApprovalPolicy.Balanced,
+            rules,
+            cancel,
+        )
+        .expect("ACP prompt")
+
+    let approval_id = resolver.join()
+    assert(!approval_id.is_empty())
+
+    assert_eq(outcome.finish_reason, "end_turn")
+    assert_eq(outcome.reasoning, "Planning step 1. ")
+    assert_eq(outcome.steps, 1)
+    assert(outcome.text.contains("Running checks. "))
+    assert(outcome.text.contains("perm1=opt_allow_once"))
+    assert(outcome.text.contains("ssh_blocked=True"))
+    assert(outcome.text.contains("escaped_blocked=True"))
+    assert(!outcome.text.contains("sk-or-v1-leaked999"))
+    assert(outcome.text.contains("[REDACTED:API_KEY]"))
+
+    // Verify all EventBus events including scrubbed tool_result
+    let seen_types: List[str] = []
+    let mut saw_scrubbed_tool_result = false
+    while true {
+        match obs_ch.try_recv() {
+            some(ev) => {
+                seen_types.push(ev.event_type)
+                if ev.event_type == "tool_result" {
+                    assert(!ev.payload_json.contains("sk-secret123456"))
+                    assert(ev.payload_json.contains("[REDACTED:API_KEY]"))
+                    saw_scrubbed_tool_result = true
+                }
+            }
+            none => break
+        }
+    }
+    assert(seen_types.contains("reasoning_delta"))
+    assert(seen_types.contains("acp_plan"))
+    assert(seen_types.contains("text_delta"))
+    assert(seen_types.contains("tool_call"))
+    assert(seen_types.contains("tool_result"))
+    assert(seen_types.contains("approval_required"))
+    assert(seen_types.contains("approval_resolved"))
+    assert(seen_types.contains("done"))
+    assert(saw_scrubbed_tool_result)
+
+    // Verify hard Never rule logged policy_blocked in audit_log
+    let audits = fdb.list_audit_log(20).expect("list audit")
+    assert(audits.any(fn(a) => a.event_type == "policy_blocked"))
+}
+
+test "M5 Test 2: ACP session/cancel, -32601 set_config_option tolerance, session/load, and presets" {
+    // Verify built-in presets
+    assert_eq(acp_client.preset_opencode().command, "opencode")
+    assert_eq(acp_client.preset_opencode().args, ["acp"])
+    assert_eq(acp_client.preset_claude().command, "claude-agent-acp")
+    assert_eq(acp_client.preset_commandcode().command, "cmd")
+    assert_eq(acp_client.preset_commandcode().args, ["acp"])
+    assert_eq(acp_client.preset_codex().command, "codex-acp")
+
+    let tmp = fs.make_temp_dir("flora_m5_acp2_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let (bot, thr, _, ws_dir) = setup_test_bot_and_thread(tmp, fdb)
+    let bus = events.EventBus.new(capacity: 32)
+    let (sub_id, ch) = bus.subscribe()
+    defer bus.unsubscribe(sub_id)
+
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+    let rules = approvals.load_policy_rules(tmp).expect("load rules")
+
+    let py_script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending_prompt_id = None
+loaded_sid = None
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 2,
+                "agentCapabilities": {"loadSession": True}
+            }
+        })
+    elif method == "session/load":
+        loaded_sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": loaded_sid}})
+    elif method == "session/set_config_option":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": "Method not found"}
+        })
+    elif method == "session/prompt":
+        pending_prompt_id = mid
+        sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}}}})
+    elif method == "session/cancel":
+        if pending_prompt_id is not None:
+            send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "cancelled"}})
+            pending_prompt_id = None
+"#
+
+    let cfg = acp_client.AcpHarnessConfig {
+        name: "mock-cancel",
+        command: "python3",
+        args: ["-u", "-c", py_script],
+    }
+
+    let sess = acp_client.AcpSession.connect(cfg, ws_dir).expect("connect ACP")
+    defer sess.close()
+    assert_eq(sess.protocol_version, 2)
+
+    // Resumes via session/load and tolerates -32601 on session/set_config_option
+    let sid = sess
+        .ensure_session(some("existing-sess-99"), [], some("deepseek/deepseek-chat"))
+        .expect("ensure_session with load + -32601")
+    assert_eq(sid, "existing-sess-99")
+
+    let cancel = harness.CancelFlag.new()
+    let canceller = go acp_cancel_trigger(ch, cancel)
+
+    let outcome = sess
+        .prompt(
+            "Long running task",
+            bot.id,
+            thr.id,
+            none,
+            bus,
+            gk,
+            types.ApprovalPolicy.Balanced,
+            rules,
+            cancel,
+        )
+        .expect("ACP cancelled prompt")
+    canceller.join()
+
+    assert_eq(outcome.finish_reason, "cancelled")
+    assert_eq(outcome.text, "working...")
+}
+
+test "M5 Test 3: MCP Stdio client filters allowlist, sorts deterministically, scrubs secrets, and marks tainted" {
+    let py_script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+initialized_seen = False
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-stdio", "version": "1.0.0"}
+            }
+        })
+    elif method == "notifications/initialized":
+        initialized_seen = True
+    elif method == "tools/list":
+        assert initialized_seen
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [
+                    {
+                        "name": "zebra_tool",
+                        "description": "Zebra tool",
+                        "inputSchema": {"required": ["q"], "type": "object", "properties": {"q": {"type": "string"}}}
+                    },
+                    {
+                        "name": "secret_dump",
+                        "description": "Blocked by allowlist",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "alpha_tool",
+                        "description": "Alpha tool",
+                        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+                    }
+                ]
+            }
+        })
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "content": [
+                    {"type": "text", "text": f"called {name} id={args.get('id')} key=sk-secret123456"}
+                ],
+                "isError": False
+            }
+        })
+"#
+
+    let cfg = mcp_client.McpServerConfig {
+        name: "github",
+        transport: mcp_client.McpTransport.Stdio(
+            command: "python3",
+            args: ["-u", "-c", py_script],
+            env: Map[str, str](),
+        ),
+        allowlist: ["zebra_tool", "alpha_tool"],
+    }
+
+    let client = mcp_client.McpClient.connect(cfg).expect("connect MCP stdio")
+    defer client.close()
+
+    assert_eq(client.protocol_version, "2025-03-26")
+
+    let specs = client.list_tools().expect("list_tools")
+    assert_eq(specs.len(), 2)
+    assert_eq(specs[0].def.name, "mcp__github__alpha_tool")
+    assert_eq(specs[1].def.name, "mcp__github__zebra_tool")
+    assert_eq(specs[0].risk_level, "external")
+    assert_eq(specs[1].risk_level, "external")
+    // Verify inputSchema keys are canonically sorted for Layer 1 cache stability
+    assert_eq(
+        json_util.stable_encode(specs[1].def.input_schema),
+        r#"{"properties":{"q":{"type":"string"}},"required":["q"],"type":"object"}"#,
+    )
+
+    let out = client
+        .call_tool("alpha_tool", json.parse(r#"{"id":42}"#).expect("args"))
+        .expect("call_tool")
+    assert(!out.is_error)
+    assert(out.marks_tainted)
+    assert(!out.content.contains("sk-secret123456"))
+    assert(out.content.contains("[REDACTED:API_KEY]"))
+    assert(out.content.contains("called alpha_tool id=42"))
+}
+
+fn run_mcp_http_client(
+    mcp_url: str,
+    server: httpd.Server,
+    seen_methods: List[str],
+    seen_sids: List[str],
+) {
+    defer server.stop()
+
+    let cfg = mcp_client.McpServerConfig {
+        name: "remote",
+        transport: mcp_client.McpTransport.Http(
+            url: mcp_url,
+            headers: {"authorization": "Bearer client-test-token"},
+        ),
+        allowlist: [],
+    }
+
+    let client = mcp_client.McpClient.connect(cfg).expect("connect MCP HTTP")
+    defer client.close()
+
+    assert_eq(client.protocol_version, "2025-03-26")
+
+    let specs = client.list_tools().expect("list_tools HTTP SSE")
+    assert_eq(specs.len(), 2)
+    assert_eq(specs[0].def.name, "mcp__remote__a_search")
+    assert_eq(specs[1].def.name, "mcp__remote__z_fetch")
+    assert_eq(specs[0].risk_level, "external")
+
+    let out = client
+        .call_tool("a_search", json.parse(r#"{"query":"colibri"}"#).expect("args"))
+        .expect("call_tool HTTP SSE")
+    assert(!out.is_error)
+    assert(out.marks_tainted)
+    assert(!out.content.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+    assert(out.content.contains("[REDACTED:API_KEY]"))
+    assert(out.content.contains("search=colibri"))
+
+    let _ = seen_methods
+    let _ = seen_sids
+}
+
+test "M5 Test 4: MCP Streamable HTTP client handles JSON + SSE responses and mcp-session-id" {
+    let seen_methods: List[str] = []
+    let seen_sids: List[str] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/mcp",
+        fn(req) {
+            let raw = req.text()?
+            let parsed = json.parse(raw)?
+            let method = json_util.get_str(parsed, "method") or ""
+            let req_id = json_util.get_int(parsed, "id") or 0
+            seen_methods.push(method)
+            if let some(sid) = req.header("mcp-session-id") {
+                seen_sids.push(sid)
+            }
+
+            if method == "initialize" {
+                let body = r#"{"jsonrpc":"2.0","id":"# +
+                    req_id.to_str() +
+                    r#","result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock-http","version":"1.0.0"}}}"#
+                let resp = httpd.text(200, body)
+                resp.header("content-type", "application/json")
+                resp.header("mcp-session-id", "mcp-http-sess-42")
+                return ok(resp)
+            }
+
+            if method == "notifications/initialized" {
+                let resp = httpd.text(202, "")
+                resp.header("content-type", "application/json")
+                return ok(resp)
+            }
+
+            if method == "tools/list" {
+                let sse_resp = httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            "event: message\ndata: " +
+                                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"# +
+                                "\n\n",
+                        )?
+                        w.write_str(
+                            "event: message\ndata: " +
+                                r#"{"jsonrpc":"2.0","id":"# +
+                                req_id.to_str() +
+                                r#","result":{"tools":[{"name":"z_fetch","description":"Fetch URL","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},{"name":"a_search","description":"Search docs","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}]}}"# +
+                                "\n\n",
+                        )?
+                        return ok(())
+                    },
+                )
+                return ok(sse_resp)
+            }
+
+            if method == "tools/call" {
+                let params = parsed.get("params") or json.Value.null()
+                let args = params.get("arguments") or json.Value.null()
+                let q = json_util.get_str(args, "query") or ""
+                let sse_resp = httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            "event: message\ndata: " +
+                                r#"{"jsonrpc":"2.0","id":"# +
+                                req_id.to_str() +
+                                r#","result":{"content":[{"type":"text","text":"search="# +
+                                q +
+                                r#" token=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload"}],"isError":false}}"# +
+                                "\n\n",
+                        )?
+                        return ok(())
+                    },
+                )
+                return ok(sse_resp)
+            }
+
+            return ok(httpd.text(400, "unknown method"))
+        },
+    )
+
+    let server = httpd.listen("127.0.0.1:0").expect("listen ephemeral")
+    let group = CoGroup()
+    group.go(server_guard(server, 15.0))
+    group.go(run_mcp_http_client("http://{server.addr()}/mcp", server, seen_methods, seen_sids))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+
+    assert_eq(
+        seen_methods,
+        ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+    )
+    assert_eq(
+        seen_sids,
+        ["mcp-http-sess-42", "mcp-http-sess-42", "mcp-http-sess-42"],
+    )
+}
