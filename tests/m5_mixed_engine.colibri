@@ -1,0 +1,825 @@
+/// Milestone 5 Integration tests:
+/// 1. Mixed-Engine Room (`native` + `acp` bots) over HTTP + SSE via `harness.dispatch` and `[harnesses.<name>]` config.
+/// 2. Native bot with live Streamable HTTP MCP server (`mcp_servers_json` + `mcp_allowlist_json` fallback,
+///    `ApprovalGatekeeper` `external` risk check, secret redaction, and thread tainting).
+/// 3. `[harnesses.<name>]` TOML config roundtrip & `resolve_acp_config` override/preset resolution.
+import flora_native
+import fs
+import http
+import httpd
+import json
+import path
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.dispatch
+import storage.db
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn mock_server_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    cfg: config.FloraConfig,
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new(capacity: 128)
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+fn make_deepseek_mock_config(mock_addr: str) -> config.FloraConfig {
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{mock_addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-deepseek-key"),
+        enabled: true,
+    }
+    return cfg
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+class McpTestState {
+    pub llm_steps: int
+    pub saw_mcp_tool: bool
+    pub blocked_excluded: bool
+    pub saw_redacted_in_prompt: bool
+    pub saw_tainted_in_prompt: bool
+    pub mcp_methods: List[str]
+}
+
+fn client_test1_mixed_engine_room(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. Create native-lead and acp-coder bots
+    let b_lead = json_util.obj()
+    b_lead.set_str("name", "native-lead")
+    b_lead.set_str("role", "lead")
+    b_lead.set_str("engine", "native")
+    b_lead.set_str("model", "deepseek/deepseek-chat")
+    b_lead.set_str("approval_policy", "auto")
+    let r_lead = http
+        .request("POST", "{base}/v1/bots", hdrs, b_lead.to_stable_json())
+        .expect("create native-lead")
+    assert_eq(r_lead.status, 201)
+    let lead_id = json_util
+        .get_str(json.parse(r_lead.body).expect("parse lead"), "id")
+        .expect("lead_id")
+
+    let b_coder = json_util.obj()
+    b_coder.set_str("name", "acp-coder")
+    b_coder.set_str("role", "implementer")
+    b_coder.set_str("engine", "acp")
+    b_coder.set_str("acp_harness", "mock-acp")
+    b_coder.set_str("model", "deepseek/deepseek-chat")
+    b_coder.set_str("approval_policy", "auto")
+    let r_coder = http
+        .request("POST", "{base}/v1/bots", hdrs, b_coder.to_stable_json())
+        .expect("create acp-coder")
+    assert_eq(r_coder.status, 201)
+    let coder_id = json_util
+        .get_str(json.parse(r_coder.body).expect("parse coder"), "id")
+        .expect("coder_id")
+
+    // 2. Create group `mixed` and room `#dev`, and add both bots
+    let grp_b = json_util.obj()
+    grp_b.set_str("name", "mixed")
+    assert_eq(
+        http
+            .request("POST", "{base}/v1/groups", hdrs, grp_b.to_stable_json())
+            .expect("create group").status,
+        201,
+    )
+
+    let rm_b = json_util.obj()
+    rm_b.set_str("name", "dev")
+    rm_b.set_str("group", "mixed")
+    rm_b.set_str("lead_bot", "native-lead")
+    let rm_resp = http
+        .request("POST", "{base}/v1/rooms", hdrs, rm_b.to_stable_json())
+        .expect("create room dev")
+    assert_eq(rm_resp.status, 201)
+    let room_id = json_util
+        .get_str(json.parse(rm_resp.body).expect("parse room").get("room").expect("room"), "id")
+        .expect("room_id")
+
+    let add_m = json_util.obj()
+    add_m.set_str("bot", "acp-coder")
+    add_m.set_str("role", "implementer")
+    assert_eq(
+        http
+            .request("POST", "{base}/v1/rooms/{room_id}/members", hdrs, add_m.to_stable_json())
+            .expect("add acp-coder to #dev").status,
+        201,
+    )
+
+    // 3. Subscribe to #dev SSE stream BEFORE posting human message
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/rooms/{room_id}/stream",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 12.0,
+        )
+        .expect("open #dev SSE stream")
+    defer stream.close()
+    assert_eq(stream.status(), 200)
+
+    let mut seen_lead_reply = false
+    let mut seen_acp_reply = false
+    let mut seen_acp_delta = false
+    let mut current_event = ""
+    let mut current_data = ""
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        if current_event == "ready" {
+                            let post_b = json_util.obj()
+                            post_b.set_str(
+                                "content",
+                                "@native-lead coordinate with @acp-coder to patch login",
+                            )
+                            let post_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/rooms/{room_id}/messages",
+                                    hdrs,
+                                    post_b.to_stable_json(),
+                                )
+                                .expect("POST #dev message")
+                            assert_eq(post_resp.status, 202)
+                        } else if current_event == "text_delta" {
+                            let ev_j = json.parse(current_data).expect("parse text_delta")
+                            if json_util.get_str(ev_j, "bot_id") == some(coder_id) {
+                                let p = ev_j.get("payload").expect("payload")
+                                if (json_util.get_str(p, "text") or "").contains("Login patch") {
+                                    seen_acp_delta = true
+                                }
+                            }
+                        } else if current_event == "room_message" {
+                            let ev_j = json.parse(current_data).expect("parse room_message")
+                            let p = ev_j.get("payload").expect("payload")
+                            let stype = json_util.get_str(p, "sender_type") or ""
+                            let sbot = json_util.get_str(p, "sender_bot_id")
+                            let content = json_util.get_str(p, "content") or ""
+                            if stype == "bot" && sbot == some(lead_id) {
+                                assert(
+                                    content.contains("@acp-coder please implement the login patch"),
+                                )
+                                seen_lead_reply = true
+                            } else if stype == "bot" && sbot == some(coder_id) {
+                                if content.contains("Login patch implemented in auth.colibri.") {
+                                    seen_acp_reply = true
+                                }
+                            }
+                            if seen_lead_reply && seen_acp_reply {
+                                break
+                            }
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+
+    assert(seen_lead_reply, "expected native-lead reply in #dev SSE")
+    assert(seen_acp_reply, "expected acp-coder reply in #dev SSE")
+    assert(seen_acp_delta, "expected acp-coder text_delta streamed to #dev SSE")
+
+    // 4. Verify GET /v1/rooms/:id/messages includes both bots' messages
+    let msgs_resp = http
+        .request("GET", "{base}/v1/rooms/{room_id}/messages?limit=50", hdrs, "")
+        .expect("GET #dev messages")
+    assert_eq(msgs_resp.status, 200)
+    let msgs = json_util
+        .get_list(json.parse(msgs_resp.body).expect("parse room msgs"), "messages")
+        .expect("messages list")
+
+    assert(
+        msgs.any(
+            fn(m) => json_util.get_str(m, "sender_bot_id") == some(lead_id)
+                && (json_util.get_str(m, "content") or "").contains(
+                    "@acp-coder please implement the login patch",
+                ),
+        ),
+        "expected native-lead message in GET /v1/rooms/:id/messages",
+    )
+    assert(
+        msgs.any(
+            fn(m) => json_util.get_str(m, "sender_bot_id") == some(coder_id)
+                && (json_util.get_str(m, "content") or "").contains(
+                    "Login patch implemented in auth.colibri.",
+                ),
+        ),
+        "expected acp-coder message in GET /v1/rooms/:id/messages",
+    )
+
+    // 5. Verify acp_session_id was persisted on acp-coder's room thread
+    let mut waited = 0
+    let mut saved_sid: str? = none
+    while waited < 40 {
+        let th_resp = http
+            .request("GET", "{base}/v1/bots/acp-coder/threads", hdrs, "")
+            .expect("GET acp-coder threads")
+        assert_eq(th_resp.status, 200)
+        let threads = json_util
+            .get_list(json.parse(th_resp.body).expect("parse threads"), "threads")
+            .expect("threads")
+        for t in threads {
+            if json_util.get_str(t, "room_id") == some(room_id)
+                && json_util.get_str(t, "status") == some("idle") {
+                saved_sid = json_util.get_str(t, "acp_session_id")
+                break
+            }
+        }
+        if saved_sid.is_some() {
+            break
+        }
+        wait(0.05)
+        waited += 1
+    }
+    assert_eq(saved_sid, some("acp-mixed-sess-7"))
+}
+
+test "M5 Integration Test 1: Mixed-Engine Room (Native + ACP) over HTTP + SSE" {
+    let tmp = fs.make_temp_dir("flora_m5_mixed1_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str(
+                        sse_chunk(
+                            r#"{"id":"cmpl-lead-1","choices":[{"index":0,"delta":{"role":"assistant","content":"@acp-coder please implement the login patch"},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10}}"#,
+                        ),
+                    )?
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let py_acp_script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "agentInfo": {"name": "mock-acp", "version": "1.0"}
+            }
+        })
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": params["sessionId"]}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-mixed-sess-7"}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": []}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        prompt_items = params.get("prompt") or []
+        prompt_text = ""
+        if prompt_items:
+            prompt_text = prompt_items[0].get("text") or ""
+        if "implement the login patch" in prompt_text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Inspecting auth handler. "}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Login patch implemented in auth.colibri."}}}})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NO_REPLY"}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+    cfg.harnesses["mock-acp"] = config.HarnessEntry {
+        name: "mock-acp",
+        command: "python3",
+        args: ["-u", "-c", py_acp_script],
+    }
+
+    let token = "m5-mixed-t1-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("listen daemon")
+    let base = "http://{daemon_srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(serve_handler(daemon_srv, server.build_handler(ctx)))
+    g.go(server_guard(daemon_srv, ctx.bus, 12.0))
+    g.go(mock_server_guard(mock_srv, 12.0))
+    g.go(client_test1_mixed_engine_room(base, token, ctx, daemon_srv, mock_srv))
+    g.join_all()
+}
+
+fn client_test2_native_mcp_live(
+    base: str,
+    token: str,
+    mcp_url: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_llm_srv: httpd.Server,
+    mock_mcp_srv: httpd.Server,
+    state: McpTestState,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_llm_srv.stop(0.0)
+        mock_mcp_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. Create a native bot with mcp_servers + mcp_allowlist fallback
+    let mcp_srv_entry = json_util.obj()
+    mcp_srv_entry.set_str("name", "tracker")
+    mcp_srv_entry.set_str("transport", "http")
+    mcp_srv_entry.set_str("url", mcp_url)
+
+    let bot_b = json_util.obj()
+    bot_b.set_str("name", "mcp-agent")
+    bot_b.set_str("role", "implementer")
+    bot_b.set_str("engine", "native")
+    bot_b.set_str("model", "deepseek/deepseek-chat")
+    bot_b.set_str("approval_policy", "balanced")
+    bot_b.set_list("mcp_allowlist", [json.Value.str("lookup_ticket")])
+    bot_b.set_list("mcp_servers", [mcp_srv_entry.build()])
+
+    let bot_resp = http
+        .request("POST", "{base}/v1/bots", hdrs, bot_b.to_stable_json())
+        .expect("create mcp-agent")
+    assert_eq(bot_resp.status, 201)
+
+    // 2. Create a thread for mcp-agent
+    let th_b = json_util.obj()
+    th_b.set_str("title", "MCP Live Test")
+    let th_resp = http
+        .request("POST", "{base}/v1/bots/mcp-agent/threads", hdrs, th_b.to_stable_json())
+        .expect("create thread")
+    assert_eq(th_resp.status, 201)
+    let thread_id = json_util
+        .get_str(json.parse(th_resp.body).expect("parse thread"), "id")
+        .expect("thread_id")
+
+    // 3. Open thread SSE stream, trigger turn, approve external MCP call, and await completion
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/threads/{thread_id}/stream",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 12.0,
+        )
+        .expect("open thread SSE")
+    defer stream.close()
+    assert_eq(stream.status(), 200)
+
+    let mut approval_resolved = false
+    let mut saw_redacted_tool_result = false
+    let mut saw_done = false
+    let mut current_event = ""
+    let mut current_data = ""
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        if current_event == "ready" {
+                            let msg_b = json_util.obj()
+                            msg_b.set_str("content", "Look up ticket 42")
+                            let post_r = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/threads/{thread_id}/messages",
+                                    hdrs,
+                                    msg_b.to_stable_json(),
+                                )
+                                .expect("POST thread message")
+                            assert_eq(post_r.status, 202)
+                        } else if current_event == "approval_required" {
+                            let ev_j = json.parse(current_data).expect("parse approval_required")
+                            assert_eq(
+                                json_util.get_str(ev_j, "tool_name"),
+                                some("mcp__tracker__lookup_ticket"),
+                            )
+                            let aid = json_util.get_str(ev_j, "approval_id").expect("approval_id")
+                            let res_b = json_util.obj()
+                            res_b.set_bool("approved", true)
+                            res_b.set_str("scope", "once")
+                            let res_r = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/approvals/{aid}/resolve",
+                                    hdrs,
+                                    res_b.to_stable_json(),
+                                )
+                                .expect("resolve approval")
+                            assert_eq(res_r.status, 200)
+                            approval_resolved = true
+                        } else if current_event == "tool_result" {
+                            let ev_j = json.parse(current_data).expect("parse tool_result")
+                            let content = json_util.get_str(ev_j, "content") or ""
+                            assert(!content.contains("sk-secret999999"))
+                            assert(content.contains("Ticket #42 token=[REDACTED:API_KEY]"))
+                            saw_redacted_tool_result = true
+                        } else if current_event == "done" {
+                            let ev_j = json.parse(current_data).expect("parse done")
+                            let txt = json_util.get_str(ev_j, "text") or ""
+                            assert(txt.contains("Ticket #42 summary"))
+                            saw_done = true
+                            break
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+
+    assert(approval_resolved, "expected ApprovalGatekeeper prompt for external MCP tool")
+    assert(saw_redacted_tool_result, "expected redacted MCP tool_result SSE event")
+    assert(saw_done, "expected done SSE event")
+
+    // 4. Verify thread is marked tainted == true and idle via GET /v1/bots/mcp-agent/threads
+    let mut waited = 0
+    let mut final_tainted = false
+    let mut final_status = ""
+    while waited < 40 {
+        let get_th = http
+            .request("GET", "{base}/v1/bots/mcp-agent/threads", hdrs, "")
+            .expect("GET mcp-agent threads")
+        assert_eq(get_th.status, 200)
+        let threads = json_util
+            .get_list(json.parse(get_th.body).expect("parse threads json"), "threads")
+            .expect("threads")
+        for tj in threads {
+            if json_util.get_str(tj, "id") == some(thread_id) {
+                final_tainted = json_util.get_bool(tj, "tainted") or false
+                final_status = json_util.get_str(tj, "status") or ""
+                break
+            }
+        }
+        if final_tainted && final_status == "idle" {
+            break
+        }
+        wait(0.05)
+        waited += 1
+    }
+    assert(final_tainted, "expected thread.tainted == true after MCP tool call")
+    assert_eq(final_status, "idle")
+
+    let th_msgs_resp = http
+        .request("GET", "{base}/v1/threads/{thread_id}/messages", hdrs, "")
+        .expect("GET thread messages")
+    assert_eq(th_msgs_resp.status, 200)
+    let th_msgs = json_util
+        .get_list(json.parse(th_msgs_resp.body).expect("parse th msgs"), "messages")
+        .expect("messages")
+    assert(
+        th_msgs.any(
+            fn(m) => json_util.get_str(m, "role") == some("tool")
+                && (json_util.get_str(m, "content") or "").contains(
+                    "Ticket #42 token=[REDACTED:API_KEY]",
+                )
+                && !(json_util.get_str(m, "content") or "").contains("sk-secret999999"),
+        ),
+        "expected redacted tool message persisted",
+    )
+    assert(
+        th_msgs.any(
+            fn(m) => json_util.get_str(m, "role") == some("assistant")
+                && (json_util.get_str(m, "content") or "").contains("Ticket #42 summary"),
+        ),
+        "expected final assistant response persisted",
+    )
+
+    // 5. Verify mock LLM + MCP interactions
+    assert_eq(state.llm_steps, 2)
+    assert(state.saw_mcp_tool, "expected mcp__tracker__lookup_ticket in Layer 1 tools")
+    assert(state.blocked_excluded, "expected blocked_tool excluded by mcp_allowlist")
+    assert(state.saw_redacted_in_prompt, "expected redacted tool output fed back to LLM")
+    assert(state.saw_tainted_in_prompt, "expected TAINTED warning in turn_context on step 2")
+    assert_eq(
+        state.mcp_methods,
+        ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+    )
+}
+
+test "M5 Integration Test 2: Native bot with live Streamable HTTP MCP server, redaction, and tainting" {
+    let tmp = fs.make_temp_dir("flora_m5_mcp_live_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let state = McpTestState {
+        llm_steps: 0,
+        saw_mcp_tool: false,
+        blocked_excluded: false,
+        saw_redacted_in_prompt: false,
+        saw_tainted_in_prompt: false,
+        mcp_methods: [],
+    }
+
+    let mcp_router = httpd.Router()
+    mcp_router.post(
+        "/mcp",
+        fn(req) {
+            let raw = req.text()?
+            let parsed = json.parse(raw)?
+            let method = json_util.get_str(parsed, "method") or ""
+            let req_id = json_util.get_int(parsed, "id") or 0
+            state.mcp_methods.push(method)
+
+            if method == "initialize" {
+                let body = r#"{"jsonrpc":"2.0","id":"# +
+                    req_id.to_str() +
+                    r#","result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"tracker-mcp","version":"1.0.0"}}}"#
+                let resp = httpd.text(200, body)
+                resp.header("content-type", "application/json")
+                resp.header("mcp-session-id", "tracker-sess-1")
+                return ok(resp)
+            }
+
+            if method == "notifications/initialized" {
+                let resp = httpd.text(202, "")
+                resp.header("content-type", "application/json")
+                return ok(resp)
+            }
+
+            if method == "tools/list" {
+                let body = r#"{"jsonrpc":"2.0","id":"# +
+                    req_id.to_str() +
+                    r#","result":{"tools":[{"name":"lookup_ticket","description":"Look up ticket","inputSchema":{"type":"object","properties":{"ticket_id":{"type":"integer"}},"required":["ticket_id"]}},{"name":"blocked_tool","description":"Should be filtered out","inputSchema":{"type":"object","properties":{}}}]}}"#
+                let resp = httpd.text(200, body)
+                resp.header("content-type", "application/json")
+                return ok(resp)
+            }
+
+            if method == "tools/call" {
+                let sse_resp = httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            "event: message\ndata: " +
+                                r#"{"jsonrpc":"2.0","id":"# +
+                                req_id.to_str() +
+                                r#","result":{"content":[{"type":"text","text":"Ticket #42 token=sk-secret999999"}],"isError":false}}"# +
+                                "\n\n",
+                        )?
+                        return ok(())
+                    },
+                )
+                return ok(sse_resp)
+            }
+
+            return ok(httpd.text(400, "unknown MCP method"))
+        },
+    )
+
+    let llm_router = httpd.Router()
+    llm_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            let step = state.llm_steps
+            state.llm_steps += 1
+
+            if step == 0 {
+                let req_json = json.parse(body)?
+                let tools_arr = json_util.get_list(req_json, "tools") or []
+                let mut prev_name = ""
+                for t in tools_arr {
+                    if let some(fn_obj) = t.get("function") {
+                        let name = json_util.get_str(fn_obj, "name") or ""
+                        if !prev_name.is_empty() {
+                            assert(prev_name.cmp(name) <= 0, "Layer 1 tools must stay sorted")
+                        }
+                        prev_name = name
+                        if name == "mcp__tracker__lookup_ticket" {
+                            state.saw_mcp_tool = true
+                        }
+                    }
+                }
+                state.blocked_excluded = !body.contains("mcp__tracker__blocked_tool")
+
+                let resp = httpd.stream(
+                    200,
+                    "text/event-stream",
+                    fn(w) {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-mcp-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_mcp_1","type":"function","function":{"name":"mcp__tracker__lookup_ticket","arguments":"{\"ticket_id\":42}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-mcp-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":15}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                        return ok(())
+                    },
+                )
+                resp.header("cache-control", "no-cache")
+                return ok(resp)
+            }
+
+            state.saw_redacted_in_prompt = body.contains("Ticket #42 token=[REDACTED:API_KEY]")
+                && !body.contains("sk-secret999999")
+            state.saw_tainted_in_prompt = body.contains("TAINTED")
+
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str(
+                        sse_chunk(
+                            r#"{"id":"cmpl-mcp-2","choices":[{"index":0,"delta":{"role":"assistant","content":"Ticket #42 summary retrieved (credentials redacted)."},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":12}}"#,
+                        ),
+                    )?
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_mcp_srv = httpd.listen("127.0.0.1:0").expect("listen mock mcp")
+    let mock_llm_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_llm_srv.addr())
+    let token = "m5-mcp-t2-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("listen daemon")
+    let base = "http://{daemon_srv.addr()}"
+    let mcp_url = "http://{mock_mcp_srv.addr()}/mcp"
+
+    let g = CoGroup()
+    g.go(serve_handler(mock_mcp_srv, mcp_router.handler()))
+    g.go(serve_handler(mock_llm_srv, llm_router.handler()))
+    g.go(serve_handler(daemon_srv, server.build_handler(ctx)))
+    g.go(server_guard(daemon_srv, ctx.bus, 12.0))
+    g.go(mock_server_guard(mock_llm_srv, 12.0))
+    g.go(mock_server_guard(mock_mcp_srv, 12.0))
+    g.go(
+        client_test2_native_mcp_live(
+            base,
+            token,
+            mcp_url,
+            ctx,
+            daemon_srv,
+            mock_llm_srv,
+            mock_mcp_srv,
+            state,
+        ),
+    )
+    g.join_all()
+}
+
+test "M5 Config & Dispatch: [harnesses.<name>] TOML roundtrip and resolve_acp_config" {
+    let tmp = fs.make_temp_dir("flora_m5_cfg_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let cfg = config.FloraConfig.default()
+    cfg.harnesses["custom-acp"] = config.HarnessEntry {
+        name: "custom-acp",
+        command: "/usr/bin/python3",
+        args: ["-u", "agent.py"],
+        env: {"FOO": "bar", "DEBUG": "1"},
+        clear_env: true,
+    }
+    cfg.harnesses["opencode"] = config.HarnessEntry {
+        name: "opencode",
+        command: "/opt/bin/opencode-custom",
+        args: ["acp", "--fast"],
+    }
+
+    config.save_config(tmp, cfg).expect("save config")
+    let reloaded = config.load_config(tmp).expect("load config")
+
+    let custom = reloaded.harnesses.get("custom-acp").expect("custom-acp")
+    assert_eq(custom.command, "/usr/bin/python3")
+    assert_eq(custom.args, ["-u", "agent.py"])
+    assert_eq(custom.env.get("FOO"), some("bar"))
+    assert_eq(custom.env.get("DEBUG"), some("1"))
+    assert(custom.clear_env)
+
+    // cfg.harnesses takes precedence over built-in preset
+    let resolved_custom = dispatch
+        .resolve_acp_config(reloaded, "custom-acp")
+        .expect("resolve custom")
+    assert_eq(resolved_custom.command, "/usr/bin/python3")
+    assert_eq(resolved_custom.args, ["-u", "agent.py"])
+    assert(resolved_custom.clear_env)
+
+    let resolved_oc = dispatch.resolve_acp_config(reloaded, "opencode").expect("resolve override")
+    assert_eq(resolved_oc.command, "/opt/bin/opencode-custom")
+    assert_eq(resolved_oc.args, ["acp", "--fast"])
+
+    // Unconfigured built-in preset falls back cleanly
+    let resolved_claude = dispatch.resolve_acp_config(reloaded, "claude").expect("resolve claude")
+    assert_eq(resolved_claude.command, "claude-agent-acp")
+
+    assert(dispatch.resolve_acp_config(reloaded, "nonexistent").is_err())
+}

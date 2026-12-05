@@ -1,0 +1,261 @@
+/// Unified bot turn dispatcher routing between Flora's Native loop and external ACP harnesses.
+import datetime
+import fs
+import json
+import path
+import core.approvals
+import core.config
+import core.json_util
+import core.types
+import harness.acp_client
+import harness.harness
+import harness.native_loop
+import storage.db
+
+fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let parsed = match json.parse(trimmed) {
+        ok(v)  => v
+        err(_) => return []
+    }
+    return parsed.as_list() or []
+}
+
+fn emit_done_event(
+    lctx: harness.LoopContext,
+    bot_id: str,
+    thread_id: str,
+    room_id: str?,
+    outcome: harness.TurnOutcome,
+) {
+    let u = json_util.obj()
+    u.set_int("input_tokens", outcome.usage.input_tokens)
+    u.set_int("cache_read_tokens", outcome.usage.cache_read_tokens)
+    u.set_int("cache_write_tokens", outcome.usage.cache_write_tokens)
+    u.set_int("output_tokens", outcome.usage.output_tokens)
+    u.set_float("cache_hit_pct", outcome.usage.cache_hit_pct())
+    u.set_float("estimated_usd", outcome.usage.estimated_usd)
+
+    let p = json_util.obj()
+    p.set_str("text", outcome.text)
+    p.set_str("finish_reason", outcome.finish_reason)
+    p.set_val("usage", u.build())
+    let _ = lctx.bus.publish("done", some(bot_id), some(thread_id), room_id, p.to_stable_json())
+}
+
+/// Resolves an ACP harness configuration by checking `cfg.harnesses` first,
+/// then falling back to Flora's built-in ACP presets.
+pub fn resolve_acp_config(
+    cfg: config.FloraConfig,
+    harness_name: str,
+) -> Result[acp_client.AcpHarnessConfig] {
+    let key = harness_name.trim()
+    if key.is_empty() {
+        return err("ACP harness name must not be empty")
+    }
+
+    if let some(entry) = cfg.harnesses.get(key) {
+        if entry.command.trim().is_empty() {
+            return err("ACP harness '{key}' has an empty command")
+        }
+        return ok(
+            acp_client.AcpHarnessConfig {
+                name: if entry.name.trim().is_empty() { key } else { entry.name },
+                command: entry.command,
+                args: entry.args,
+                env_overrides: entry.env,
+                clear_env: entry.clear_env,
+            },
+        )
+    }
+
+    let low = key.to_lower()
+    for (hkey, entry) in cfg.harnesses {
+        if hkey.to_lower() == low || entry.name.to_lower() == low {
+            if entry.command.trim().is_empty() {
+                return err("ACP harness '{key}' has an empty command")
+            }
+            return ok(
+                acp_client.AcpHarnessConfig {
+                    name: if entry.name.trim().is_empty() { hkey } else { entry.name },
+                    command: entry.command,
+                    args: entry.args,
+                    env_overrides: entry.env,
+                    clear_env: entry.clear_env,
+                },
+            )
+        }
+    }
+
+    if let some(preset) = acp_client.preset_by_name(key) {
+        return ok(preset)
+    }
+
+    return err("unknown ACP harness: '{key}'")
+}
+
+/// Executes a single turn for `bot` on `thread_id`, dispatching either to the Native loop
+/// or to an external ACP harness subprocess depending on `bot.engine`.
+pub fn run_bot_turn(
+    lctx: harness.LoopContext,
+    bot: db.BotRecord,
+    thread_id: str,
+    user_text: str,
+    turn_model_override: str?,
+    cancel: harness.CancelFlag,
+    max_steps: int = 12,
+) -> Result[harness.TurnOutcome] {
+    if bot.engine.trim().to_lower() != "acp" {
+        return native_loop.run_native_turn(
+            lctx,
+            bot,
+            thread_id,
+            user_text,
+            turn_model_override,
+            cancel,
+            max_steps,
+        )
+    }
+
+    let initial_thread = match lctx.db.get_thread(thread_id)? {
+        some(t) => t
+        none    => return err("thread not found: {thread_id}")
+    }
+
+    // 1. Append user message and mark thread running.
+    let _ = lctx.db.append_message(
+        db.MessageRecord {
+            thread_id: some(thread_id),
+            room_id: initial_thread.room_id,
+            sender_type: "user",
+            role: "user",
+            content: user_text,
+        },
+    )?
+    let _ = lctx.db.update_thread_status(thread_id, "running", none)?
+
+    // 2. Resolve ACP harness config, workspace directory, and effective model.
+    let harness_name = match bot.acp_harness {
+        some(h) => {
+            let t = h.trim()
+            if t.is_empty() { "opencode" } else { t }
+        }
+        none => "opencode"
+    }
+    let hcfg = match resolve_acp_config(lctx.config, harness_name) {
+        ok(c) => c
+        err(e) => {
+            let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+
+    let profile_dir = if bot.profile_dir.trim().is_empty() {
+        path.join(path.join(lctx.home, "bots"), bot.name)
+    } else {
+        bot.profile_dir
+    }
+    let workspace_dir = match bot.workspace_path {
+        some(wp) => if wp.trim().is_empty() {
+            path.join(profile_dir, "workspace")
+        } else {
+            wp.trim()
+        }
+        none => path.join(profile_dir, "workspace")
+    }
+    if let err(e) = fs.create_dir(workspace_dir) {
+        let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+        return err(e.message())
+    }
+
+    let effective_model = native_loop.resolve_effective_model(
+        lctx.config,
+        bot,
+        initial_thread,
+        turn_model_override,
+    )
+    let model_opt: str? = if effective_model.trim().is_empty() {
+        none
+    } else {
+        some(effective_model.trim())
+    }
+
+    // 3. Connect ACP harness subprocess (closed via defer).
+    let sess = match acp_client.AcpSession.connect(hcfg, workspace_dir) {
+        ok(s) => s
+        err(e) => {
+            let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+    defer sess.close()
+
+    // 4. Ensure ACP session and persist acp_session_id on the thread.
+    let mcp_servers = parse_mcp_servers_list(bot.mcp_servers_json)
+    let acp_sid = match sess.ensure_session(initial_thread.acp_session_id, mcp_servers, model_opt) {
+        ok(sid) => sid
+        err(e) => {
+            let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+    let now = datetime.to_iso(datetime.now())
+    let _ = lctx.db.raw().execute(
+        "UPDATE threads SET acp_session_id = ?, updated_at = ? WHERE id = ?",
+        [.Str(acp_sid), .Str(now), .Str(thread_id)],
+    )?
+
+    // 5. Load policy rules and run ACP prompt with live EventBus + ApprovalGatekeeper callbacks.
+    let rules = match approvals.load_policy_rules(lctx.home) {
+        ok(r) => r
+        err(e) => {
+            let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+    let bot_policy = types.ApprovalPolicy.from_str(bot.approval_policy)
+        or types.ApprovalPolicy.Balanced
+
+    let outcome = match sess.prompt(
+        user_text,
+        bot.id,
+        thread_id,
+        initial_thread.room_id,
+        lctx.bus,
+        lctx.gatekeeper,
+        bot_policy,
+        rules,
+        cancel,
+    ) {
+        ok(o) => o
+        err(e) => {
+            let _ = lctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+
+    // 6. Persist assistant message, mark thread idle, emit done, and return outcome.
+    let reason_opt: str? = if outcome.reasoning.is_empty() {
+        none
+    } else {
+        some(outcome.reasoning)
+    }
+    let _ = lctx.db.append_message(
+        db.MessageRecord {
+            thread_id: some(thread_id),
+            room_id: initial_thread.room_id,
+            sender_type: "bot",
+            sender_bot_id: some(bot.id),
+            role: "assistant",
+            content: outcome.text,
+            reasoning_content: reason_opt,
+            model_used: model_opt,
+        },
+    )?
+    let _ = lctx.db.update_thread_status(thread_id, "idle", none)?
+    emit_done_event(lctx, bot.id, thread_id, initial_thread.room_id, outcome)
+    return ok(outcome)
+}

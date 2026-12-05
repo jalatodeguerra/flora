@@ -7,8 +7,8 @@ import core.json_util
 import core.events
 import core.types
 import daemon.context
+import harness.dispatch
 import harness.harness
-import harness.native_loop
 import orchestrator.blueprints
 import orchestrator.rooms
 import orchestrator.standup
@@ -323,7 +323,7 @@ fn run_single_wakeup(ctx: context.DaemonContext, wakeup: rooms.WakeupAction) {
     }
 
     let turn_ctx = build_room_loop_context(ctx, wakeup.hop_count)
-    let outcome = match native_loop.run_native_turn(
+    let outcome = match dispatch.run_bot_turn(
         turn_ctx,
         bot,
         thread.id,

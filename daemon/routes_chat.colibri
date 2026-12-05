@@ -6,8 +6,8 @@ import core.config
 import core.events
 import core.json_util
 import daemon.context
+import harness.dispatch
 import harness.harness
-import harness.native_loop
 import storage.db
 
 fn run_turn_async(
@@ -22,7 +22,7 @@ fn run_turn_async(
     defer {
         let _ = ctx.active_cancels.remove(thread_id)
     }
-    match native_loop.run_native_turn(
+    match dispatch.run_bot_turn(
         ctx.loop_context(),
         bot,
         thread_id,

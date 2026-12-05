@@ -26,6 +26,15 @@ pub struct RemoteProfile {
     pub token_env: str? = none
 }
 
+/// External ACP harness configuration entry under `[harnesses.<name>]`.
+pub struct HarnessEntry {
+    pub name: str
+    pub command: str
+    pub args: List[str] = []
+    pub env: Map[str, str] = Map[str, str]()
+    pub clear_env: bool = false
+}
+
 /// Root Flora configuration loaded from `<flora_home>/config.toml`.
 pub struct FloraConfig {
     pub default_model: str
@@ -36,6 +45,7 @@ pub struct FloraConfig {
     pub role_models: Map[str, str]
     pub providers: Map[str, ProviderEntry]
     pub remotes: Map[str, RemoteProfile]
+    pub harnesses: Map[str, HarnessEntry] = Map[str, HarnessEntry]()
     pub active_remote: str = "local"
 }
 
@@ -112,6 +122,7 @@ impl FloraConfig {
             role_models: default_role_models(),
             providers: default_providers(),
             remotes: default_remotes(),
+            harnesses: Map[str, HarnessEntry](),
             active_remote: "local",
         }
     }
@@ -262,6 +273,47 @@ pub fn load_config(home: str) -> Result[FloraConfig] {
         }
     }
 
+    if let some(har_map) = json_util.get_obj(root, "harnesses") {
+        for (hname, hval) in har_map {
+            let base = cfg.harnesses.get(hname) or HarnessEntry {
+                name: hname,
+                command: "",
+            }
+            let args_list: List[str] = match json_util.get_list(hval, "args") {
+                some(items) => {
+                    let out: List[str] = []
+                    for item in items {
+                        if let some(s) = item.as_str() {
+                            out.push(s)
+                        }
+                    }
+                    out
+                }
+                none => base.args
+            }
+            let env_map: Map[str, str] = match json_util.get_obj(hval, "env") {
+                some(obj) => {
+                    let out = Map[str, str]()
+                    for (ek, ev) in obj {
+                        if let some(s) = ev.as_str() {
+                            out[ek] = s
+                        }
+                    }
+                    out
+                }
+                none => base.env
+            }
+            let entry = HarnessEntry {
+                name: json_util.get_str(hval, "name") or hname,
+                command: json_util.get_str(hval, "command") or base.command,
+                args: args_list,
+                env: env_map,
+                clear_env: json_util.get_bool(hval, "clear_env") or base.clear_env,
+            }
+            cfg.harnesses[hname] = entry
+        }
+    }
+
     return ok(cfg)
 }
 
@@ -323,6 +375,32 @@ pub fn save_config(home: str, cfg: FloraConfig) -> Result[()] {
             }
             if let some(te) = r.token_env {
                 sb.push("token_env = {toml_str(te)}\n")
+            }
+        }
+    }
+
+    let har_keys = cfg.harnesses.keys()
+    har_keys.sort()
+    for hname in har_keys {
+        if let some(h) = cfg.harnesses.get(hname) {
+            sb.push("\n[harnesses.{toml_key(hname)}]\n")
+            sb.push("name = {toml_str(h.name)}\n")
+            sb.push("command = {toml_str(h.command)}\n")
+            let arg_strs: List[str] = []
+            for a in h.args {
+                arg_strs.push(toml_str(a))
+            }
+            sb.push("args = [{arg_strs.join(", ")}]\n")
+            sb.push("clear_env = {h.clear_env}\n")
+            if !h.env.is_empty() {
+                sb.push("\n[harnesses.{toml_key(hname)}.env]\n")
+                let env_keys = h.env.keys()
+                env_keys.sort()
+                for ek in env_keys {
+                    if let some(ev) = h.env.get(ek) {
+                        sb.push("{toml_key(ek)} = {toml_str(ev)}\n")
+                    }
+                }
             }
         }
     }

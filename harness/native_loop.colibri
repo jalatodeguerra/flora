@@ -15,6 +15,7 @@ import providers.cache_policy
 import providers.provider
 import providers.registry
 import storage.db
+import tools.mcp_client
 import tools.tool
 import tools.toolsets
 
@@ -44,6 +45,135 @@ fn parse_str_list_json(raw: str) -> List[str] {
         }
     }
     return out
+}
+
+fn parse_str_map_json(val: json.Value?) -> Map[str, str] {
+    let out = Map[str, str]()
+    let m = match val {
+        some(v) => match v.as_map() {
+            some(mp) => mp
+            none     => return out
+        }
+        none => return out
+    }
+    for (k, v) in m {
+        if let some(s) = v.as_str() {
+            out[k] = s
+        }
+    }
+    return out
+}
+
+fn parse_str_list_val(val: json.Value?) -> List[str] {
+    let out: List[str] = []
+    let items = match val {
+        some(v) => match v.as_list() {
+            some(xs) => xs
+            none     => return out
+        }
+        none => return out
+    }
+    for item in items {
+        if let some(s) = item.as_str() {
+            let t = s.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+fn expand_bot_allowlist_for_server(server_name: str, bot_allowlist: List[str]) -> List[str] {
+    let out: List[str] = []
+    for entry in bot_allowlist {
+        let t = entry.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == server_name {
+            out.push("{server_name}/*")
+        } else {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+fn parse_mcp_server_configs(
+    raw_json: str,
+    bot_allowlist: List[str],
+) -> Result[List[mcp_client.McpServerConfig]] {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" {
+        return ok([])
+    }
+    let parsed = match json.parse(trimmed) {
+        ok(v)  => v
+        err(e) => return err("invalid bot mcp_servers_json: {e.message()}")
+    }
+    let items = match parsed.as_list() {
+        some(xs) => xs
+        none     => return err("bot mcp_servers_json must be a JSON array")
+    }
+
+    let configs: List[mcp_client.McpServerConfig] = []
+    for item in items {
+        if json_util.get_bool(item, "enabled") == some(false) {
+            continue
+        }
+        let name = (json_util.get_str(item, "name") or "").trim()
+        if name.is_empty() {
+            return err("MCP server entry is missing required 'name'")
+        }
+
+        let explicit_transport = (json_util.get_str(item, "transport") or "").trim().to_lower()
+        let transport_kind = if !explicit_transport.is_empty() {
+            explicit_transport
+        } else if item.get("url").is_some() {
+            "http"
+        } else {
+            "stdio"
+        }
+
+        let transport = match transport_kind {
+            "stdio" => {
+                let cmd = (json_util.get_str(item, "command") or "").trim()
+                if cmd.is_empty() {
+                    return err("MCP stdio server '{name}' is missing 'command'")
+                }
+                let args = parse_str_list_val(item.get("args"))
+                let env = parse_str_map_json(item.get("env"))
+                mcp_client.McpTransport.Stdio(command: cmd, args: args, env: env)
+            }
+            "http" | "streamable_http" | "sse" => {
+                let url = (json_util.get_str(item, "url") or "").trim()
+                if url.is_empty() {
+                    return err("MCP http server '{name}' is missing 'url'")
+                }
+                let headers = parse_str_map_json(item.get("headers"))
+                mcp_client.McpTransport.Http(url: url, headers: headers)
+            }
+            _ => return err("unsupported MCP transport '{transport_kind}' for server '{name}'")
+        }
+
+        let server_allowlist = parse_str_list_val(item.get("allowlist"))
+        let effective_allowlist = if server_allowlist.is_empty() {
+            expand_bot_allowlist_for_server(name, bot_allowlist)
+        } else {
+            server_allowlist
+        }
+
+        configs.push(
+            mcp_client.McpServerConfig {
+                name: name,
+                transport: transport,
+                allowlist: effective_allowlist,
+            },
+        )
+    }
+
+    return ok(configs)
 }
 
 fn find_provider_entry(cfg: config.FloraConfig, provider_id: str) -> config.ProviderEntry? {
@@ -581,7 +711,14 @@ pub fn run_native_turn(
     )?
     let _ = ctx.db.update_thread_status(thread_id, "running", none)?
 
-    // 2. Load frozen Layer 1 tools and Layer 2 system prompt.
+    // 2. Load frozen Layer 1 tools (built-in + live MCP) and Layer 2 system prompt.
+    let mcp_clients: List[mcp_client.McpClient] = []
+    defer {
+        for mc in mcp_clients {
+            mc.close()
+        }
+    }
+
     let rules = approvals.load_policy_rules(ctx.home)?
     let mcp_allowlist = parse_str_list_json(bot.mcp_allowlist_json)
     let all_specs = if ctx.extra_tool_executor.is_some() {
@@ -589,12 +726,51 @@ pub fn run_native_turn(
     } else {
         toolsets.all_builtin_tool_specs()
     }
-    let allowed_specs = toolsets.filter_tools_for_bot(all_specs, bot.toolset, mcp_allowlist)
+    let base_allowed_specs = toolsets.filter_tools_for_bot(all_specs, bot.toolset, mcp_allowlist)
+    let allowed_specs: List[tool.ToolSpec] = []
     let allowed_map = Map[str, tool.ToolSpec]()
-    for s in allowed_specs {
-        allowed_map[s.def.name] = s
+    for s in base_allowed_specs {
+        if !allowed_map.contains_key(s.def.name) {
+            allowed_map[s.def.name] = s
+            allowed_specs.push(s)
+        }
     }
-    let tool_defs = toolsets.to_provider_defs(allowed_specs)
+
+    let mcp_configs = match parse_mcp_server_configs(bot.mcp_servers_json, mcp_allowlist) {
+        ok(cfgs) => cfgs
+        err(e) => {
+            let _ = ctx.db.update_thread_status(thread_id, "idle", none)
+            return err(e.message())
+        }
+    }
+    let mcp_tool_clients = Map[str, mcp_client.McpClient]()
+    for mcfg in mcp_configs {
+        let client = match mcp_client.McpClient.connect(mcfg) {
+            ok(c) => c
+            err(e) => {
+                let _ = ctx.db.update_thread_status(thread_id, "idle", none)
+                return err(e.message())
+            }
+        }
+        mcp_clients.push(client)
+        let discovered = match client.list_tools() {
+            ok(ts) => ts
+            err(e) => {
+                let _ = ctx.db.update_thread_status(thread_id, "idle", none)
+                return err(e.message())
+            }
+        }
+        for spec in discovered {
+            if !allowed_map.contains_key(spec.def.name) {
+                allowed_map[spec.def.name] = spec
+                allowed_specs.push(spec)
+                mcp_tool_clients[spec.def.name] = client
+            }
+        }
+    }
+
+    let sorted_specs = toolsets.sort_tool_specs(allowed_specs)
+    let tool_defs = cache_policy.sort_tools(toolsets.to_provider_defs(sorted_specs))
 
     let profile_dir = if bot.profile_dir.trim().is_empty() {
         path.join(path.join(ctx.home, "bots"), bot.name)
@@ -1044,9 +1220,20 @@ pub fn run_native_turn(
                     ok(o)  => o
                     err(e) => tool.err_out("Tool execution error: {e.message()}")
                 }
-                none => match toolsets.execute_builtin_tool(tc.name, args_val, tctx) {
-                    ok(o)  => o
-                    err(e) => tool.err_out("Tool execution error: {e.message()}")
+                none => if let some(mc) = mcp_tool_clients.get(tc.name) {
+                    match mc.call_tool(tc.name, args_val) {
+                        ok(o) => o
+                        err(e) => tool.ToolOutput {
+                            content: "Tool execution error: {e.message()}",
+                            is_error: true,
+                            marks_tainted: true,
+                        }
+                    }
+                } else {
+                    match toolsets.execute_builtin_tool(tc.name, args_val, tctx) {
+                        ok(o)  => o
+                        err(e) => tool.err_out("Tool execution error: {e.message()}")
+                    }
                 }
             }
             let safe_content = redaction.scrub_text(out.content).text
