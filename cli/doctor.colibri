@@ -1,0 +1,989 @@
+/// Workspace, configuration, storage, security, and connectivity diagnostics (`flora doctor`).
+import fs
+import json
+import os
+import path
+import toml
+import cli.client
+import cli.format
+import core.approvals
+import core.config
+import core.connectors
+import core.egress
+import core.json_util
+import core.redaction
+import orchestrator.federation
+import providers.provider
+import providers.registry
+import storage.db
+
+/// Single diagnostic check result emitted by `run_doctor`.
+pub struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub summary: str
+    pub hint: str? = none
+}
+
+/// Aggregated diagnostic report across all Flora subsystems.
+pub struct DoctorReport {
+    pub home: str
+    pub checks: List[DoctorCheck]
+    pub passed: int
+    pub warned: int
+    pub failed: int
+}
+
+fn scrub(s: str) -> str => redaction.scrub_text(s).text
+
+fn scrub_token(s: str, token: str) -> str {
+    let mut cur = s
+    let t = token.trim()
+    if !t.is_empty() && cur.contains(t) {
+        cur = cur.replace(t, "[REDACTED]")
+    }
+    return scrub(cur)
+}
+
+fn check_home_config(home: str) -> (DoctorCheck, config.FloraConfig) {
+    let fallback = config.FloraConfig.default()
+    if !fs.is_dir(home) {
+        return (
+            DoctorCheck {
+                name: "home_config",
+                status: "warn",
+                summary: "workspace directory '{home}' does not exist",
+                hint: some("run 'flora init --home {home}' to initialize the workspace"),
+            },
+            fallback,
+        )
+    }
+
+    let cfg_path = path.join(home, "config.toml")
+    let cfg = match config.load_config(home) {
+        ok(c) => c
+        err(e) => {
+            return (
+                DoctorCheck {
+                    name: "home_config",
+                    status: "fail",
+                    summary: "failed to parse config.toml: {scrub(e.message())}",
+                    hint: some("fix TOML syntax in {cfg_path} or re-run 'flora init'"),
+                },
+                fallback,
+            )
+        }
+    }
+
+    let rules_path = path.join(home, "rules.toml")
+    if fs.is_file(rules_path) {
+        if let err(e) = approvals.load_policy_rules(home) {
+            return (
+                DoctorCheck {
+                    name: "home_config",
+                    status: "fail",
+                    summary: "failed to parse rules.toml: {scrub(e.message())}",
+                    hint: some("fix TOML syntax in {rules_path}"),
+                },
+                cfg,
+            )
+        }
+    }
+
+    let missing: List[str] = []
+    if !fs.is_file(cfg_path) {
+        missing.push("config.toml")
+    }
+    if !fs.is_file(path.join(home, "USER.md")) {
+        missing.push("USER.md")
+    }
+    if !fs.is_file(rules_path) {
+        missing.push("rules.toml")
+    }
+
+    if !missing.is_empty() {
+        return (
+            DoctorCheck {
+                name: "home_config",
+                status: "warn",
+                summary: "remote={cfg.active_remote}, default_model={cfg.default_model}; missing {missing.join(", ")}",
+                hint: some("run 'flora init --home {home}' to create missing starter files"),
+            },
+            cfg,
+        )
+    }
+
+    return (
+        DoctorCheck {
+            name: "home_config",
+            status: "pass",
+            summary: "valid (remote={cfg.active_remote}, default_model={cfg.default_model}; USER.md & rules.toml present)",
+            hint: none,
+        },
+        cfg,
+    )
+}
+
+fn check_database(home: str) -> DoctorCheck {
+    let db_path = path.join(home, "flora.db")
+    if !fs.is_file(db_path) {
+        return DoctorCheck {
+            name: "database",
+            status: "warn",
+            summary: "database not found at {db_path}",
+            hint: some(
+                "run 'flora daemon start --home {home}' (or 'flora init') to create flora.db",
+            ),
+        }
+    }
+
+    let fdb = match db.FloraDb.open(db_path) {
+        ok(d) => d
+        err(e) => {
+            return DoctorCheck {
+                name: "database",
+                status: "fail",
+                summary: "failed to open flora.db: {scrub(e.message())}",
+                hint: some("check SQLite file integrity or permissions for {db_path}"),
+            }
+        }
+    }
+    defer {
+        let _ = fdb.close()
+    }
+
+    let bots = match fdb.list_bots() {
+        ok(xs) => xs
+        err(e) => {
+            return DoctorCheck {
+                name: "database",
+                status: "fail",
+                summary: "failed querying bots table: {scrub(e.message())}",
+                hint: some("flora.db may be corrupt or unmigrated"),
+            }
+        }
+    }
+    let groups = match fdb.list_room_groups() {
+        ok(xs) => xs
+        err(e) => {
+            return DoctorCheck {
+                name: "database",
+                status: "fail",
+                summary: "failed querying room_groups table: {scrub(e.message())}",
+                hint: some("flora.db may be corrupt or unmigrated"),
+            }
+        }
+    }
+
+    return DoctorCheck {
+        name: "database",
+        status: "pass",
+        summary: "healthy ({bots.len()} bot(s), {groups.len()} group(s))",
+        hint: none,
+    }
+}
+
+fn build_provider_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
+    if let some(builtin) = registry.get_builtin_provider(entry.id) {
+        let env_name = if entry.api_key_env.trim().is_empty() {
+            builtin.api_key_env
+        } else {
+            entry.api_key_env
+        }
+        return provider.ProviderSpec {
+            id: builtin.id,
+            wire: builtin.wire,
+            openai_base_url: builtin.openai_base_url,
+            anthropic_base_url: builtin.anthropic_base_url,
+            models_url: builtin.models_url,
+            api_key_env: env_name,
+            default_headers: builtin.default_headers,
+            sticky_routing: builtin.sticky_routing,
+            send_opencode_session: builtin.send_opencode_session,
+            explicit_cache_control: builtin.explicit_cache_control,
+        }
+    }
+
+    let wire = if entry.wire.to_lower() == "anthropic"
+        || entry.wire.to_lower() == "anthropic_messages" {
+        provider.WireProtocol.AnthropicMessages
+    } else {
+        provider.WireProtocol.OpenAiChat
+    }
+    return registry.custom_provider_spec(entry.id, wire, entry.base_url, entry.api_key_env)
+}
+
+fn check_providers(cfg: config.FloraConfig) -> DoctorCheck {
+    let entries = Map[str, config.ProviderEntry]()
+    for builtin in registry.builtin_providers() {
+        let base_url = if builtin.openai_base_url.is_empty() {
+            builtin.anthropic_base_url
+        } else {
+            builtin.openai_base_url
+        }
+        let wire_str = match builtin.wire {
+            OpenAiChat        => "openai"
+            AnthropicMessages => "anthropic"
+        }
+        entries[builtin.id] = config.ProviderEntry {
+            id: builtin.id,
+            base_url: base_url,
+            wire: wire_str,
+            api_key_env: builtin.api_key_env,
+            api_key: none,
+            enabled: true,
+        }
+    }
+    for (pid, entry) in cfg.providers {
+        entries[pid] = entry
+    }
+
+    let pids = entries.keys()
+    pids.sort()
+
+    let configured: List[str] = []
+    let mut checked = 0
+    for pid in pids {
+        if let some(entry) = entries.get(pid) {
+            if !entry.enabled {
+                continue
+            }
+            checked += 1
+            let spec = build_provider_spec(entry)
+            if let some(k) = registry.resolve_api_key(spec, entry.api_key) {
+                if !k.trim().is_empty() {
+                    configured.push(pid)
+                }
+            }
+        }
+    }
+
+    if configured.is_empty() {
+        return DoctorCheck {
+            name: "providers",
+            status: "warn",
+            summary: "no provider credentials configured (checked {checked} provider(s))",
+            hint: some(
+                "run 'flora auth set <provider> <key>' or export a provider API key env var",
+            ),
+        }
+    }
+
+    return DoctorCheck {
+        name: "providers",
+        status: "pass",
+        summary: "{configured.len()} provider(s) configured: {configured.join(", ")}",
+        hint: none,
+    }
+}
+
+fn check_daemon(home: str) -> DoctorCheck {
+    let ep = match client.resolve_endpoint(home) {
+        ok(e) => e
+        err(e) => {
+            return DoctorCheck {
+                name: "daemon",
+                status: "warn",
+                summary: "unable to resolve daemon endpoint: {scrub(e.message())}",
+                hint: some("run 'flora daemon start' or verify active_remote in config.toml"),
+            }
+        }
+    }
+
+    let c = client.FloraClient.from_endpoint(ep, 2.0)
+    match c.health() {
+        ok(h) => {
+            let ver = json_util.get_str(h, "version") or "unknown"
+            let mode = json_util.get_str(h, "mode") or "unknown"
+            let st = json_util.get_str(h, "status") or "ok"
+            return DoctorCheck {
+                name: "daemon",
+                status: "pass",
+                summary: "reachable at {ep.url} (remote={ep.remote_name}, status={st}, version={ver}, mode={mode})",
+                hint: none,
+            }
+        }
+        err(e) => {
+            return DoctorCheck {
+                name: "daemon",
+                status: "warn",
+                summary: "unreachable at {ep.url} ({scrub_token(e.message(), ep.token)})",
+                hint: some("run 'flora daemon start --home {home}' to start florad"),
+            }
+        }
+    }
+}
+
+fn is_valid_host_pattern(raw_host: str) -> bool {
+    let mut h = raw_host.trim().to_lower()
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = h[1..h.len() - 1]
+    }
+    if h.is_empty() {
+        return false
+    }
+    if h.contains("://") || h.contains("/") || h.contains("@") || h.contains("\\") {
+        return false
+    }
+    if h.starts_with("*.") && h.len() <= 2 {
+        return false
+    }
+    return true
+}
+
+fn check_egress(home: str) -> DoctorCheck {
+    let cfg_path = path.join(home, "egress.toml")
+    if !fs.exists(cfg_path) {
+        return DoctorCheck {
+            name: "egress",
+            status: "pass",
+            summary: "no egress.toml configured",
+            hint: none,
+        }
+    }
+
+    let raw = match fs.read(cfg_path) {
+        ok(s) => s
+        err(e) => {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "failed to read egress.toml: {scrub(e.message())}",
+                hint: some("check file permissions on {cfg_path}"),
+            }
+        }
+    }
+
+    let root = match toml.parse(raw) {
+        ok(v) => v
+        err(_) => {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "invalid TOML syntax in egress.toml",
+                hint: some("fix TOML syntax in {cfg_path}"),
+            }
+        }
+    }
+
+    if root.get("secret").is_some() {
+        return DoctorCheck {
+            name: "egress",
+            status: "fail",
+            summary: "egress.toml must not contain plaintext 'secret'; use 'env_var' instead",
+            hint: some("remove plaintext 'secret' and configure 'env_var' in {cfg_path}"),
+        }
+    }
+
+    let creds_val = match root.get("credentials") {
+        some(v) => v
+        none => {
+            return DoctorCheck {
+                name: "egress",
+                status: "pass",
+                summary: "egress.toml valid (0 credentials configured)",
+                hint: none,
+            }
+        }
+    }
+    let creds_list = match creds_val.as_list() {
+        some(xs) => xs
+        none => {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml 'credentials' must be an array of tables",
+                hint: some("use [[credentials]] table arrays in {cfg_path}"),
+            }
+        }
+    }
+
+    let unset_vars: List[str] = []
+    let mut cred_count = 0
+
+    for entry in creds_list {
+        if entry.kind() != "map" {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml [[credentials]] entries must be tables",
+                hint: some("fix malformed [[credentials]] entry in {cfg_path}"),
+            }
+        }
+        if entry.get("secret").is_some() {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml must not contain plaintext 'secret'; use 'env_var' instead",
+                hint: some("remove plaintext 'secret' and use 'env_var' in {cfg_path}"),
+            }
+        }
+
+        let name = (json_util.get_str(entry, "name") or "").trim()
+        if name.is_empty() {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml [[credentials]] entry missing required 'name'",
+                hint: some("add 'name' to every [[credentials]] entry in {cfg_path}"),
+            }
+        }
+        let env_var = (json_util.get_str(entry, "env_var") or "").trim()
+        if env_var.is_empty() {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml credential '{name}' missing required 'env_var'",
+                hint: some("add 'env_var' to credential '{name}' in {cfg_path}"),
+            }
+        }
+
+        let raw_hosts = match json_util.get_list(entry, "allowed_hosts") {
+            some(xs) => xs
+            none => {
+                return DoctorCheck {
+                    name: "egress",
+                    status: "fail",
+                    summary: "egress.toml credential '{name}' missing required 'allowed_hosts'",
+                    hint: some("add non-empty 'allowed_hosts' list to credential '{name}'"),
+                }
+            }
+        }
+        if raw_hosts.is_empty() {
+            return DoctorCheck {
+                name: "egress",
+                status: "fail",
+                summary: "egress.toml credential '{name}' must specify at least one allowed host",
+                hint: some("add at least one host to 'allowed_hosts' for '{name}'"),
+            }
+        }
+        for hv in raw_hosts {
+            let hs = match hv.as_str() {
+                some(s) => s
+                none => {
+                    return DoctorCheck {
+                        name: "egress",
+                        status: "fail",
+                        summary: "egress.toml credential '{name}' allowed_hosts items must be strings",
+                        hint: some("fix 'allowed_hosts' entries for '{name}' in {cfg_path}"),
+                    }
+                }
+            }
+            if !is_valid_host_pattern(hs) {
+                return DoctorCheck {
+                    name: "egress",
+                    status: "fail",
+                    summary: "egress.toml credential '{name}' has invalid allowed host '{hs}'",
+                    hint: some("use bare hostnames (e.g. 'api.github.com') in 'allowed_hosts'"),
+                }
+            }
+        }
+
+        if let some(rh) = entry.get("require_https") {
+            if rh.as_bool().is_none() {
+                return DoctorCheck {
+                    name: "egress",
+                    status: "fail",
+                    summary: "egress.toml credential '{name}' require_https must be a boolean",
+                    hint: some("set 'require_https = true' or 'false' for '{name}'"),
+                }
+            }
+        }
+
+        cred_count += 1
+        let env_set = match os.env(env_var) {
+            some(v) => !v.trim().is_empty()
+            none    => false
+        }
+        if !env_set && !unset_vars.contains(env_var) {
+            unset_vars.push(env_var)
+        }
+    }
+
+    if !unset_vars.is_empty() {
+        return DoctorCheck {
+            name: "egress",
+            status: "warn",
+            summary: "{cred_count} credential(s) valid; unset env var(s): {unset_vars.join(", ")}",
+            hint: some("export {unset_vars.join(", ")} before starting florad"),
+        }
+    }
+
+    return DoctorCheck {
+        name: "egress",
+        status: "pass",
+        summary: "{cred_count} env-backed credential(s) configured and active",
+        hint: none,
+    }
+}
+
+fn check_connectors(home: str) -> DoctorCheck {
+    let dir_path = path.join(home, "connectors")
+    if !fs.is_dir(dir_path) {
+        return DoctorCheck {
+            name: "connectors",
+            status: "pass",
+            summary: "no connectors directory configured",
+            hint: none,
+        }
+    }
+
+    let entries = match fs.list(dir_path) {
+        ok(xs) => xs
+        err(e) => {
+            return DoctorCheck {
+                name: "connectors",
+                status: "fail",
+                summary: "failed to list {dir_path}: {scrub(e.message())}",
+                hint: some("check permissions on {dir_path}"),
+            }
+        }
+    }
+    entries.sort()
+
+    let mut valid_count = 0
+    let mut op_count = 0
+    let invalid: List[str] = []
+
+    for entry in entries {
+        if !entry.ends_with(".toml") || entry.len() <= 5 {
+            continue
+        }
+        let full_path = path.join(dir_path, entry)
+        if !fs.is_file(full_path) {
+            continue
+        }
+        let stem = entry[0..(entry.len() - 5)]
+        let raw = match fs.read(full_path) {
+            ok(s) => s
+            err(e) => {
+                invalid.push("{entry}: {scrub(e.message())}")
+                continue
+            }
+        }
+        match connectors.parse_connector_toml(stem, raw) {
+            ok(spec) => {
+                valid_count += 1
+                op_count += spec.operations.len()
+            }
+            err(e) => {
+                invalid.push("{entry}: {scrub(e.message())}")
+            }
+        }
+    }
+
+    if !invalid.is_empty() {
+        return DoctorCheck {
+            name: "connectors",
+            status: "fail",
+            summary: "{invalid.len()} invalid connector(s): {invalid.join("; ")}",
+            hint: some("fix or remove invalid connector TOML files in {dir_path}"),
+        }
+    }
+
+    return DoctorCheck {
+        name: "connectors",
+        status: "pass",
+        summary: "{valid_count} connector(s) valid ({op_count} operation(s))",
+        hint: none,
+    }
+}
+
+fn check_bridges(home: str) -> DoctorCheck {
+    let cfg_path = path.join(home, "bridges.toml")
+    let mut has_tg = false
+    let mut has_dc = false
+    let mut route_count = 0
+
+    if fs.is_file(cfg_path) {
+        let raw = match fs.read(cfg_path) {
+            ok(s) => s
+            err(e) => {
+                return DoctorCheck {
+                    name: "bridges",
+                    status: "fail",
+                    summary: "failed to read bridges.toml: {scrub(e.message())}",
+                    hint: some("check permissions on {cfg_path}"),
+                }
+            }
+        }
+        let root = match toml.parse(raw) {
+            ok(v) => v
+            err(_) => {
+                return DoctorCheck {
+                    name: "bridges",
+                    status: "fail",
+                    summary: "invalid TOML syntax in bridges.toml",
+                    hint: some("fix TOML syntax in {cfg_path}"),
+                }
+            }
+        }
+        if let some(tg) = json_util.get_str(root, "telegram_secret") {
+            if !tg.trim().is_empty() {
+                has_tg = true
+            }
+        }
+        if let some(dc) = json_util.get_str(root, "discord_secret") {
+            if !dc.trim().is_empty() {
+                has_dc = true
+            }
+        }
+        if let some(rval) = root.get("routes") {
+            let items = match rval.as_list() {
+                some(xs) => xs
+                none => {
+                    return DoctorCheck {
+                        name: "bridges",
+                        status: "fail",
+                        summary: "bridges.toml 'routes' must be an array of tables",
+                        hint: some("use [[routes]] table arrays in {cfg_path}"),
+                    }
+                }
+            }
+            for item in items {
+                if item.kind() != "map" {
+                    return DoctorCheck {
+                        name: "bridges",
+                        status: "fail",
+                        summary: "bridges.toml [[routes]] entries must be tables",
+                        hint: some("fix [[routes]] entries in {cfg_path}"),
+                    }
+                }
+                let plat = (json_util.get_str(item, "platform") or "").trim()
+                let chan = match json_util.get_str(item, "channel_id") {
+                    some(s) => s.trim()
+                    none => match json_util.get_int(item, "channel_id") {
+                        some(n) => n.to_str()
+                        none    => ""
+                    }
+                }
+                let tref = (json_util.get_str(item, "target_ref") or "").trim()
+                if !plat.is_empty() && !chan.is_empty() && !tref.is_empty() {
+                    route_count += 1
+                }
+            }
+        }
+    }
+
+    if !has_tg {
+        if let some(ev) = os.env("FLORA_TELEGRAM_BRIDGE_SECRET") {
+            if !ev.trim().is_empty() {
+                has_tg = true
+            }
+        }
+    }
+    if !has_dc {
+        if let some(ev) = os.env("FLORA_DISCORD_BRIDGE_SECRET") {
+            if !ev.trim().is_empty() {
+                has_dc = true
+            }
+        }
+    }
+
+    let tg_state = if has_tg { "secret set" } else { "fail-closed to Bearer auth" }
+    let dc_state = if has_dc { "secret set" } else { "fail-closed to Bearer auth" }
+    return DoctorCheck {
+        name: "bridges",
+        status: "pass",
+        summary: "{route_count} route(s); telegram={tg_state}, discord={dc_state}",
+        hint: none,
+    }
+}
+
+fn check_memory_provider(home: str) -> DoctorCheck {
+    let cfg_path = path.join(home, "memory_provider.toml")
+    let mut kind = "local_fts"
+    let mut base_url = ""
+
+    if fs.is_file(cfg_path) {
+        let raw = match fs.read(cfg_path) {
+            ok(s) => s
+            err(e) => {
+                return DoctorCheck {
+                    name: "memory_provider",
+                    status: "fail",
+                    summary: "failed to read memory_provider.toml: {scrub(e.message())}",
+                    hint: some("check permissions on {cfg_path}"),
+                }
+            }
+        }
+        let root = match toml.parse(raw) {
+            ok(v) => v
+            err(_) => {
+                return DoctorCheck {
+                    name: "memory_provider",
+                    status: "fail",
+                    summary: "invalid TOML syntax in memory_provider.toml",
+                    hint: some("fix TOML syntax in {cfg_path}"),
+                }
+            }
+        }
+        if let some(k) = json_util.get_str(root, "kind") {
+            let kt = k.trim().to_lower()
+            if !kt.is_empty() {
+                kind = kt
+            }
+        }
+        if let some(u) = json_util.get_str(root, "base_url") {
+            base_url = u.trim()
+        }
+    }
+
+    if base_url.is_empty() {
+        if let some(env_url) = os.env("FLORA_MEMORY_PROVIDER_URL") {
+            let ut = env_url.trim()
+            if !ut.is_empty() {
+                base_url = ut
+                if kind == "local_fts" {
+                    kind = "http"
+                }
+            }
+        }
+    }
+
+    if kind != "local_fts" && kind != "http" && kind != "composite" {
+        return DoctorCheck {
+            name: "memory_provider",
+            status: "fail",
+            summary: "unsupported memory provider kind '{kind}'",
+            hint: some("use 'local_fts', 'http', or 'composite' in memory_provider.toml"),
+        }
+    }
+
+    if !base_url.is_empty() {
+        return match egress.extract_host_and_scheme(base_url) {
+            ok((host, scheme)) => DoctorCheck {
+                name: "memory_provider",
+                status: "pass",
+                summary: "hybrid FTS5+HTTP (kind={kind}, endpoint={scheme}://{host})",
+                hint: none,
+            }
+            err(e) => DoctorCheck {
+                name: "memory_provider",
+                status: "fail",
+                summary: "invalid memory provider URL '{base_url}': {scrub(e.message())}",
+                hint: some("set a valid http:// or https:// base_url"),
+            }
+        }
+    }
+
+    if kind == "http" || kind == "composite" {
+        return DoctorCheck {
+            name: "memory_provider",
+            status: "fail",
+            summary: "memory provider kind '{kind}' requires 'base_url' or FLORA_MEMORY_PROVIDER_URL",
+            hint: some("configure base_url in memory_provider.toml or switch kind to 'local_fts'"),
+        }
+    }
+
+    return DoctorCheck {
+        name: "memory_provider",
+        status: "pass",
+        summary: "local-only (SQLite FTS5)",
+        hint: none,
+    }
+}
+
+fn check_peers(home: str, ping_peers: bool) -> DoctorCheck {
+    let peers = match federation.load_peers(home) {
+        ok(xs) => xs
+        err(e) => {
+            return DoctorCheck {
+                name: "peers",
+                status: "fail",
+                summary: "failed to parse peers.toml: {scrub(e.message())}",
+                hint: some("fix TOML syntax in {path.join(home, "peers.toml")}"),
+            }
+        }
+    }
+
+    if peers.is_empty() {
+        return DoctorCheck {
+            name: "peers",
+            status: "pass",
+            summary: "no federation peers configured",
+            hint: none,
+        }
+    }
+
+    let enabled_peers: List[federation.PeerRecord] = []
+    for p in peers {
+        if let err(e) = egress.extract_host_and_scheme(p.url) {
+            return DoctorCheck {
+                name: "peers",
+                status: "fail",
+                summary: "peer '{p.name}' has invalid URL '{p.url}': {scrub(e.message())}",
+                hint: some("fix URL for peer '{p.name}' in peers.toml"),
+            }
+        }
+        if p.enabled {
+            enabled_peers.push(p)
+        }
+    }
+
+    if !ping_peers {
+        return DoctorCheck {
+            name: "peers",
+            status: "pass",
+            summary: "{peers.len()} peer(s) configured ({enabled_peers.len()} enabled; pass --ping-peers to probe)",
+            hint: none,
+        }
+    }
+
+    if enabled_peers.is_empty() {
+        return DoctorCheck {
+            name: "peers",
+            status: "pass",
+            summary: "{peers.len()} peer(s) configured (0 enabled)",
+            hint: none,
+        }
+    }
+
+    let mut reachable = 0
+    let unreachable: List[str] = []
+    for p in enabled_peers {
+        let st = federation.probe_peer(p)
+        if st.reachable {
+            reachable += 1
+        } else {
+            let reason = match st.error {
+                some(msg) => scrub_token(msg, p.bearer_token)
+                none      => "unreachable"
+            }
+            unreachable.push("{p.name} ({reason})")
+        }
+    }
+
+    if !unreachable.is_empty() {
+        return DoctorCheck {
+            name: "peers",
+            status: "warn",
+            summary: "{reachable}/{enabled_peers.len()} enabled peer(s) reachable; unreachable: {unreachable.join(", ")}",
+            hint: some(
+                "verify unreachable peer daemons are running and URLs/tokens in peers.toml match",
+            ),
+        }
+    }
+
+    return DoctorCheck {
+        name: "peers",
+        status: "pass",
+        summary: "all {reachable}/{enabled_peers.len()} enabled peer(s) reachable",
+        hint: none,
+    }
+}
+
+fn check_browser_bridge() -> DoctorCheck {
+    let raw = match os.env("FLORA_BROWSER_BRIDGE_URL") {
+        some(v) => v.trim()
+        none    => ""
+    }
+    if raw.is_empty() {
+        return DoctorCheck {
+            name: "browser_bridge",
+            status: "pass",
+            summary: "optional; not configured",
+            hint: none,
+        }
+    }
+    return match egress.extract_host_and_scheme(raw) {
+        ok((host, scheme)) => DoctorCheck {
+            name: "browser_bridge",
+            status: "pass",
+            summary: "configured ({scheme}://{host})",
+            hint: none,
+        }
+        err(e) => DoctorCheck {
+            name: "browser_bridge",
+            status: "fail",
+            summary: "invalid FLORA_BROWSER_BRIDGE_URL '{raw}': {scrub(e.message())}",
+            hint: some("set FLORA_BROWSER_BRIDGE_URL to a valid http:// or https:// URL"),
+        }
+    }
+}
+
+/// Runs deterministic, non-panicking workspace, config, security, and connectivity checks.
+pub fn run_doctor(home: str, ping_peers: bool = false) -> DoctorReport {
+    let checks: List[DoctorCheck] = []
+    let (home_chk, cfg) = check_home_config(home)
+    checks.push(home_chk)
+    checks.push(check_database(home))
+    checks.push(check_providers(cfg))
+    checks.push(check_daemon(home))
+    checks.push(check_egress(home))
+    checks.push(check_connectors(home))
+    checks.push(check_bridges(home))
+    checks.push(check_memory_provider(home))
+    checks.push(check_peers(home, ping_peers))
+    checks.push(check_browser_bridge())
+
+    let mut passed = 0
+    let mut warned = 0
+    let mut failed = 0
+    for chk in checks {
+        match chk.status {
+            "pass" => passed += 1
+            "warn" => warned += 1
+            _      => failed += 1
+        }
+    }
+
+    return DoctorReport {
+        home: home,
+        checks: checks,
+        passed: passed,
+        warned: warned,
+        failed: failed,
+    }
+}
+
+/// Formats a `DoctorReport` as human-readable ANSI/plain diagnostic lines with hints and summary footer.
+pub fn format_doctor_text(report: DoctorReport) -> str {
+    let sb = StrBuilder()
+    sb.push(format.bold("Flora Doctor ({report.home})"))
+    for chk in report.checks {
+        sb.push_char('\n')
+        let badge = match chk.status {
+            "pass" => format.green("[PASS]")
+            "warn" => format.yellow("[WARN]")
+            _      => format.red("[FAIL]")
+        }
+        sb.push("{badge} {chk.name}: {chk.summary}")
+        if let some(h) = chk.hint {
+            sb.push_char('\n')
+            sb.push(format.dim("       hint: {h}"))
+        }
+    }
+    sb.push_char('\n')
+    let summary_txt = "Summary: {report.passed} passed, {report.warned} warned, {report.failed} failed"
+    if report.failed > 0 {
+        sb.push(format.red(summary_txt))
+    } else if report.warned > 0 {
+        sb.push(format.yellow(summary_txt))
+    } else {
+        sb.push(format.green(summary_txt))
+    }
+    return sb.to_str()
+}
+
+/// Formats a `DoctorReport` as deterministic sorted-key JSON via `core.json_util`.
+pub fn format_doctor_json(report: DoctorReport) -> str {
+    let check_vals: List[json.Value] = []
+    for chk in report.checks {
+        let cb = json_util.obj()
+        cb.set_str("name", chk.name)
+        cb.set_str("status", chk.status)
+        cb.set_str("summary", chk.summary)
+        cb.set_str_opt("hint", chk.hint)
+        check_vals.push(cb.build())
+    }
+
+    let b = json_util.obj()
+    b.set_str("home", report.home)
+    b.set_bool("ok", report.failed == 0)
+    b.set_int("passed", report.passed)
+    b.set_int("warned", report.warned)
+    b.set_int("failed", report.failed)
+    b.set_list("checks", check_vals)
+    return b.to_stable_json()
+}

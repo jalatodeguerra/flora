@@ -91,3 +91,6 @@ jobs:
 
       - name: Run Colibri test suite
         run: colibri test
+
+      - name: Run end-to-end local daemon smoke test
+        run: ./scripts/smoke_local.sh

@@ -10,6 +10,7 @@ import core.json_util
 import daemon.runtime
 import providers.registry
 import cli.client
+import cli.doctor
 import cli.format
 import cli.repl
 
@@ -43,6 +44,8 @@ fn known_bool_flags() -> Set[str] {
         "quiet",
         "no-auto-daemon",
         "allow-http",
+        "json",
+        "ping-peers",
     ] {
         s.add(k)
     }
@@ -260,6 +263,7 @@ Workspace & Daemon:
   daemon start [--host H] [--port P] [--token T] [--remote] [--home D]
   daemon stop [--home D]                               Gracefully stop running florad
   daemon status [--home D]                             Check florad health and PID
+  doctor [--json] [--ping-peers] [--home D]            Run workspace, config, and connectivity diagnostics
 
 Authentication & Catalog:
   auth set <provider> <api_key> [--home D]             Store provider API key in config.toml
@@ -405,6 +409,16 @@ Options:
   --file <path.toml>    Path to a declarative connector TOML specification
   --body <json>         Optional request body payload string for POST/PUT/PATCH operations
   --home <dir>          Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn doctor_help_text() -> str {
+    return """Usage:
+  flora doctor [--json] [--ping-peers] [--home <dir>]
+
+Options:
+  --json          Output diagnostic report as deterministic JSON
+  --ping-peers    Actively probe enabled federation peers via /v1/health
+  --home <dir>    Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
 }
 
 fn cmd_init(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
@@ -2778,6 +2792,30 @@ fn cmd_connector(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn cmd_doctor(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.has_help() || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help") {
+        emit(doctor_help_text())
+        return ok(())
+    }
+    validate_options(parsed, ["json", "ping-peers"], [])?
+    if parsed.positionals.len() != 1 {
+        return err(error("usage: flora doctor [--json] [--ping-peers] [--home <dir>]"))
+    }
+    let home = resolve_home(parsed)
+    let ping_peers = parsed.has_flag("ping-peers")
+    let as_json = parsed.has_flag("json")
+    let report = doctor.run_doctor(home, ping_peers)
+    if as_json {
+        emit(doctor.format_doctor_json(report))
+    } else {
+        emit(doctor.format_doctor_text(report))
+    }
+    if report.failed > 0 {
+        return err(error("doctor detected {report.failed} failing check(s)"))
+    }
+    return ok(())
+}
+
 /// Runs the Flora CLI for `argv`, emitting lines via `emit`.
 pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     let parsed = parse_argv(argv)?
@@ -2801,7 +2839,8 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         && cmd != "daemon"
         && cmd != "egress"
         && cmd != "peer"
-        && cmd != "connector" {
+        && cmd != "connector"
+        && cmd != "doctor" {
         emit(top_help_text())
         return ok(())
     }
@@ -2833,6 +2872,7 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "stats"      => cmd_stats(parsed, emit)
         "daemon"     => cmd_daemon(parsed, emit)
         "remote"     => cmd_remote(parsed, emit)
+        "doctor"     => cmd_doctor(parsed, emit)
         _            => err(error("unknown command '{cmd}' (run 'flora --help' for usage)"))
     }
 }

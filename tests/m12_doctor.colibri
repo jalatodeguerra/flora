@@ -1,0 +1,447 @@
+/// Milestone 12 / Wave 6A tests for `flora doctor` diagnostics, config validation,
+/// secret redaction/isolation, `--json`, `--ping-peers`, and CLI help wiring.
+import fs
+import httpd
+import json
+import os
+import path
+import str
+import cli.app
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import orchestrator.federation
+import storage.db
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    mode: str = "local",
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, mode, "0.1.0")
+}
+
+fn find_check(doc: json.Value, name: str) -> json.Value? {
+    if let some(xs) = json_util.get_list(doc, "checks") {
+        for c in xs {
+            if json_util.get_str(c, "name") == some(name) {
+                return some(c)
+            }
+        }
+    }
+    return none
+}
+
+// ============================================================================
+// Test 1: Healthy isolated FLORA_HOME with live daemon, valid configs -> exit 0
+// ============================================================================
+
+test "M12 1: healthy FLORA_HOME with live daemon and valid configs exits 0 with ok=true, failed=0" {
+    let tmp = fs.make_temp_dir("flora_m12_healthy_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_api_tok = os.env("FLORA_API_TOKEN") or ""
+    let prev_browser = os.env("FLORA_BROWSER_BRIDGE_URL") or ""
+    let prev_mem_url = os.env("FLORA_MEMORY_PROVIDER_URL") or ""
+    let prev_eg_env = os.env("FLORA_TEST_M12_EGRESS_KEY") or ""
+    let prev_tg = os.env("FLORA_TELEGRAM_BRIDGE_SECRET") or ""
+    let prev_dc = os.env("FLORA_DISCORD_BRIDGE_SECRET") or ""
+
+    let daemon_tok = "m12_daemon_secret_tok_abc123"
+    let egress_secret = "ghp_m12_healthy_secret_xyz789"
+    let api_secret = "sk-m12-deepseek-secret-987654"
+    let bridge_secret = "m12-tg-bridge-secret-555"
+    let peer_secret = "m12-peer-bearer-secret-444"
+
+    os.set_env("FLORA_API_TOKEN", "")
+    os.set_env("FLORA_BROWSER_BRIDGE_URL", "http://127.0.0.1:9222")
+    os.set_env("FLORA_MEMORY_PROVIDER_URL", "")
+    os.set_env("FLORA_TEST_M12_EGRESS_KEY", egress_secret)
+    os.set_env("FLORA_TELEGRAM_BRIDGE_SECRET", "")
+    os.set_env("FLORA_DISCORD_BRIDGE_SECRET", "")
+    defer {
+        os.set_env("FLORA_API_TOKEN", prev_api_tok)
+        os.set_env("FLORA_BROWSER_BRIDGE_URL", prev_browser)
+        os.set_env("FLORA_MEMORY_PROVIDER_URL", prev_mem_url)
+        os.set_env("FLORA_TEST_M12_EGRESS_KEY", prev_eg_env)
+        os.set_env("FLORA_TELEGRAM_BRIDGE_SECRET", prev_tg)
+        os.set_env("FLORA_DISCORD_BRIDGE_SECRET", prev_dc)
+    }
+
+    let ctx = new_test_context(tmp, daemon_tok, "local")
+    let srv = httpd.listen("127.0.0.1:0").expect("listen daemon")
+    let group = CoGroup()
+    group.go(serve_handler(srv, server.build_handler(ctx)))
+    group.go(server_guard(srv, ctx.bus, 10.0))
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+        group.join_all()
+        let _ = ctx.db.close()
+    }
+
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("port")
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = str.parse_int(port_str).expect("port int")
+    if let some(ds) = cfg.providers.get("deepseek") {
+        cfg.providers["deepseek"] = config.ProviderEntry {
+            id: ds.id,
+            base_url: ds.base_url,
+            wire: ds.wire,
+            api_key_env: ds.api_key_env,
+            api_key: some(api_secret),
+            enabled: true,
+        }
+    }
+    config.save_config(tmp, cfg).expect("save config.toml")
+    fs.write(path.join(tmp, "daemon.token"), "{daemon_tok}\n").expect("write daemon.token")
+
+    // Valid env-backed egress.toml
+    fs
+        .write(
+            path.join(tmp, "egress.toml"),
+            """
+[[credentials]]
+name = "github"
+env_var = "FLORA_TEST_M12_EGRESS_KEY"
+allowed_hosts = ["api.github.com"]
+require_https = true
+""",
+        )
+        .expect("write egress.toml")
+
+    // Valid connectors/demo.toml
+    let conn_dir = path.join(tmp, "connectors")
+    fs.create_dir(conn_dir).expect("create connectors dir")
+    fs
+        .write(
+            path.join(conn_dir, "demo.toml"),
+            """
+name = "Demo API"
+description = "Healthy demo connector"
+base_url = "https://api.example.com"
+auth_surrogate_name = "github"
+allowed_hosts = ["api.example.com"]
+
+[[operations]]
+id = "list_items"
+method = "GET"
+path_template = "/v1/items"
+description = "List items"
+risk_level = "readonly"
+""",
+        )
+        .expect("write demo.toml")
+
+    // Valid bridges.toml
+    fs
+        .write(
+            path.join(tmp, "bridges.toml"),
+            """
+telegram_secret = "{bridge_secret}"
+
+[[routes]]
+platform = "telegram"
+channel_id = "12345"
+target_kind = "room"
+target_ref = "eng/general"
+""",
+        )
+        .expect("write bridges.toml")
+
+    // Valid peers.toml
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "cloud",
+                url: "https://cloud.flora.example:7420",
+                bearer_token: peer_secret,
+                capabilities: ["coding"],
+                enabled: true,
+            },
+        )
+        .expect("upsert peer")
+
+    // Text mode
+    let text_lines: List[str] = []
+    app.run_with_output(["doctor", "--home", tmp], fn(s) { text_lines.push(s) }).expect(
+        "doctor text exits 0",
+    )
+    let text_out = text_lines.join("\n")
+    assert(text_out.contains("home_config"))
+    assert(text_out.contains("database"))
+    assert(text_out.contains("providers"))
+    assert(text_out.contains("daemon"))
+    assert(text_out.contains("egress"))
+    assert(text_out.contains("connectors"))
+    assert(text_out.contains("bridges"))
+    assert(text_out.contains("memory_provider"))
+    assert(text_out.contains("peers"))
+    assert(text_out.contains("browser_bridge"))
+    assert(text_out.contains("0 failed"))
+
+    // JSON mode
+    let json_lines: List[str] = []
+    app
+        .run_with_output(["doctor", "--json", "--home", tmp], fn(s) { json_lines.push(s) })
+        .expect("doctor json exits 0")
+    let json_out = json_lines.join("\n")
+    let doc = json.parse(json_out).expect("valid doctor JSON")
+    assert_eq(json_util.get_bool(doc, "ok"), some(true))
+    assert_eq(json_util.get_int(doc, "failed"), some(0))
+    assert_eq(json_util.get_int(doc, "warned"), some(0))
+    assert_eq(json_util.get_int(doc, "passed"), some(10))
+
+    let conn_chk = find_check(doc, "connectors").expect("connectors check")
+    assert_eq(json_util.get_str(conn_chk, "status"), some("pass"))
+    assert((json_util.get_str(conn_chk, "summary") or "").contains("1 connector(s)"))
+
+    // Ensure NO secrets leak into text or JSON output
+    for secret in [daemon_tok, egress_secret, api_secret, bridge_secret, peer_secret] {
+        assert(!text_out.contains(secret))
+        assert(!json_out.contains(secret))
+    }
+}
+
+// ============================================================================
+// Test 2: Plaintext egress secret & invalid connector TOML fail, exit 1, no leak
+// ============================================================================
+
+test "M12 2: plaintext egress secret and invalid connector trigger fail and exit 1 without leaking secret" {
+    let tmp = fs.make_temp_dir("flora_m12_fail_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = config.FloraConfig.default()
+    config.save_config(tmp, cfg).expect("save config.toml")
+
+    let leak_secret = "sk-leak-12345"
+    fs
+        .write(
+            path.join(tmp, "egress.toml"),
+            """
+[[credentials]]
+name = "openai"
+env_var = "OPENAI_API_KEY"
+secret = "{leak_secret}"
+allowed_hosts = ["api.openai.com"]
+require_https = true
+""",
+        )
+        .expect("write bad egress.toml")
+
+    let conn_dir = path.join(tmp, "connectors")
+    fs.create_dir(conn_dir).expect("create connectors dir")
+    fs
+        .write(
+            path.join(conn_dir, "broken.toml"),
+            """
+name = "Broken Connector"
+base_url = "ftp://not-http.example.com"
+allowed_hosts = ["not-http.example.com"]
+""",
+        )
+        .expect("write broken.toml")
+
+    let text_lines: List[str] = []
+    let text_res = app.run_with_output(["doctor", "--home", tmp], fn(s) { text_lines.push(s) })
+    assert(text_res.is_err())
+    let text_out = text_lines.join("\n")
+    assert(!text_out.contains(leak_secret))
+    assert(text_out.contains("[FAIL]"))
+    assert(text_out.contains("broken.toml"))
+
+    let json_lines: List[str] = []
+    let json_res = app.run_with_output(
+        ["doctor", "--json", "--home", tmp],
+        fn(s) { json_lines.push(s) },
+    )
+    assert(json_res.is_err())
+    let json_out = json_lines.join("\n")
+    assert(!json_out.contains(leak_secret))
+
+    let doc = json.parse(json_out).expect("parse failure JSON")
+    assert_eq(json_util.get_bool(doc, "ok"), some(false))
+    let failed_n = json_util.get_int(doc, "failed") or 0
+    assert(failed_n >= 2)
+
+    let eg_chk = find_check(doc, "egress").expect("egress check")
+    assert_eq(json_util.get_str(eg_chk, "status"), some("fail"))
+    assert((json_util.get_str(eg_chk, "summary") or "").contains("plaintext 'secret'"))
+
+    let conn_chk = find_check(doc, "connectors").expect("connectors check")
+    assert_eq(json_util.get_str(conn_chk, "status"), some("fail"))
+    assert((json_util.get_str(conn_chk, "summary") or "").contains("broken.toml"))
+}
+
+// ============================================================================
+// Test 3: Unset egress env_var warns (exit 0) and --ping-peers probes live/dead peers
+// ============================================================================
+
+test "M12 3: unset egress env_var warns without failing and --ping-peers probes live and unreachable peers safely" {
+    let tmp = fs.make_temp_dir("flora_m12_peers_").expect("temp dir")
+    let peer_home = fs.make_temp_dir("flora_m12_live_peer_").expect("peer temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+        let _ = fs.remove_tree(peer_home)
+    }
+
+    let prev_missing_env = os.env("FLORA_M12_UNSET_SECRET_VAR") or ""
+    os.set_env("FLORA_M12_UNSET_SECRET_VAR", "")
+    defer {
+        os.set_env("FLORA_M12_UNSET_SECRET_VAR", prev_missing_env)
+    }
+
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    config.save_config(tmp, config.FloraConfig.default()).expect("save config")
+
+    fs
+        .write(
+            path.join(tmp, "egress.toml"),
+            """
+[[credentials]]
+name = "optional_service"
+env_var = "FLORA_M12_UNSET_SECRET_VAR"
+allowed_hosts = ["api.optional.example"]
+require_https = true
+""",
+        )
+        .expect("write egress.toml")
+
+    // Start a live peer daemon
+    let live_peer_tok = "m12-live-peer-token-secret-111"
+    let peer_ctx = new_test_context(peer_home, live_peer_tok, "remote")
+    let peer_srv = httpd.listen("127.0.0.1:0").expect("listen live peer")
+    let group = CoGroup()
+    group.go(serve_handler(peer_srv, server.build_handler(peer_ctx)))
+    group.go(server_guard(peer_srv, peer_ctx.bus, 10.0))
+    defer {
+        peer_ctx.bus.close_all()
+        peer_srv.stop(0.0)
+        group.join_all()
+        let _ = peer_ctx.db.close()
+    }
+
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "live-peer",
+                url: "http://{peer_srv.addr()}",
+                bearer_token: live_peer_tok,
+                capabilities: ["coding"],
+                enabled: true,
+            },
+        )
+        .expect("upsert live-peer")
+
+    // Case A: unset env_var -> warn (exit 0), live peer -> pass
+    let out_a: List[str] = []
+    app
+        .run_with_output(
+            ["doctor", "--json", "--ping-peers", "--home", tmp],
+            fn(s) { out_a.push(s) },
+        )
+        .expect("doctor with warn + live peer exits 0")
+    let json_a = out_a.join("\n")
+    assert(!json_a.contains(live_peer_tok))
+    let doc_a = json.parse(json_a).expect("parse json A")
+    assert_eq(json_util.get_bool(doc_a, "ok"), some(true))
+    assert_eq(json_util.get_int(doc_a, "failed"), some(0))
+
+    let eg_a = find_check(doc_a, "egress").expect("egress check A")
+    assert_eq(json_util.get_str(eg_a, "status"), some("warn"))
+    assert((json_util.get_str(eg_a, "summary") or "").contains("FLORA_M12_UNSET_SECRET_VAR"))
+
+    let peers_a = find_check(doc_a, "peers").expect("peers check A")
+    assert_eq(json_util.get_str(peers_a, "status"), some("pass"))
+    assert((json_util.get_str(peers_a, "summary") or "").contains("1/1"))
+
+    // Find a closed ephemeral port for an unreachable peer
+    let temp_closed = httpd.listen("127.0.0.1:0").expect("bind ephemeral port")
+    let closed_addr = temp_closed.addr()
+    temp_closed.stop(0.0)
+
+    let dead_peer_tok = "m12-dead-peer-token-secret-999"
+    let _ = federation
+        .upsert_peer(
+            tmp,
+            federation.PeerRecord {
+                name: "dead-peer",
+                url: "http://{closed_addr}",
+                bearer_token: dead_peer_tok,
+                capabilities: ["gpu"],
+                enabled: true,
+            },
+        )
+        .expect("upsert dead-peer")
+
+    // Case B: live + unreachable peer -> peers status == warn, exit 0, no bearer_token leak
+    let out_b: List[str] = []
+    app
+        .run_with_output(
+            ["doctor", "--json", "--ping-peers", "--home", tmp],
+            fn(s) { out_b.push(s) },
+        )
+        .expect("doctor with unreachable peer exits 0 (warn)")
+    let json_b = out_b.join("\n")
+    assert(!json_b.contains(live_peer_tok))
+    assert(!json_b.contains(dead_peer_tok))
+
+    let doc_b = json.parse(json_b).expect("parse json B")
+    assert_eq(json_util.get_bool(doc_b, "ok"), some(true))
+    assert_eq(json_util.get_int(doc_b, "failed"), some(0))
+    let peers_b = find_check(doc_b, "peers").expect("peers check B")
+    assert_eq(json_util.get_str(peers_b, "status"), some("warn"))
+    let p_sum = json_util.get_str(peers_b, "summary") or ""
+    assert(p_sum.contains("1/2"))
+    assert(p_sum.contains("dead-peer"))
+}
+
+// ============================================================================
+// Test 4: Help text coverage for `flora doctor --help` and `flora --help`
+// ============================================================================
+
+test "M12 4: flora doctor --help and flora --help document doctor, --json, and --ping-peers" {
+    let top_lines: List[str] = []
+    app.run_with_output(["--help"], fn(s) { top_lines.push(s) }).expect("flora --help")
+    let top_txt = top_lines.join("\n")
+    assert(top_txt.contains("doctor"))
+    assert(top_txt.contains("--json"))
+    assert(top_txt.contains("--ping-peers"))
+
+    let doc_lines: List[str] = []
+    app
+        .run_with_output(["doctor", "--help"], fn(s) { doc_lines.push(s) })
+        .expect("flora doctor --help")
+    let doc_txt = doc_lines.join("\n")
+    assert(doc_txt.contains("flora doctor"))
+    assert(doc_txt.contains("--json"))
+    assert(doc_txt.contains("--ping-peers"))
+    assert(doc_txt.contains("--home"))
+}
