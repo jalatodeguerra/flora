@@ -8,6 +8,7 @@ import core.events
 import core.json_util
 import core.memory
 import harness.harness
+import orchestrator.coordinator
 import storage.db
 
 /// Attaches CORS headers suitable for local CLI, Tauri desktop, and web clients.
@@ -78,6 +79,7 @@ pub class DaemonContext {
     pub version: str
     pub gatekeeper: approvals.ApprovalGatekeeper
     pub drafts: drafts.DraftStore
+    pub orchestrator: coordinator.Orchestrator
     pub active_cancels: Map[str, harness.CancelFlag]
 }
 
@@ -102,6 +104,7 @@ impl DaemonContext {
             version: version,
             gatekeeper: approvals.ApprovalGatekeeper.new(home, db, bus),
             drafts: drafts.DraftStore.new(db, bus),
+            orchestrator: coordinator.Orchestrator.new(home, config, db, bus),
             active_cancels: Map[str, harness.CancelFlag](),
         }
     }
@@ -125,6 +128,7 @@ impl DaemonContext {
             bus: self.bus,
             gatekeeper: self.gatekeeper,
             drafts: self.drafts,
+            extra_tool_executor: some(self.orchestrator.build_extra_tool_executor()),
         }
     }
 
@@ -368,6 +372,85 @@ impl DaemonContext {
         b.set_str("status", d.status)
         b.set_str("created_at", d.created_at)
         b.set_str_opt("resolved_at", d.resolved_at)
+        return b.build()
+    }
+
+    /// Serializes a `RoomGroupRecord` to a deterministic `json.Value`.
+    pub fn group_to_json(self, g: db.RoomGroupRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", g.id)
+        b.set_str("name", g.name)
+        b.set_str("description", g.description)
+        b.set_str_opt("repo_path", g.repo_path)
+        b.set_str_opt("blueprint", g.blueprint)
+        b.set_float_opt("budget_usd_limit", g.budget_usd_limit)
+        b.set_int_opt("budget_token_limit", g.budget_token_limit)
+        b.set_str("created_at", g.created_at)
+        return b.build()
+    }
+
+    /// Serializes a `RoomRecord` to a deterministic `json.Value`.
+    pub fn room_to_json(self, r: db.RoomRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", r.id)
+        b.set_str_opt("group_id", r.group_id)
+        b.set_str("name", r.name)
+        b.set_str("purpose", r.purpose)
+        b.set_str_opt("lead_bot_id", r.lead_bot_id)
+        b.set_bool("paused", r.paused)
+        b.set_int("max_hops", r.max_hops)
+        b.set_float_opt("budget_usd_limit", r.budget_usd_limit)
+        b.set_str("created_at", r.created_at)
+        return b.build()
+    }
+
+    /// Serializes a `RoomMemberRecord` to a deterministic `json.Value`.
+    pub fn room_member_to_json(self, m: db.RoomMemberRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("room_id", m.room_id)
+        b.set_str("bot_id", m.bot_id)
+        b.set_str("role", m.role)
+        b.set_str("joined_at", m.joined_at)
+        return b.build()
+    }
+
+    /// Serializes a `TaskRecord` (including `depends_on`) to a deterministic `json.Value`.
+    pub fn task_to_json(self, t: db.TaskRecord, depends_on: List[str]? = none) -> json.Value {
+        let deps = depends_on or (self.db.list_task_dependencies(t.id) or [])
+        let dep_vals: List[json.Value] = []
+        for dep_id in deps {
+            dep_vals.push(json.Value.str(dep_id))
+        }
+
+        let b = json_util.obj()
+        b.set_str("id", t.id)
+        b.set_str("group_id", t.group_id)
+        b.set_str_opt("room_id", t.room_id)
+        b.set_str("title", t.title)
+        b.set_str("description", t.description)
+        b.set_str_opt("assignee_bot_id", t.assignee_bot_id)
+        b.set_str_opt("reviewer_bot_id", t.reviewer_bot_id)
+        b.set_str("status", t.status)
+        b.set_str_opt("git_branch", t.git_branch)
+        b.set_str_opt("worktree_path", t.worktree_path)
+        b.set_str_opt("created_by", t.created_by)
+        b.set_str("created_at", t.created_at)
+        b.set_str("updated_at", t.updated_at)
+        b.set_list("depends_on", dep_vals)
+        return b.build()
+    }
+
+    /// Serializes a `BlackboardDocRecord` to a deterministic `json.Value`.
+    pub fn blackboard_doc_to_json(self, d: db.BlackboardDocRecord) -> json.Value {
+        let b = json_util.obj()
+        b.set_str("id", d.id)
+        b.set_str("group_id", d.group_id)
+        b.set_str("name", d.name)
+        b.set_str("path", d.path)
+        b.set_bool("locked", d.locked)
+        b.set_int("version", d.version)
+        b.set_str_opt("updated_by", d.updated_by)
+        b.set_str("updated_at", d.updated_at)
         return b.build()
     }
 }

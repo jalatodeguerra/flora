@@ -13,6 +13,14 @@ const READONLY_TOOLS = [
     "grep",
     "memory_read",
     "recall_history",
+    "blackboard_read",
+]
+
+const COLLABORATION_TOOLS = [
+    "send_to_room",
+    "blackboard_read",
+    "blackboard_write",
+    "task_update",
 ]
 
 const CODING_TOOLS = [
@@ -58,13 +66,24 @@ const COORDINATOR_EXTRA_TOOLS = [
 pub fn toolset_tool_names(toolset: str) -> List[str] {
     let key = toolset.trim().to_lower()
     if key == "coding" || key == "ops" {
-        return CODING_TOOLS.clone()
+        let out = CODING_TOOLS.clone()
+        for collab in COLLABORATION_TOOLS {
+            out.push(collab)
+        }
+        return out
     }
     if key == "research" {
-        return RESEARCH_TOOLS.clone()
+        let out = RESEARCH_TOOLS.clone()
+        for collab in COLLABORATION_TOOLS {
+            out.push(collab)
+        }
+        return out
     }
     if key == "coordinator" {
         let out = CODING_TOOLS.clone()
+        for collab in COLLABORATION_TOOLS {
+            out.push(collab)
+        }
         for extra in COORDINATOR_EXTRA_TOOLS {
             out.push(extra)
         }
@@ -154,6 +173,233 @@ pub fn to_provider_defs(specs: List[tool.ToolSpec]) -> List[provider.ToolDef] {
     return defs
 }
 
+/// Returns `ToolSpec` definitions for collaboration and coordinator orchestration tools.
+pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
+    let specs = [
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "send_to_room",
+                description: "Send a cross-room handoff message to another room in the workspace (supports @bot-name and @all mentions).",
+                input_schema: tool.object_schema(
+                    {
+                        "target_room": tool.str_prop("Target room ID or room name"),
+                        "content": tool.str_prop(
+                            "Message content to deliver to the target room",
+                        ),
+                        "from_room": tool.str_prop(
+                            "Optional source room ID (defaults to active room)",
+                        ),
+                        "hop_count": tool.int_prop(
+                            "Optional current cross-room hop count (default 0)",
+                        ),
+                    },
+                    ["target_room", "content"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "blackboard_read",
+                description: "Read a shared group Blackboard document by name (e.g. spec.md).",
+                input_schema: tool.object_schema(
+                    {
+                        "doc_name": tool.str_prop("Blackboard document filename"),
+                        "group": tool.str_prop(
+                            "Optional room group ID or name (defaults to active room group)",
+                        ),
+                    },
+                    ["doc_name"],
+                ),
+            },
+            risk_level: "readonly",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "blackboard_write",
+                description: "Write or update an unlocked shared group Blackboard document (rejected if locked).",
+                input_schema: tool.object_schema(
+                    {
+                        "doc_name": tool.str_prop("Blackboard document filename"),
+                        "content": tool.str_prop("Document content to write"),
+                        "group": tool.str_prop(
+                            "Optional room group ID or name (defaults to active room group)",
+                        ),
+                    },
+                    ["doc_name", "content"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "task_update",
+                description: "Update a shared DAG task status, assignee, reviewer, or git metadata; completing a task auto-unlocks and wakes dependent tasks.",
+                input_schema: tool.object_schema(
+                    {
+                        "task_id": tool.str_prop("Task ID to update"),
+                        "status": tool.str_prop(
+                            "Optional new status: backlog, in_progress, in_review, blocked, done",
+                        ),
+                        "assignee_bot_id": tool.str_prop(
+                            "Optional assignee bot ID or name",
+                        ),
+                        "reviewer_bot_id": tool.str_prop(
+                            "Optional reviewer bot ID or name",
+                        ),
+                        "git_branch": tool.str_prop("Optional git branch name"),
+                        "worktree_path": tool.str_prop("Optional git worktree path"),
+                    },
+                    ["task_id"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "manage_bot",
+                description: "Coordinator-only: create, list, inspect, update model, or delete specialist bots.",
+                input_schema: tool.object_schema(
+                    {
+                        "action": tool.str_prop(
+                            "Action: create, list, get, set_model, delete",
+                        ),
+                        "bot_id": tool.str_prop("Bot ID (for get, set_model, delete)"),
+                        "name": tool.str_prop("Bot slug name"),
+                        "display_name": tool.str_prop("Human-readable display name"),
+                        "role": tool.str_prop(
+                            "Bot role: lead, implementer, reviewer, tester, researcher, observer",
+                        ),
+                        "model": tool.str_prop("Model reference or @alias"),
+                        "provider_id": tool.str_prop("Provider ID"),
+                        "toolset": tool.str_prop(
+                            "Toolset: readonly, coding, research, ops",
+                        ),
+                        "approval_policy": tool.str_prop(
+                            "Approval policy: strict, balanced, auto",
+                        ),
+                    },
+                    ["action"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "manage_group",
+                description: "Coordinator-only: create, list, inspect, or delete project room groups with budget limits.",
+                input_schema: tool.object_schema(
+                    {
+                        "action": tool.str_prop("Action: create, list, get, delete"),
+                        "group_id": tool.str_prop("Group ID or name (for get, delete)"),
+                        "name": tool.str_prop("Group slug name"),
+                        "description": tool.str_prop("Project group description"),
+                        "repo_path": tool.str_prop("Optional repository path"),
+                        "blueprint": tool.str_prop("Optional blueprint template name"),
+                        "budget_usd_limit": tool.float_prop(
+                            "Optional USD budget limit for the group",
+                        ),
+                        "budget_token_limit": tool.int_prop(
+                            "Optional token budget limit for the group",
+                        ),
+                    },
+                    ["action"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "manage_room",
+                description: "Coordinator-only: create, list, inspect, manage members, pause, or resume collaboration rooms.",
+                input_schema: tool.object_schema(
+                    {
+                        "action": tool.str_prop(
+                            "Action: create, list, get, add_member, remove_member, pause, resume",
+                        ),
+                        "room_id": tool.str_prop("Room ID or name"),
+                        "group_id": tool.str_prop("Room group ID or name"),
+                        "name": tool.str_prop("Room name"),
+                        "purpose": tool.str_prop("Room purpose description"),
+                        "lead_bot": tool.str_prop("Lead bot ID or name"),
+                        "max_hops": tool.int_prop("Maximum bot-to-bot bounce hops (default 12)"),
+                        "budget_usd_limit": tool.float_prop("Optional room USD budget limit"),
+                        "bot": tool.str_prop(
+                            "Bot ID or name (for add_member, remove_member)",
+                        ),
+                        "role": tool.str_prop("Member role in room (for add_member)"),
+                    },
+                    ["action"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "manage_task",
+                description: "Coordinator-only: create, list, inspect, assign, link dependencies, or update tasks on the shared DAG board.",
+                input_schema: tool.object_schema(
+                    {
+                        "action": tool.str_prop(
+                            "Action: create, list, get, assign, add_dependency, set_status, set_git",
+                        ),
+                        "task_id": tool.str_prop("Task ID"),
+                        "group_id": tool.str_prop("Room group ID or name"),
+                        "room_id": tool.str_prop("Room ID or name"),
+                        "title": tool.str_prop("Task title"),
+                        "description": tool.str_prop("Task description"),
+                        "assignee": tool.str_prop("Assignee bot ID or name"),
+                        "reviewer": tool.str_prop("Reviewer bot ID or name"),
+                        "status": tool.str_prop(
+                            "Task status: backlog, in_progress, in_review, blocked, done",
+                        ),
+                        "depends_on_id": tool.str_prop(
+                            "Prerequisite task ID (for add_dependency)",
+                        ),
+                        "git_branch": tool.str_prop("Git branch name (for set_git)"),
+                        "worktree_path": tool.str_prop(
+                            "Git worktree path (for set_git)",
+                        ),
+                    },
+                    ["action"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "post_to_room",
+                description: "Coordinator-only: post a message or directive into any room and trigger targeted wakeups.",
+                input_schema: tool.object_schema(
+                    {
+                        "room": tool.str_prop("Target room ID or name"),
+                        "content": tool.str_prop("Message content to post"),
+                        "group_id": tool.str_prop(
+                            "Optional group ID or name to disambiguate room name",
+                        ),
+                    },
+                    ["room", "content"],
+                ),
+            },
+            risk_level: "write",
+        },
+        tool.ToolSpec {
+            def: provider.ToolDef {
+                name: "summarize_group",
+                description: "Coordinator-only: summarize a project group's rooms, tasks, blackboard docs, and budget spend.",
+                input_schema: tool.object_schema(
+                    {
+                        "group": tool.str_prop("Room group ID or name"),
+                    },
+                    ["group"],
+                ),
+            },
+            risk_level: "readonly",
+        },
+    ]
+    return sort_tool_specs(specs)
+}
+
 /// Returns all built-in tool specifications sorted deterministically by name.
 pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
     let all: List[tool.ToolSpec] = []
@@ -165,6 +411,17 @@ pub fn all_builtin_tool_specs() -> List[tool.ToolSpec] {
     }
     for s in memory_tools.memory_tool_specs() {
         all.push(s)
+    }
+    return sort_tool_specs(all)
+}
+
+/// Returns built-in tool specifications, optionally including orchestrator tools.
+pub fn all_tool_specs(include_orchestrator: bool = true) -> List[tool.ToolSpec] {
+    let all = all_builtin_tool_specs()
+    if include_orchestrator {
+        for s in orchestrator_tool_specs() {
+            all.push(s)
+        }
     }
     return sort_tool_specs(all)
 }

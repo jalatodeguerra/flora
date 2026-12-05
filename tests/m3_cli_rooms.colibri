@@ -1,0 +1,1133 @@
+/// Milestone 3 Wave 3B-2 tests for Group, Room, Task, Blackboard CLI commands,
+/// `resolve_room_ref`, Room REPL slash commands, and `/v1/rooms/:id/stream` SSE consumption.
+import fs
+import httpd
+import json
+import os
+import path
+import str
+import core.config
+import core.events
+import core.json_util
+import cli.app
+import cli.client
+import cli.repl
+
+fn server_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn json_resp(status: int, val: json.Value) -> httpd.Response {
+    let r = httpd.text(status, json_util.stable_encode(val))
+    r.header("content-type", "application/json; charset=utf-8")
+    return r
+}
+
+fn parse_req_json(req: httpd.Request) -> json.Value {
+    let raw = req.text() or ""
+    if raw.trim().is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return json.parse(raw) or json.Value.map(Map[str, json.Value]())
+}
+
+// ---- Test 1: Groups, Rooms, Members, Pause/Resume, Send & resolve_room_ref ----
+
+fn run_groups_and_rooms_client(
+    tmp: str,
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    recorded_calls: List[str],
+) {
+    defer srv.stop(0.0)
+
+    // 1. group create
+    let grp_create_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "group",
+                "create",
+                "payments",
+                "--repo",
+                "/tmp/payments",
+                "--desc",
+                "Payments platform",
+                "--budget-usd",
+                "25.5",
+                "--budget-tokens",
+                "500000",
+                "--home",
+                tmp,
+            ],
+            fn(s) { grp_create_out.push(s) },
+        )
+        .expect("group create")
+    assert(grp_create_out.join("\n").contains("Created group 'payments'"))
+
+    // 2. group list
+    let grp_list_out: List[str] = []
+    app
+        .run_with_output(["group", "list", "--home", tmp], fn(s) { grp_list_out.push(s) })
+        .expect("group list")
+    let grp_list_txt = grp_list_out.join("\n")
+    assert(grp_list_txt.contains("payments"))
+    assert(grp_list_txt.contains("/tmp/payments"))
+    assert(grp_list_txt.contains("$25.50"))
+    assert(grp_list_txt.contains("500000"))
+
+    // 3. room create
+    let rm_create_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "room",
+                "create",
+                "payments",
+                "backend",
+                "--lead",
+                "api-dev",
+                "--purpose",
+                "Implement billing API",
+                "--max-hops",
+                "10",
+                "--budget-usd",
+                "12.0",
+                "--home",
+                tmp,
+            ],
+            fn(s) { rm_create_out.push(s) },
+        )
+        .expect("room create")
+    assert(rm_create_out.join("\n").contains("Created room 'payments/#backend'"))
+
+    // 4. room list (filtered by group)
+    let rm_list_out: List[str] = []
+    app
+        .run_with_output(["room", "list", "payments", "--home", tmp], fn(s) { rm_list_out.push(s) })
+        .expect("room list")
+    let rm_list_txt = rm_list_out.join("\n")
+    assert(rm_list_txt.contains("#backend"))
+    assert(rm_list_txt.contains("api-dev"))
+
+    // 5. resolve_room_ref across all formats
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    assert_eq(c.resolve_room_ref("payments/#backend").expect("group/#room"), "room_backend")
+    assert_eq(c.resolve_room_ref("payments/backend").expect("group/room"), "room_backend")
+    assert_eq(c.resolve_room_ref("room_backend").expect("direct id"), "room_backend")
+    assert_eq(c.resolve_room_ref("#frontend").expect("unique #room"), "room_frontend")
+    // #backend exists in both 'payments' and 'legacy', so bare #backend is ambiguous
+    assert(c.resolve_room_ref("#backend").is_err())
+    assert(c.resolve_room_ref("payments/#missing").is_err())
+
+    // Direct get_group check
+    let g_detail = c.get_group("payments").expect("get_group")
+    assert_eq(json_util.get_list(g_detail, "rooms").expect("rooms").len(), 1)
+
+    // 6. room add-member, pause, resume, send via payments/#backend and direct ID
+    let add_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "room",
+                "add-member",
+                "payments/#backend",
+                "reviewer",
+                "--role",
+                "reviewer",
+                "--home",
+                tmp,
+            ],
+            fn(s) { add_out.push(s) },
+        )
+        .expect("room add-member")
+    assert(add_out.join("\n").contains("Added 'reviewer' to room 'payments/#backend'"))
+
+    let pause_out: List[str] = []
+    app
+        .run_with_output(
+            ["room", "pause", "payments/#backend", "--home", tmp],
+            fn(s) { pause_out.push(s) },
+        )
+        .expect("room pause")
+    assert(pause_out.join("\n").contains("Paused room 'payments/#backend'"))
+
+    let resume_out: List[str] = []
+    app
+        .run_with_output(
+            ["room", "resume", "room_backend", "--home", tmp],
+            fn(s) { resume_out.push(s) },
+        )
+        .expect("room resume")
+    assert(resume_out.join("\n").contains("Resumed room 'room_backend'"))
+
+    let send_out: List[str] = []
+    app
+        .run_with_output(
+            ["room", "send", "payments/#backend", "@api-dev", "ship", "v1", "--home", tmp],
+            fn(s) { send_out.push(s) },
+        )
+        .expect("room send")
+    let send_txt = send_out.join("\n")
+    assert(send_txt.contains("Sent message to 'payments/#backend'"))
+    assert(send_txt.contains("wakeups: 1"))
+
+    // Direct remove_room_member check
+    let rem_res = c.remove_room_member("room_backend", "reviewer").expect("remove_room_member")
+    assert_eq(json_util.get_bool(rem_res, "removed"), some(true))
+
+    // 7. group delete
+    let grp_del_out: List[str] = []
+    app
+        .run_with_output(
+            ["group", "delete", "payments", "--home", tmp],
+            fn(s) { grp_del_out.push(s) },
+        )
+        .expect("group delete")
+    assert(grp_del_out.join("\n").contains("Deleted group 'payments'"))
+
+    assert(recorded_calls.contains("POST /v1/groups"))
+    assert(recorded_calls.contains("GET /v1/groups"))
+    assert(recorded_calls.contains("GET /v1/groups/payments"))
+    assert(recorded_calls.contains("DELETE /v1/groups/payments"))
+    assert(recorded_calls.contains("POST /v1/rooms"))
+    assert(recorded_calls.contains("POST /v1/rooms/room_backend/members"))
+    assert(recorded_calls.contains("DELETE /v1/rooms/room_backend/members/reviewer"))
+    assert(recorded_calls.contains("POST /v1/rooms/room_backend/pause:true"))
+    assert(recorded_calls.contains("POST /v1/rooms/room_backend/pause:false"))
+    assert(recorded_calls.contains("POST /v1/rooms/room_backend/messages"))
+}
+
+test "M3 cli: group CRUD, room CRUD/members/pause/resume/send, and resolve_room_ref" {
+    let tmp = fs.make_temp_dir("flora_m3_grp_rm_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "m3-room-token"
+    fs.write(path.join(tmp, "daemon.token"), token).expect("write token")
+
+    let groups_store: List[json.Value] = []
+    let rooms_store: List[json.Value] = [
+        json
+            .parse(
+                r#"{"id":"room_frontend","group_id":"grp_web","group_name":"web","name":"frontend","lead_bot":"ui-dev","paused":false,"max_hops":12}"#,
+            )
+            .expect("frontend json"),
+        json
+            .parse(
+                r#"{"id":"room_legacy_be","group_id":"grp_legacy","group_name":"legacy","name":"backend","lead_bot":"chief","paused":false,"max_hops":12}"#,
+            )
+            .expect("legacy json"),
+    ]
+    let recorded_calls: List[str] = []
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/groups",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            recorded_calls.push("GET /v1/groups")
+            let b = json_util.obj()
+            b.set_list("groups", groups_store)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.post(
+        "/v1/groups",
+        fn(req) {
+            recorded_calls.push("POST /v1/groups")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "name"), some("payments"))
+            assert_eq(json_util.get_str(body, "repo_path"), some("/tmp/payments"))
+            assert_eq(json_util.get_str(body, "description"), some("Payments platform"))
+            assert_eq(json_util.get_float(body, "budget_usd_limit"), some(25.5))
+            assert_eq(json_util.get_int(body, "budget_token_limit"), some(500000))
+
+            let g = json_util.obj()
+            g.set_str("id", "grp_payments")
+            g.set_str("name", "payments")
+            g.set_str("repo_path", "/tmp/payments")
+            g.set_str("description", "Payments platform")
+            g.set_float("budget_usd_limit", 25.5)
+            g.set_int("budget_token_limit", 500000)
+            let gv = g.build()
+            groups_store.push(gv)
+
+            let resp_b = json_util.obj()
+            resp_b.set_val("group", gv)
+            return ok(json_resp(201, resp_b.build()))
+        },
+    )
+    router.get(
+        "/v1/groups/:id",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("GET /v1/groups/{id}")
+            let out = json_util.obj()
+            out.set_val(
+                "group",
+                json.parse(r#"{"id":"grp_payments","name":"payments"}"#).expect("g"),
+            )
+            out.set_list(
+                "rooms",
+                [json.parse(r#"{"id":"room_backend","name":"backend"}"#).expect("r")],
+            )
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.delete(
+        "/v1/groups/:id",
+        fn(req) {
+            let id = req.param("id") or ""
+            recorded_calls.push("DELETE /v1/groups/{id}")
+            return ok(json_resp(200, json.parse(r#"{"deleted":true}"#).expect("del")))
+        },
+    )
+    router.get(
+        "/v1/rooms",
+        fn(req) {
+            let g_filter = req.query_value("group")
+            let filtered: List[json.Value] = []
+            for rm in rooms_store {
+                match g_filter {
+                    some(gf) => {
+                        let gn = json_util.get_str(rm, "group_name") or ""
+                        let gid = json_util.get_str(rm, "group_id") or ""
+                        if gn == gf || gid == gf {
+                            filtered.push(rm)
+                        }
+                    }
+                    none => filtered.push(rm)
+                }
+            }
+            let b = json_util.obj()
+            b.set_list("rooms", filtered)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.post(
+        "/v1/rooms",
+        fn(req) {
+            recorded_calls.push("POST /v1/rooms")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "name"), some("backend"))
+            assert_eq(json_util.get_str(body, "group"), some("payments"))
+            assert_eq(json_util.get_str(body, "lead_bot"), some("api-dev"))
+            assert_eq(json_util.get_str(body, "purpose"), some("Implement billing API"))
+            assert_eq(json_util.get_int(body, "max_hops"), some(10))
+            assert_eq(json_util.get_float(body, "budget_usd_limit"), some(12.0))
+
+            let r = json_util.obj()
+            r.set_str("id", "room_backend")
+            r.set_str("group_id", "grp_payments")
+            r.set_str("group_name", "payments")
+            r.set_str("name", "backend")
+            r.set_str("lead_bot", "api-dev")
+            r.set_bool("paused", false)
+            r.set_int("max_hops", 10)
+            let rv = r.build()
+            rooms_store.push(rv)
+
+            let resp_b = json_util.obj()
+            resp_b.set_val("room", rv)
+            return ok(json_resp(201, resp_b.build()))
+        },
+    )
+    router.post(
+        "/v1/rooms/:id/members",
+        fn(req) {
+            let rid = req.param("id") or ""
+            recorded_calls.push("POST /v1/rooms/{rid}/members")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "bot"), some("reviewer"))
+            assert_eq(json_util.get_str(body, "role"), some("reviewer"))
+            return ok(
+                json_resp(
+                    201,
+                    json
+                        .parse(
+                            r#"{"member":{"room_id":"room_backend","bot_id":"bot_rev","role":"reviewer"}}"#,
+                        )
+                        .expect("member"),
+                ),
+            )
+        },
+    )
+    router.delete(
+        "/v1/rooms/:id/members/:bot_id",
+        fn(req) {
+            let rid = req.param("id") or ""
+            let bid = req.param("bot_id") or ""
+            recorded_calls.push("DELETE /v1/rooms/{rid}/members/{bid}")
+            return ok(json_resp(200, json.parse(r#"{"removed":true}"#).expect("rem")))
+        },
+    )
+    router.post(
+        "/v1/rooms/:id/pause",
+        fn(req) {
+            let rid = req.param("id") or ""
+            let body = parse_req_json(req)
+            let paused = json_util.get_bool(body, "paused") or false
+            recorded_calls.push("POST /v1/rooms/{rid}/pause:{paused}")
+            let rb = json_util.obj()
+            rb.set_str("id", rid)
+            rb.set_bool("paused", paused)
+            let out = json_util.obj()
+            out.set_val("room", rb.build())
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.post(
+        "/v1/rooms/:id/messages",
+        fn(req) {
+            let rid = req.param("id") or ""
+            recorded_calls.push("POST /v1/rooms/{rid}/messages")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "content"), some("@api-dev ship v1"))
+            return ok(
+                json_resp(
+                    202,
+                    json
+                        .parse(
+                            r#"{"message":{"id":"msg_1","content":"@api-dev ship v1"},"wakeups":1,"paused_reason":null}"#,
+                        )
+                        .expect("msg"),
+                ),
+            )
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_groups_and_rooms_client(tmp, "http://{srv.addr()}", token, srv, recorded_calls))
+    srv.serve(router.handler()).expect("serve mock")
+    group.cancel()
+}
+
+// ---- Test 2: Tasks (list/create/status/dep + unlocked downstream tasks) & Blackboard ----
+
+fn run_tasks_and_blackboard_client(
+    tmp: str,
+    srv: httpd.Server,
+    recorded_calls: List[str],
+) {
+    defer srv.stop(0.0)
+
+    // 1. task create (resolving --room payments/#backend)
+    let tc_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "task",
+                "create",
+                "payments",
+                "Build Stripe webhook",
+                "--room",
+                "payments/#backend",
+                "--assignee",
+                "api-dev",
+                "--reviewer",
+                "reviewer",
+                "--desc",
+                "Verify HMAC signatures",
+                "--home",
+                tmp,
+            ],
+            fn(s) { tc_out.push(s) },
+        )
+        .expect("task create")
+    assert(tc_out.join("\n").contains("Created task 'Build Stripe webhook' (id=tsk_1"))
+
+    // 2. task list
+    let tl_out: List[str] = []
+    app
+        .run_with_output(
+            ["task", "list", "payments", "--status", "backlog", "--home", tmp],
+            fn(s) { tl_out.push(s) },
+        )
+        .expect("task list")
+    let tl_txt = tl_out.join("\n")
+    assert(tl_txt.contains("tsk_1"))
+    assert(tl_txt.contains("Build Stripe webhook"))
+    assert(tl_txt.contains("tsk_2"))
+
+    // 3. task dep
+    let td_out: List[str] = []
+    app
+        .run_with_output(["task", "dep", "tsk_2", "tsk_1", "--home", tmp], fn(s) { td_out.push(s) })
+        .expect("task dep")
+    assert(td_out.join("\n").contains("tsk_2 depends on tsk_1"))
+
+    // 4. task status -> done (displays unlocked downstream tasks!)
+    let ts_out: List[str] = []
+    app
+        .run_with_output(
+            ["task", "status", "tsk_1", "done", "--home", tmp],
+            fn(s) { ts_out.push(s) },
+        )
+        .expect("task status")
+    let ts_txt = ts_out.join("\n")
+    assert(ts_txt.contains("Updated task 'tsk_1' -> done"))
+    assert(ts_txt.contains("Unlocked 1 downstream task(s)"))
+    assert(ts_txt.contains("tsk_2: Deploy webhook worker (backlog)"))
+
+    // 5. blackboard write / read / list / lock / unlock
+    let bb_write_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "blackboard",
+                "write",
+                "payments",
+                "API_CONTRACT.md",
+                "# v1",
+                "POST /charge",
+                "--home",
+                tmp,
+            ],
+            fn(s) { bb_write_out.push(s) },
+        )
+        .expect("blackboard write")
+    assert(bb_write_out.join("\n").contains("Updated blackboard 'payments/API_CONTRACT.md' (v2)"))
+
+    let bb_read_out: List[str] = []
+    app
+        .run_with_output(
+            ["blackboard", "read", "payments", "API_CONTRACT.md", "--home", tmp],
+            fn(s) { bb_read_out.push(s) },
+        )
+        .expect("blackboard read")
+    let bb_read_txt = bb_read_out.join("\n")
+    assert(bb_read_txt.contains("# API_CONTRACT.md (v2)"))
+    assert(bb_read_txt.contains("# v1 POST /charge"))
+
+    let bb_lock_out: List[str] = []
+    app
+        .run_with_output(
+            ["blackboard", "lock", "payments", "API_CONTRACT.md", "--home", tmp],
+            fn(s) { bb_lock_out.push(s) },
+        )
+        .expect("blackboard lock")
+    assert(bb_lock_out.join("\n").contains("Locked blackboard 'payments/API_CONTRACT.md'"))
+
+    let bb_list_out: List[str] = []
+    app
+        .run_with_output(
+            ["blackboard", "list", "payments", "--home", tmp],
+            fn(s) { bb_list_out.push(s) },
+        )
+        .expect("blackboard list")
+    let bb_list_txt = bb_list_out.join("\n")
+    assert(bb_list_txt.contains("API_CONTRACT.md"))
+    assert(bb_list_txt.contains("yes"))
+
+    let bb_unlock_out: List[str] = []
+    app
+        .run_with_output(
+            ["blackboard", "unlock", "payments", "API_CONTRACT.md", "--home", tmp],
+            fn(s) { bb_unlock_out.push(s) },
+        )
+        .expect("blackboard unlock")
+    assert(bb_unlock_out.join("\n").contains("Unlocked blackboard 'payments/API_CONTRACT.md'"))
+
+    assert(recorded_calls.contains("POST /v1/tasks"))
+    assert(recorded_calls.contains("GET /v1/tasks"))
+    assert(recorded_calls.contains("POST /v1/tasks/tsk_2/deps"))
+    assert(recorded_calls.contains("PATCH /v1/tasks/tsk_1"))
+    assert(recorded_calls.contains("PUT /v1/groups/payments/blackboard/API_CONTRACT.md"))
+    assert(recorded_calls.contains("GET /v1/groups/payments/blackboard/API_CONTRACT.md"))
+    assert(recorded_calls.contains("POST /v1/groups/payments/blackboard/API_CONTRACT.md/lock:true"))
+    assert(
+        recorded_calls.contains("POST /v1/groups/payments/blackboard/API_CONTRACT.md/lock:false"),
+    )
+}
+
+test "M3 cli: task list/create/status/dep (unlocked downstream) and blackboard list/read/write/lock/unlock" {
+    let tmp = fs.make_temp_dir("flora_m3_tsk_bb_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "m3-task-bb-token"
+    fs.write(path.join(tmp, "daemon.token"), token).expect("write token")
+
+    let recorded_calls: List[str] = []
+    let mut bb_content = ""
+    let mut bb_locked = false
+    let mut bb_version = 1
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/rooms",
+        fn(_req) {
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"rooms":[{"id":"room_backend","group_id":"grp_payments","group_name":"payments","name":"backend"}]}"#,
+                        )
+                        .expect("rooms"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/tasks",
+        fn(req) {
+            recorded_calls.push("GET /v1/tasks")
+            assert_eq(req.query_value("group"), some("payments"))
+            assert_eq(req.query_value("status"), some("backlog"))
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"tasks":[{"id":"tsk_1","status":"backlog","title":"Build Stripe webhook","assignee_bot_id":"api-dev","reviewer_bot_id":"reviewer","room_id":"room_backend"},{"id":"tsk_2","status":"blocked","title":"Deploy webhook worker","assignee_bot_id":"ops-bot","reviewer_bot_id":"reviewer","room_id":"room_backend"}]}"#,
+                        )
+                        .expect("tasks"),
+                ),
+            )
+        },
+    )
+    router.post(
+        "/v1/tasks",
+        fn(req) {
+            recorded_calls.push("POST /v1/tasks")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "group"), some("payments"))
+            assert_eq(json_util.get_str(body, "title"), some("Build Stripe webhook"))
+            assert_eq(json_util.get_str(body, "room"), some("room_backend"))
+            assert_eq(json_util.get_str(body, "assignee"), some("api-dev"))
+            assert_eq(json_util.get_str(body, "reviewer"), some("reviewer"))
+            assert_eq(json_util.get_str(body, "description"), some("Verify HMAC signatures"))
+            return ok(
+                json_resp(
+                    201,
+                    json
+                        .parse(
+                            r#"{"task":{"id":"tsk_1","title":"Build Stripe webhook","status":"backlog"}}"#,
+                        )
+                        .expect("task"),
+                ),
+            )
+        },
+    )
+    router.post(
+        "/v1/tasks/:id/deps",
+        fn(req) {
+            let tid = req.param("id") or ""
+            recorded_calls.push("POST /v1/tasks/{tid}/deps")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "depends_on"), some("tsk_1"))
+            return ok(
+                json_resp(
+                    201,
+                    json.parse(r#"{"task_id":"tsk_2","depends_on":"tsk_1"}"#).expect("dep"),
+                ),
+            )
+        },
+    )
+    router.patch(
+        "/v1/tasks/:id",
+        fn(req) {
+            let tid = req.param("id") or ""
+            recorded_calls.push("PATCH /v1/tasks/{tid}")
+            let body = parse_req_json(req)
+            assert_eq(json_util.get_str(body, "status"), some("done"))
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"task":{"id":"tsk_1","title":"Build Stripe webhook","status":"done"},"unlocked":[{"id":"tsk_2","title":"Deploy webhook worker","status":"backlog"}]}"#,
+                        )
+                        .expect("patched"),
+                ),
+            )
+        },
+    )
+    router.put(
+        "/v1/groups/:id/blackboard/:doc",
+        fn(req) {
+            let grp = req.param("id") or ""
+            let doc = req.param("doc") or ""
+            recorded_calls.push("PUT /v1/groups/{grp}/blackboard/{doc}")
+            let body = parse_req_json(req)
+            bb_content = json_util.get_str(body, "content") or ""
+            bb_version += 1
+            let d = json_util.obj()
+            d.set_str("name", doc)
+            d.set_bool("locked", bb_locked)
+            d.set_int("version", bb_version)
+            let out = json_util.obj()
+            out.set_val("doc", d.build())
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.get(
+        "/v1/groups/:id/blackboard/:doc",
+        fn(req) {
+            let grp = req.param("id") or ""
+            let doc = req.param("doc") or ""
+            recorded_calls.push("GET /v1/groups/{grp}/blackboard/{doc}")
+            let out = json_util.obj()
+            out.set_str("name", doc)
+            out.set_str("content", bb_content)
+            out.set_bool("locked", bb_locked)
+            out.set_int("version", bb_version)
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.post(
+        "/v1/groups/:id/blackboard/:doc/lock",
+        fn(req) {
+            let grp = req.param("id") or ""
+            let doc = req.param("doc") or ""
+            let body = parse_req_json(req)
+            bb_locked = json_util.get_bool(body, "locked") or false
+            recorded_calls.push("POST /v1/groups/{grp}/blackboard/{doc}/lock:{bb_locked}")
+            let d = json_util.obj()
+            d.set_str("name", doc)
+            d.set_bool("locked", bb_locked)
+            d.set_int("version", bb_version)
+            let out = json_util.obj()
+            out.set_val("doc", d.build())
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.get(
+        "/v1/groups/:id/blackboard",
+        fn(_req) {
+            let d = json_util.obj()
+            d.set_str("name", "API_CONTRACT.md")
+            d.set_bool("locked", bb_locked)
+            d.set_int("version", bb_version)
+            d.set_str("updated_by", "user")
+            d.set_str("updated_at", "2026-12-05T20:00:00Z")
+            let out = json_util.obj()
+            out.set_list("docs", [d.build()])
+            return ok(json_resp(200, out.build()))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_tasks_and_blackboard_client(tmp, srv, recorded_calls))
+    srv.serve(router.handler()).expect("serve mock")
+    group.cancel()
+}
+
+// ---- Test 3: Room REPL slash commands & stream_room / spawn_room_stream SSE ----
+
+fn run_room_repl_and_sse_client(
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    recorded_calls: List[str],
+) {
+    defer srv.stop(0.0)
+
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+
+    // 1. Verify stream_room consumes all multi-bot room SSE event types (both raw & EventBus envelopes)
+    let seen_events: List[str] = []
+    let seen_deltas = StrBuilder()
+    let mut saw_ping_pong = false
+    let mut saw_budget = false
+    let mut saw_hop = false
+
+    c
+        .stream_room(
+            "room_1",
+            fn(ev_name, data) {
+                seen_events.push(ev_name)
+                if ev_name == "text_delta" {
+                    seen_deltas.push(json_util.get_str(data, "text") or "")
+                } else if ev_name == "ping_pong_paused" {
+                    saw_ping_pong = (json_util.get_str(data, "reason") or "").contains("loop")
+                } else if ev_name == "budget_exceeded" {
+                    saw_budget = (json_util.get_str(data, "reason") or "").contains("budget")
+                } else if ev_name == "hop_budget_exceeded" {
+                    saw_hop = (json_util.get_str(data, "reason") or "").contains("hop")
+                }
+            },
+        )
+        .expect("stream_room")
+
+    assert_eq(
+        seen_events,
+        [
+            "ready",
+            "room_message",
+            "text_delta",
+            "tool_call",
+            "tool_result",
+            "approval_required",
+            "ping_pong_paused",
+            "budget_exceeded",
+            "hop_budget_exceeded",
+            "done",
+        ],
+    )
+    assert_eq(seen_deltas.to_str(), "Implementing endpoint...")
+    assert(saw_ping_pong)
+    assert(saw_budget)
+    assert(saw_hop)
+
+    // 2. Verify spawn_room_stream waits for ready and yields events in a background coroutine
+    let bg_group = CoGroup()
+    let ev_ch = c.spawn_room_stream("room_1", bg_group).expect("spawn_room_stream")
+    let bg_events: List[str] = []
+    for (ev_name, _raw) in ev_ch {
+        bg_events.push(ev_name)
+    }
+    bg_group.cancel()
+    assert(bg_events.contains("ready"))
+    assert(bg_events.contains("room_message"))
+    assert(bg_events.contains("done"))
+
+    // 3. Verify pure handle_room_slash_command across all commands
+    let state = repl.RoomReplState.new("room_1", "payments/#backend", none, false)
+    let outs: List[str] = []
+    let emit = fn(s: str) { outs.push(s) }
+
+    assert(
+        match repl
+            .handle_room_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/help").expect("help"),
+                emit,
+            )
+            .expect("run /help") {
+            Continue => true
+            Exit     => false
+        },
+    )
+    assert(outs.last().expect("help").contains("/blackboard"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/pause").expect("pause"),
+            emit,
+        )
+        .expect("run /pause")
+    assert(state.paused)
+    assert(outs.last().expect("pause").contains("paused"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/resume").expect("resume"),
+            emit,
+        )
+        .expect("run /resume")
+    assert(!state.paused)
+    assert(outs.last().expect("resume").contains("resumed"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/members").expect("members"),
+            emit,
+        )
+        .expect("run /members")
+    let mem_txt = outs.last().expect("members")
+    assert(mem_txt.contains("api-dev"))
+    assert(mem_txt.contains("lead"))
+    assert(mem_txt.contains("reviewer"))
+    assert_eq(state.group_id, some("grp_payments"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/history 5").expect("history"),
+            emit,
+        )
+        .expect("run /history")
+    let hist_txt = outs.last().expect("history")
+    assert(hist_txt.contains("api-dev: Ready to build"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/tasks").expect("tasks"),
+            emit,
+        )
+        .expect("run /tasks")
+    assert(outs.last().expect("tasks").contains("tsk_1"))
+
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/blackboard").expect("blackboard"),
+            emit,
+        )
+        .expect("run /blackboard")
+    assert(outs.last().expect("bb").contains("API_CONTRACT.md"))
+
+    let exit_res = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/exit").expect("exit"),
+            emit,
+        )
+        .expect("run /exit")
+    assert(
+        match exit_res {
+            Exit     => true
+            Continue => false
+        },
+    )
+
+    assert(recorded_calls.contains("POST /v1/rooms/room_1/pause:true"))
+    assert(recorded_calls.contains("POST /v1/rooms/room_1/pause:false"))
+    assert(recorded_calls.contains("GET /v1/rooms/room_1"))
+    assert(recorded_calls.contains("GET /v1/rooms/room_1/messages?limit=5"))
+    assert(recorded_calls.contains("GET /v1/tasks?group=grp_payments"))
+    assert(recorded_calls.contains("GET /v1/groups/grp_payments/blackboard"))
+}
+
+test "M3 cli.repl + cli.client: room slash commands and multi-bot room SSE consumption" {
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    let token = "room-sse-token"
+    let recorded_calls: List[str] = []
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/rooms/:id/stream",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            let rid = req.param("id") or "room_1"
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: ready\ndata: " + r#"{"status":"connected"}"# + "\n\n")?
+                    w.write_str(": keepalive\n\n")?
+                    w.write_str(
+                        events.format_sse(
+                            events.DaemonEvent {
+                                id: 1,
+                                event_type: "room_message",
+                                bot_id: some("bot_api"),
+                                room_id: some(rid),
+                                payload_json: r#"{"sender_type":"bot","sender_bot_id":"api-dev","content":"Starting work"}"#,
+                            },
+                        ),
+                    )?
+                    w.write_str(
+                        "event: text_delta\ndata: " +
+                            r#"{"bot_id":"api-dev","text":"Implementing endpoint..."}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: tool_call\ndata: " +
+                            r#"{"bot_id":"api-dev","name":"write_file","arguments_json":"{\"path\":\"api.colibri\"}"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: tool_result\ndata: " +
+                            r#"{"name":"write_file","output":"ok"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: approval_required\ndata: " +
+                            r#"{"approval_id":"apr_9","tool_name":"shell","summary":"Run deploy"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: ping_pong_paused\ndata: " +
+                            r#"{"reason":"ping-pong loop detected"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: budget_exceeded\ndata: " +
+                            r#"{"reason":"room USD budget exceeded"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: hop_budget_exceeded\ndata: " +
+                            r#"{"reason":"hop budget exceeded"}"# +
+                            "\n\n",
+                    )?
+                    w.write_str(
+                        "event: done\ndata: " +
+                            r#"{"usage":{"input_tokens":40,"cache_read_tokens":60,"cache_write_tokens":0,"output_tokens":15,"estimated_usd":0.0003}}"# +
+                            "\n\n",
+                    )?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    router.post(
+        "/v1/rooms/:id/pause",
+        fn(req) {
+            let rid = req.param("id") or ""
+            let body = parse_req_json(req)
+            let paused = json_util.get_bool(body, "paused") or false
+            recorded_calls.push("POST /v1/rooms/{rid}/pause:{paused}")
+            let rb = json_util.obj()
+            rb.set_str("id", rid)
+            rb.set_bool("paused", paused)
+            let out = json_util.obj()
+            out.set_val("room", rb.build())
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.get(
+        "/v1/rooms/:id",
+        fn(req) {
+            let rid = req.param("id") or ""
+            recorded_calls.push("GET /v1/rooms/{rid}")
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"room":{"id":"room_1","group_id":"grp_payments","name":"backend","paused":false},"members":[{"bot_id":"bot_api","bot_name":"api-dev","role":"lead"},{"bot_id":"bot_rev","bot_name":"reviewer","role":"reviewer"}]}"#,
+                        )
+                        .expect("room info"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/rooms/:id/messages",
+        fn(req) {
+            let rid = req.param("id") or ""
+            let lim = req.query_value("limit") or "50"
+            recorded_calls.push("GET /v1/rooms/{rid}/messages?limit={lim}")
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"messages":[{"id":"m1","sender_type":"bot","sender_name":"api-dev","content":"Ready to build","created_at":"2026-12-05T20:00:00Z"}]}"#,
+                        )
+                        .expect("msgs"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/tasks",
+        fn(req) {
+            let g = req.query_value("group") or ""
+            recorded_calls.push("GET /v1/tasks?group={g}")
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"tasks":[{"id":"tsk_1","status":"in_progress","title":"Build webhook","assignee_bot_id":"api-dev","reviewer_bot_id":"reviewer"}]}"#,
+                        )
+                        .expect("tasks"),
+                ),
+            )
+        },
+    )
+    router.get(
+        "/v1/groups/:id/blackboard",
+        fn(req) {
+            let gid = req.param("id") or ""
+            recorded_calls.push("GET /v1/groups/{gid}/blackboard")
+            return ok(
+                json_resp(
+                    200,
+                    json
+                        .parse(
+                            r#"{"docs":[{"name":"API_CONTRACT.md","version":3,"locked":true,"updated_by":"user","updated_at":"2026-12-05"}]}"#,
+                        )
+                        .expect("bb"),
+                ),
+            )
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen sse mock")
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_room_repl_and_sse_client("http://{srv.addr()}", token, srv, recorded_calls))
+    srv.serve(router.handler()).expect("serve sse mock")
+    group.cancel()
+}
+
+// ---- Test 4: Help text and CLI option validation ----
+
+test "M3 cli.app: --help documents M3 commands and rejects invalid numeric/subcommand args" {
+    let help_out: List[str] = []
+    app.run_with_output(["--help"], fn(s) { help_out.push(s) }).expect("--help")
+    let help_txt = help_out.join("\n")
+    assert(help_txt.contains("group list"))
+    assert(help_txt.contains("room join <room-ref>"))
+    assert(help_txt.contains("task status <id> <status>"))
+    assert(help_txt.contains("blackboard lock <group> <doc>"))
+
+    assert(app.run_with_output(["group", "create", "g1", "--budget-usd", "-5"], fn(_s) {}).is_err())
+    assert(
+        app
+            .run_with_output(["group", "create", "g1", "--budget-tokens", "abc"], fn(_s) {})
+            .is_err(),
+    )
+    assert(
+        app.run_with_output(["room", "create", "g1", "r1", "--max-hops", "0"], fn(_s) {}).is_err(),
+    )
+    assert(app.run_with_output(["room", "unknown"], fn(_s) {}).is_err())
+    assert(app.run_with_output(["task", "unknown"], fn(_s) {}).is_err())
+    assert(app.run_with_output(["blackboard", "unknown"], fn(_s) {}).is_err())
+}

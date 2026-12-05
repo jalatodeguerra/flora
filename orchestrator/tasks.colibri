@@ -1,0 +1,216 @@
+/// Shared DAG Task Board with cycle detection and automatic downstream task unlocking.
+import core.events
+import core.json_util
+import core.types
+import storage.db
+
+/// Manages tasks, directed acyclic dependencies, and unlock notifications on `EventBus`.
+pub class TaskBoard {
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+}
+
+impl TaskBoard {
+    /// Creates a new `TaskBoard`.
+    pub fn new(db: db.FloraDb, bus: events.EventBus) -> TaskBoard {
+        return TaskBoard { db: db, bus: bus }
+    }
+
+    /// Creates a new task on the board and emits `task_created`.
+    pub fn create_task(
+        self,
+        group_id: str,
+        title: str,
+        description: str = "",
+        room_id: str? = none,
+        assignee_bot_id: str? = none,
+        reviewer_bot_id: str? = none,
+        status: str = "backlog",
+        git_branch: str? = none,
+        worktree_path: str? = none,
+        created_by: str? = none,
+    ) -> Result[db.TaskRecord] {
+        let trimmed_title = title.trim()
+        if trimmed_title.is_empty() {
+            return err("task title must not be empty")
+        }
+        let norm_status = status.trim().to_lower()
+        if types.TaskStatus.from_str(norm_status).is_none() {
+            return err("invalid task status: {status}")
+        }
+
+        let stored = self.db.create_task(
+            db.TaskRecord {
+                group_id: group_id,
+                room_id: room_id,
+                title: trimmed_title,
+                description: description,
+                assignee_bot_id: assignee_bot_id,
+                reviewer_bot_id: reviewer_bot_id,
+                status: norm_status,
+                git_branch: git_branch,
+                worktree_path: worktree_path,
+                created_by: created_by,
+            },
+        )?
+
+        let p = json_util.obj()
+        p.set_str("task_id", stored.id)
+        p.set_str("group_id", stored.group_id)
+        p.set_str_opt("room_id", stored.room_id)
+        p.set_str("title", stored.title)
+        p.set_str("status", stored.status)
+        p.set_str_opt("assignee_bot_id", stored.assignee_bot_id)
+        p.set_str_opt("reviewer_bot_id", stored.reviewer_bot_id)
+        let _ = self.bus.publish(
+            "task_created",
+            stored.assignee_bot_id,
+            none,
+            stored.room_id,
+            p.to_stable_json(),
+        )
+        return ok(stored)
+    }
+
+    /// Adds a dependency `task_id -> depends_on_id` after verifying acyclic reachability.
+    pub fn add_dependency(self, task_id: str, depends_on_id: str) -> Result[()] {
+        if self.db.get_task(task_id)?.is_none() {
+            return err("task not found: {task_id}")
+        }
+        if self.db.get_task(depends_on_id)?.is_none() {
+            return err("dependency task not found: {depends_on_id}")
+        }
+        if task_id == depends_on_id {
+            return err("dependency cycle detected: task '{task_id}' cannot depend on itself")
+        }
+
+        // BFS from depends_on_id along existing dependency edges; if task_id is reachable,
+        // adding task_id -> depends_on_id would close a cycle.
+        let visited = Set[str]()
+        let queue: List[str] = [depends_on_id]
+        let mut head = 0
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            if cur == task_id {
+                return err(
+                    "dependency cycle detected: adding {task_id} -> {depends_on_id} creates a cycle",
+                )
+            }
+            if visited.contains(cur) {
+                continue
+            }
+            visited.add(cur)
+            let deps = self.db.list_task_dependencies(cur)?
+            for d in deps {
+                if d == task_id {
+                    return err(
+                        "dependency cycle detected: adding {task_id} -> {depends_on_id} creates a cycle",
+                    )
+                }
+                if !visited.contains(d) {
+                    queue.push(d)
+                }
+            }
+        }
+
+        return self.db.add_task_dependency(task_id, depends_on_id)
+    }
+
+    /// Returns `true` when every prerequisite of `task_id` has status `"done"`.
+    pub fn are_dependencies_satisfied(self, task_id: str) -> Result[bool] {
+        let deps = self.db.list_task_dependencies(task_id)?
+        for dep_id in deps {
+            let dep_task = match self.db.get_task(dep_id)? {
+                some(t) => t
+                none    => return ok(false)
+            }
+            if dep_task.status != "done" {
+                return ok(false)
+            }
+        }
+        return ok(true)
+    }
+
+    /// Updates a task's status, emits `task_updated`, and if `new_status == "done"`,
+    /// inspects downstream dependent tasks and emits `task_unlocked` for newly unblocked ones.
+    pub fn set_status(
+        self,
+        task_id: str,
+        new_status: str,
+        actor: str,
+    ) -> Result[(db.TaskRecord, List[db.TaskRecord])] {
+        let norm_status = new_status.trim().to_lower()
+        if types.TaskStatus.from_str(norm_status).is_none() {
+            return err("invalid task status: {new_status}")
+        }
+
+        let prev = match self.db.get_task(task_id)? {
+            some(t) => t
+            none    => return err("task not found: {task_id}")
+        }
+
+        let _ = self.db.update_task_status(task_id, norm_status)?
+        let updated = match self.db.get_task(task_id)? {
+            some(t) => t
+            none    => return err("task not found after update: {task_id}")
+        }
+
+        let up_p = json_util.obj()
+        up_p.set_str("task_id", updated.id)
+        up_p.set_str("group_id", updated.group_id)
+        up_p.set_str_opt("room_id", updated.room_id)
+        up_p.set_str("old_status", prev.status)
+        up_p.set_str("status", updated.status)
+        up_p.set_str("actor", actor)
+        up_p.set_str_opt("assignee_bot_id", updated.assignee_bot_id)
+        let _ = self.bus.publish(
+            "task_updated",
+            updated.assignee_bot_id,
+            none,
+            updated.room_id,
+            up_p.to_stable_json(),
+        )
+
+        let unlocked: List[db.TaskRecord] = []
+        if norm_status == "done" {
+            let dep_task_ids = self.db.list_dependent_tasks(task_id)?
+            for dep_tid in dep_task_ids {
+                let mut candidate = match self.db.get_task(dep_tid)? {
+                    some(t) => t
+                    none    => continue
+                }
+                if candidate.status != "backlog" && candidate.status != "blocked" {
+                    continue
+                }
+                if !self.are_dependencies_satisfied(dep_tid)? {
+                    continue
+                }
+                if candidate.status == "blocked" {
+                    let _ = self.db.update_task_status(dep_tid, "backlog")?
+                    if let some(refreshed) = self.db.get_task(dep_tid)? {
+                        candidate = refreshed
+                    }
+                }
+                let un_p = json_util.obj()
+                un_p.set_str("task_id", candidate.id)
+                un_p.set_str("unlocked_by", task_id)
+                un_p.set_str("group_id", candidate.group_id)
+                un_p.set_str_opt("room_id", candidate.room_id)
+                un_p.set_str("title", candidate.title)
+                un_p.set_str("status", candidate.status)
+                un_p.set_str_opt("assignee_bot_id", candidate.assignee_bot_id)
+                let _ = self.bus.publish(
+                    "task_unlocked",
+                    candidate.assignee_bot_id,
+                    none,
+                    candidate.room_id,
+                    un_p.to_stable_json(),
+                )
+                unlocked.push(candidate)
+            }
+        }
+
+        return ok((updated, unlocked))
+    }
+}

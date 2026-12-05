@@ -1,0 +1,1211 @@
+/// Main Coordinator orchestration engine and extra_tool_executor bridge for the native loop.
+import json
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import core.redaction
+import orchestrator.blackboard
+import orchestrator.rooms
+import orchestrator.tasks
+import storage.db
+import tools.tool
+
+fn infer_provider_id(model_ref: str) -> str {
+    let trimmed = model_ref.trim()
+    if let some((prefix, _rest)) = trimmed.split_once("/") {
+        if !prefix.is_empty() {
+            return prefix
+        }
+    }
+    return "opencode-go"
+}
+
+fn default_toolset_for_role(role: str) -> str {
+    return match role.trim().to_lower() {
+        "researcher"  => "research"
+        "observer"    => "readonly"
+        "coordinator" => "coordinator"
+        _             => "coding"
+    }
+}
+
+fn bot_to_json(b: db.BotRecord) -> json.Value {
+    let o = json_util.obj()
+    o.set_str("id", b.id)
+    o.set_str("name", b.name)
+    o.set_str("display_name", b.display_name)
+    o.set_str("role", b.role)
+    o.set_bool("is_coordinator", b.is_coordinator)
+    o.set_str("provider_id", b.provider_id)
+    o.set_str("model", b.model)
+    o.set_str("toolset", b.toolset)
+    o.set_str("approval_policy", b.approval_policy)
+    return o.build()
+}
+
+fn group_to_json(g: db.RoomGroupRecord) -> json.Value {
+    let o = json_util.obj()
+    o.set_str("id", g.id)
+    o.set_str("name", g.name)
+    o.set_str("description", g.description)
+    o.set_str_opt("repo_path", g.repo_path)
+    o.set_str_opt("blueprint", g.blueprint)
+    o.set_float_opt("budget_usd_limit", g.budget_usd_limit)
+    o.set_int_opt("budget_token_limit", g.budget_token_limit)
+    o.set_str("created_at", g.created_at)
+    return o.build()
+}
+
+fn room_to_json(r: db.RoomRecord) -> json.Value {
+    let o = json_util.obj()
+    o.set_str("id", r.id)
+    o.set_str_opt("group_id", r.group_id)
+    o.set_str("name", r.name)
+    o.set_str("purpose", r.purpose)
+    o.set_str_opt("lead_bot_id", r.lead_bot_id)
+    o.set_bool("paused", r.paused)
+    o.set_int("max_hops", r.max_hops)
+    o.set_float_opt("budget_usd_limit", r.budget_usd_limit)
+    o.set_str("created_at", r.created_at)
+    return o.build()
+}
+
+fn task_to_json(t: db.TaskRecord) -> json.Value {
+    let o = json_util.obj()
+    o.set_str("id", t.id)
+    o.set_str("group_id", t.group_id)
+    o.set_str_opt("room_id", t.room_id)
+    o.set_str("title", t.title)
+    o.set_str("description", t.description)
+    o.set_str_opt("assignee_bot_id", t.assignee_bot_id)
+    o.set_str_opt("reviewer_bot_id", t.reviewer_bot_id)
+    o.set_str("status", t.status)
+    o.set_str_opt("git_branch", t.git_branch)
+    o.set_str_opt("worktree_path", t.worktree_path)
+    o.set_str_opt("created_by", t.created_by)
+    o.set_str("created_at", t.created_at)
+    o.set_str("updated_at", t.updated_at)
+    return o.build()
+}
+
+fn wakeup_to_json(w: rooms.WakeupAction) -> json.Value {
+    let o = json_util.obj()
+    o.set_str("room_id", w.room_id)
+    o.set_str("bot_id", w.bot_id)
+    o.set_str("trigger_message", w.trigger_message)
+    o.set_int("hop_count", w.hop_count)
+    return o.build()
+}
+
+/// Top-level multi-bot coordinator holding Blackboard, TaskBoard, and RoomRouter.
+pub class Orchestrator {
+    pub home: str
+    pub config: config.FloraConfig
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+    pub blackboard: blackboard.BlackboardManager
+    pub tasks: tasks.TaskBoard
+    pub rooms: rooms.RoomRouter
+}
+
+impl Orchestrator {
+    /// Constructs an `Orchestrator` with fresh Blackboard, TaskBoard, and RoomRouter managers.
+    pub fn new(
+        home: str,
+        config: config.FloraConfig,
+        db: db.FloraDb,
+        bus: events.EventBus,
+        daily_usd_limit: float? = none,
+    ) -> Orchestrator {
+        return Orchestrator {
+            home: home,
+            config: config,
+            db: db,
+            bus: bus,
+            blackboard: blackboard.BlackboardManager.new(home, db, bus),
+            tasks: tasks.TaskBoard.new(db, bus),
+            rooms: rooms.RoomRouter.new(db, bus, daily_usd_limit),
+        }
+    }
+
+    fn require_coordinator(self, bot_id: str) -> Result[db.BotRecord] {
+        let bot = match self.db.get_bot_by_id(bot_id)? {
+            some(b) => b
+            none    => return err("bot not found: {bot_id}")
+        }
+        if !bot.is_coordinator {
+            return err(
+                "permission denied: '{bot.name}' is not a coordinator (is_coordinator=true required)",
+            )
+        }
+        return ok(bot)
+    }
+
+    fn resolve_group(self, ref_str: str) -> Result[db.RoomGroupRecord] {
+        let key = ref_str.trim()
+        if key.is_empty() {
+            return err("group identifier must not be empty")
+        }
+        if let some(g) = self.db.get_room_group(key)? {
+            return ok(g)
+        }
+        if let some(g) = self.db.get_room_group_by_name(key)? {
+            return ok(g)
+        }
+        return err("room group not found: {key}")
+    }
+
+    fn resolve_bot(self, ref_str: str) -> Result[db.BotRecord] {
+        let key = ref_str.trim()
+        if key.is_empty() {
+            return err("bot identifier must not be empty")
+        }
+        if let some(b) = self.db.get_bot_by_id(key)? {
+            return ok(b)
+        }
+        if let some(b) = self.db.get_bot_by_name(key)? {
+            return ok(b)
+        }
+        return err("bot not found: {key}")
+    }
+
+    fn resolve_room(self, ref_str: str, group_id_opt: str?) -> Result[db.RoomRecord] {
+        let trimmed = ref_str.trim()
+        if trimmed.is_empty() {
+            return err("room identifier must not be empty")
+        }
+        if let some(r) = self.db.get_room(trimmed)? {
+            return ok(r)
+        }
+        let clean = if trimmed.starts_with("#") {
+            trimmed[1..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+        if let some(gid) = group_id_opt {
+            if let some(r) = self.db.get_room_by_name(some(gid), clean)? {
+                return ok(r)
+            }
+        }
+        if let some(r) = self.db.get_room_by_name(none, clean)? {
+            return ok(r)
+        }
+        let all_rooms = self.db.list_rooms(none)?
+        let matches: List[db.RoomRecord] = []
+        for r in all_rooms {
+            if r.name == clean {
+                matches.push(r)
+            }
+        }
+        if matches.len() == 1 {
+            return ok(matches[0])
+        }
+        if matches.len() > 1 {
+            return err("ambiguous room name '{clean}'; specify room_id or group_id")
+        }
+        return err("room not found: {trimmed}")
+    }
+
+    fn resolve_group_from_args_or_room(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[str] {
+        let raw_opt = json_util.get_str(args, "group") or json_util.get_str(args, "group_id")
+        if let some(raw) = raw_opt {
+            let t = raw.trim()
+            if !t.is_empty() {
+                let g = self.resolve_group(t)?
+                return ok(g.id)
+            }
+        }
+        if let some(rid) = ctx.room_id {
+            if let some(rm) = self.db.get_room(rid)? {
+                if let some(gid) = rm.group_id {
+                    return ok(gid)
+                }
+            }
+        }
+        return err("group is required when not running inside a grouped room")
+    }
+
+    fn wake_unlocked_tasks(
+        self,
+        completed_task: db.TaskRecord,
+        unlocked: List[db.TaskRecord],
+        actor_bot_id: str,
+    ) -> Result[List[rooms.WakeupAction]] {
+        let all_wakeups: List[rooms.WakeupAction] = []
+        for ut in unlocked {
+            if let some(rid) = ut.room_id {
+                let mut prefix = ""
+                if let some(abid) = ut.assignee_bot_id {
+                    if let some(assignee) = self.db.get_bot_by_id(abid)? {
+                        prefix = "@{assignee.name} "
+                    }
+                }
+                let msg = "{prefix}Task '{ut.title}' ({ut.id}) is unlocked because prerequisite '{completed_task.title}' ({completed_task.id}) is now done."
+                let post_res = self.rooms.post_message(
+                    rid,
+                    "system",
+                    some(actor_bot_id),
+                    none,
+                    msg,
+                    0,
+                    true,
+                )?
+                for w in post_res.wakeups {
+                    all_wakeups.push(w)
+                }
+            }
+        }
+        return ok(all_wakeups)
+    }
+
+    // ---- Collaboration Tools ----
+
+    fn run_send_to_room(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let target_ref = match json_util.get_str(args, "target_room") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'target_room'"))
+        }
+        let content = match json_util.get_str(args, "content") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'content'"))
+        }
+        if content.trim().is_empty() {
+            return ok(tool.err_out("content must not be empty"))
+        }
+
+        let from_ref_opt = json_util.get_str(args, "from_room") or ctx.room_id
+        let from_ref = match from_ref_opt {
+            some(r) => r
+            none => return ok(
+                tool.err_out("send_to_room requires an active room or 'from_room'"),
+            )
+        }
+
+        let from_room = match self.resolve_room(from_ref, none) {
+            ok(r)  => r
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let target_room = match self.resolve_room(target_ref, from_room.group_id) {
+            ok(r)  => r
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let hop_count = json_util.get_int(args, "hop_count") or 0
+
+        let res = match self.rooms.send_to_room(
+            from_room.id,
+            target_room.id,
+            ctx.bot_id,
+            content,
+            hop_count,
+        ) {
+            ok(r)  => r
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+
+        let out = json_util.obj()
+        out.set_str("from_room_id", from_room.id)
+        out.set_str("target_room_id", target_room.id)
+        out.set_str("message_id", res.message.id)
+        out.set_int("wakeup_count", res.wakeups.len())
+        out.set_str_opt("paused_reason", res.paused_reason)
+        let w_vals: List[json.Value] = []
+        for w in res.wakeups {
+            w_vals.push(wakeup_to_json(w))
+        }
+        out.set_list("wakeups", w_vals)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    fn run_blackboard_read(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let doc_name = match json_util.get_str(args, "doc_name")
+            or json_util.get_str(args, "name") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'doc_name'"))
+        }
+        let gid = match self.resolve_group_from_args_or_room(args, ctx) {
+            ok(id) => id
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let content = match self.blackboard.read_doc(gid, doc_name) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let scrubbed = redaction.scrub_text(content).text
+        return ok(tool.ok_out(scrubbed))
+    }
+
+    fn run_blackboard_write(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let doc_name = match json_util.get_str(args, "doc_name")
+            or json_util.get_str(args, "name") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'doc_name'"))
+        }
+        let content = match json_util.get_str(args, "content") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'content'"))
+        }
+        let gid = match self.resolve_group_from_args_or_room(args, ctx) {
+            ok(id) => id
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let rec = match self.blackboard.write_doc(gid, doc_name, content, ctx.bot_name, true) {
+            ok(r)  => r
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let out = json_util.obj()
+        out.set_str("id", rec.id)
+        out.set_str("group_id", rec.group_id)
+        out.set_str("name", rec.name)
+        out.set_str("path", rec.path)
+        out.set_int("version", rec.version)
+        out.set_bool("locked", rec.locked)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    fn run_task_update(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let task_id = match json_util.get_str(args, "task_id") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'task_id'"))
+        }
+        let mut current = match self.db.get_task(task_id)? {
+            some(t) => t
+            none    => return ok(tool.err_out("task not found: {task_id}"))
+        }
+
+        let assignee_arg = json_util.get_str(args, "assignee_bot_id")
+        let reviewer_arg = json_util.get_str(args, "reviewer_bot_id")
+        if assignee_arg.is_some() || reviewer_arg.is_some() {
+            let new_assignee: str? = match assignee_arg {
+                some(a) => match self.resolve_bot(a) {
+                    ok(b)  => some(b.id)
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                none => current.assignee_bot_id
+            }
+            let new_reviewer: str? = match reviewer_arg {
+                some(r) => match self.resolve_bot(r) {
+                    ok(b)  => some(b.id)
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                none => current.reviewer_bot_id
+            }
+            let _ = self.db.assign_task(task_id, new_assignee, new_reviewer)?
+            if let some(refreshed) = self.db.get_task(task_id)? {
+                current = refreshed
+            }
+        }
+
+        let branch_arg = json_util.get_str(args, "git_branch")
+        let wt_arg = json_util.get_str(args, "worktree_path")
+        if branch_arg.is_some() || wt_arg.is_some() {
+            let new_branch = branch_arg or current.git_branch
+            let new_wt = wt_arg or current.worktree_path
+            let _ = self.db.update_task_git(task_id, new_branch, new_wt)?
+            if let some(refreshed) = self.db.get_task(task_id)? {
+                current = refreshed
+            }
+        }
+
+        let mut unlocked: List[db.TaskRecord] = []
+        let mut wakeups: List[rooms.WakeupAction] = []
+        if let some(new_status) = json_util.get_str(args, "status") {
+            let (updated, unl) = match self.tasks.set_status(task_id, new_status, ctx.bot_name) {
+                ok(pair) => pair
+                err(e)   => return ok(tool.err_out(e.message()))
+            }
+            current = updated
+            unlocked = unl
+            wakeups = self.wake_unlocked_tasks(current, unlocked, ctx.bot_id)?
+        }
+
+        let out = json_util.obj()
+        out.set_val("task", task_to_json(current))
+        let unl_vals: List[json.Value] = []
+        for ut in unlocked {
+            unl_vals.push(task_to_json(ut))
+        }
+        out.set_list("unlocked", unl_vals)
+        let w_vals: List[json.Value] = []
+        for w in wakeups {
+            w_vals.push(wakeup_to_json(w))
+        }
+        out.set_list("wakeups", w_vals)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    // ---- Coordinator-Only Tools ----
+
+    fn run_manage_bot(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let action = (json_util.get_str(args, "action") or "").trim().to_lower()
+        return match action {
+            "create" => {
+                let name = match json_util.get_str(args, "name") {
+                    some(n) => n.trim()
+                    none    => return ok(tool.err_out("manage_bot create requires 'name'"))
+                }
+                if name.is_empty() {
+                    return ok(tool.err_out("bot name must not be empty"))
+                }
+                let role = (json_util.get_str(args, "role") or "implementer").trim().to_lower()
+                let display_name = json_util.get_str(args, "display_name") or name
+                let raw_model = json_util.get_str(args, "model")
+                    or (self.config.role_models.get(role) or self.config.default_model)
+                let resolved_model = config.resolve_alias(self.config, raw_model)
+                let provider_id = json_util.get_str(args, "provider_id")
+                    or infer_provider_id(resolved_model)
+                let toolset = json_util.get_str(args, "toolset") or default_toolset_for_role(role)
+                let approval_policy = json_util.get_str(args, "approval_policy") or "balanced"
+
+                let profile_dir = memory.ensure_bot_profile(self.home, name, role, false)?
+                let created = match self.db.create_bot(
+                    db.BotRecord {
+                        name: name,
+                        display_name: display_name,
+                        role: role,
+                        is_coordinator: false,
+                        profile_dir: profile_dir,
+                        provider_id: provider_id,
+                        model: resolved_model,
+                        toolset: toolset,
+                        approval_policy: approval_policy,
+                    },
+                ) {
+                    ok(b)  => b
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let ep = json_util.obj()
+                ep.set_str("name", created.name)
+                ep.set_str("role", created.role)
+                let _ = self.bus.publish(
+                    "bot_created",
+                    some(created.id),
+                    none,
+                    none,
+                    ep.to_stable_json(),
+                )
+                ok(tool.ok_out(json_util.stable_encode(bot_to_json(created))))
+            }
+            "list" => {
+                let bots = self.db.list_bots()?
+                let items: List[json.Value] = []
+                for b in bots {
+                    items.push(bot_to_json(b))
+                }
+                let out = json_util.obj()
+                out.set_list("bots", items)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "get" => {
+                let key = match json_util.get_str(args, "bot_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none    => return ok(tool.err_out("manage_bot get requires 'bot_id' or 'name'"))
+                }
+                let b = match self.resolve_bot(key) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+                ok(tool.ok_out(json_util.stable_encode(bot_to_json(b))))
+            }
+            "set_model" => {
+                let key = match json_util.get_str(args, "bot_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none => return ok(
+                        tool.err_out("manage_bot set_model requires 'bot_id' or 'name'"),
+                    )
+                }
+                let raw_model = match json_util.get_str(args, "model") {
+                    some(m) => m
+                    none    => return ok(tool.err_out("manage_bot set_model requires 'model'"))
+                }
+                let b = match self.resolve_bot(key) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+                let resolved_model = config.resolve_alias(self.config, raw_model)
+                let pid_opt = json_util.get_str(args, "provider_id")
+                let _ = self.db.update_bot_model(b.id, resolved_model, pid_opt)?
+                let updated = self.db.get_bot_by_id(b.id)?.expect("bot exists")
+                ok(tool.ok_out(json_util.stable_encode(bot_to_json(updated))))
+            }
+            "delete" => {
+                let key = match json_util.get_str(args, "bot_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none => return ok(
+                        tool.err_out("manage_bot delete requires 'bot_id' or 'name'"),
+                    )
+                }
+                let b = match self.resolve_bot(key) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+                if b.is_coordinator {
+                    return ok(tool.err_out("cannot delete coordinator bot '{b.name}'"))
+                }
+                let deleted = self.db.delete_bot(b.id)?
+                let out = json_util.obj()
+                out.set_bool("deleted", deleted)
+                out.set_str("bot_id", b.id)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            _ => ok(tool.err_out("unsupported manage_bot action '{action}'"))
+        }
+    }
+
+    fn run_manage_group(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let action = (json_util.get_str(args, "action") or "").trim().to_lower()
+        return match action {
+            "create" => {
+                let name = match json_util.get_str(args, "name") {
+                    some(n) => n.trim()
+                    none    => return ok(tool.err_out("manage_group create requires 'name'"))
+                }
+                if name.is_empty() {
+                    return ok(tool.err_out("group name must not be empty"))
+                }
+                let desc = json_util.get_str(args, "description") or ""
+                let repo_path = json_util.get_str(args, "repo_path")
+                let blueprint = json_util.get_str(args, "blueprint")
+                let usd_lim = json_util.get_float(args, "budget_usd_limit")
+                let tok_lim = json_util.get_int(args, "budget_token_limit")
+                let created = match self.db.create_room_group(
+                    db.RoomGroupRecord {
+                        name: name,
+                        description: desc,
+                        repo_path: repo_path,
+                        blueprint: blueprint,
+                        budget_usd_limit: usd_lim,
+                        budget_token_limit: tok_lim,
+                    },
+                ) {
+                    ok(g)  => g
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                ok(tool.ok_out(json_util.stable_encode(group_to_json(created))))
+            }
+            "list" => {
+                let groups = self.db.list_room_groups()?
+                let items: List[json.Value] = []
+                for g in groups {
+                    items.push(group_to_json(g))
+                }
+                let out = json_util.obj()
+                out.set_list("groups", items)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "get" => {
+                let key = match json_util.get_str(args, "group_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none => return ok(
+                        tool.err_out("manage_group get requires 'group_id' or 'name'"),
+                    )
+                }
+                let g = match self.resolve_group(key) {
+                    ok(gr) => gr
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                ok(tool.ok_out(json_util.stable_encode(group_to_json(g))))
+            }
+            "delete" => {
+                let key = match json_util.get_str(args, "group_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none => return ok(
+                        tool.err_out("manage_group delete requires 'group_id' or 'name'"),
+                    )
+                }
+                let g = match self.resolve_group(key) {
+                    ok(gr) => gr
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let deleted = self.db.delete_room_group(g.id)?
+                let out = json_util.obj()
+                out.set_bool("deleted", deleted)
+                out.set_str("group_id", g.id)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            _ => ok(tool.err_out("unsupported manage_group action '{action}'"))
+        }
+    }
+
+    fn run_manage_room(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let action = (json_util.get_str(args, "action") or "").trim().to_lower()
+        return match action {
+            "create" => {
+                let name = match json_util.get_str(args, "name") {
+                    some(n) => n.trim()
+                    none    => return ok(tool.err_out("manage_room create requires 'name'"))
+                }
+                if name.is_empty() {
+                    return ok(tool.err_out("room name must not be empty"))
+                }
+                let gid_opt: str? = match json_util.get_str(args, "group_id") {
+                    some(gref) => match self.resolve_group(gref) {
+                        ok(g)  => some(g.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let lead_opt: str? = match json_util.get_str(args, "lead_bot") {
+                    some(lref) => match self.resolve_bot(lref) {
+                        ok(b)  => some(b.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let purpose = json_util.get_str(args, "purpose") or ""
+                let max_hops = json_util.get_int(args, "max_hops") or 12
+                let usd_lim = json_util.get_float(args, "budget_usd_limit")
+                let created = self.db.create_room(
+                    db.RoomRecord {
+                        group_id: gid_opt,
+                        name: name,
+                        purpose: purpose,
+                        lead_bot_id: lead_opt,
+                        max_hops: max_hops,
+                        budget_usd_limit: usd_lim,
+                    },
+                )?
+                if let some(lid) = lead_opt {
+                    let _ = self.db.add_room_member(created.id, lid, "lead")?
+                }
+                ok(tool.ok_out(json_util.stable_encode(room_to_json(created))))
+            }
+            "list" => {
+                let gid_opt: str? = match json_util.get_str(args, "group_id") {
+                    some(gref) => match self.resolve_group(gref) {
+                        ok(g)  => some(g.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let rms = self.db.list_rooms(gid_opt)?
+                let items: List[json.Value] = []
+                for r in rms {
+                    items.push(room_to_json(r))
+                }
+                let out = json_util.obj()
+                out.set_list("rooms", items)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "get" => {
+                let rref = match json_util.get_str(args, "room_id")
+                    or json_util.get_str(args, "name") {
+                    some(s) => s
+                    none => return ok(
+                        tool.err_out("manage_room get requires 'room_id' or 'name'"),
+                    )
+                }
+                let gid_opt: str? = match json_util.get_str(args, "group_id") {
+                    some(gref) => match self.resolve_group(gref) {
+                        ok(g)  => some(g.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let r = match self.resolve_room(rref, gid_opt) {
+                    ok(rm) => rm
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let members = self.db.list_room_members(r.id)?
+                let m_vals: List[json.Value] = []
+                for m in members {
+                    let mo = json_util.obj()
+                    mo.set_str("bot_id", m.bot_id)
+                    mo.set_str("role", m.role)
+                    mo.set_str("joined_at", m.joined_at)
+                    m_vals.push(mo.build())
+                }
+                let out = json_util.obj()
+                out.set_val("room", room_to_json(r))
+                out.set_list("members", m_vals)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "add_member" => {
+                let rref = match json_util.get_str(args, "room_id")
+                    or json_util.get_str(args, "name") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_room add_member requires 'room_id'"))
+                }
+                let bref = match json_util.get_str(args, "bot") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_room add_member requires 'bot'"))
+                }
+                let r = match self.resolve_room(rref, json_util.get_str(args, "group_id")) {
+                    ok(rm) => rm
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let b = match self.resolve_bot(bref) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+                let role = json_util.get_str(args, "role") or b.role
+                let rec = self.db.add_room_member(r.id, b.id, role)?
+                let out = json_util.obj()
+                out.set_str("room_id", rec.room_id)
+                out.set_str("bot_id", rec.bot_id)
+                out.set_str("role", rec.role)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "remove_member" => {
+                let rref = match json_util.get_str(args, "room_id")
+                    or json_util.get_str(args, "name") {
+                    some(s) => s
+                    none => return ok(
+                        tool.err_out("manage_room remove_member requires 'room_id'"),
+                    )
+                }
+                let bref = match json_util.get_str(args, "bot") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_room remove_member requires 'bot'"))
+                }
+                let r = match self.resolve_room(rref, json_util.get_str(args, "group_id")) {
+                    ok(rm) => rm
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let b = match self.resolve_bot(bref) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+                let removed = self.db.remove_room_member(r.id, b.id)?
+                let out = json_util.obj()
+                out.set_bool("removed", removed)
+                out.set_str("room_id", r.id)
+                out.set_str("bot_id", b.id)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "pause" | "resume" => {
+                let rref = match json_util.get_str(args, "room_id")
+                    or json_util.get_str(args, "name") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_room {action} requires 'room_id'"))
+                }
+                let r = match self.resolve_room(rref, json_util.get_str(args, "group_id")) {
+                    ok(rm) => rm
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let paused = action == "pause"
+                let _ = self.db.set_room_paused(r.id, paused)?
+                if !paused {
+                    self.rooms.ping_pong.reset_room(r.id)
+                }
+                let out = json_util.obj()
+                out.set_str("room_id", r.id)
+                out.set_bool("paused", paused)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            _ => ok(tool.err_out("unsupported manage_room action '{action}'"))
+        }
+    }
+
+    fn run_manage_task(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let action = (json_util.get_str(args, "action") or "").trim().to_lower()
+        return match action {
+            "create" => {
+                let gref = match json_util.get_str(args, "group_id") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task create requires 'group_id'"))
+                }
+                let g = match self.resolve_group(gref) {
+                    ok(gr) => gr
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let title = match json_util.get_str(args, "title") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task create requires 'title'"))
+                }
+                let room_id_opt: str? = match json_util.get_str(args, "room_id") {
+                    some(rref) => match self.resolve_room(rref, some(g.id)) {
+                        ok(r)  => some(r.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let assignee_opt: str? = match json_util.get_str(args, "assignee") {
+                    some(bref) => match self.resolve_bot(bref) {
+                        ok(b)  => some(b.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let reviewer_opt: str? = match json_util.get_str(args, "reviewer") {
+                    some(bref) => match self.resolve_bot(bref) {
+                        ok(b)  => some(b.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let desc = json_util.get_str(args, "description") or ""
+                let status = json_util.get_str(args, "status") or "backlog"
+                let created = match self.tasks.create_task(
+                    g.id,
+                    title,
+                    desc,
+                    room_id_opt,
+                    assignee_opt,
+                    reviewer_opt,
+                    status,
+                    json_util.get_str(args, "git_branch"),
+                    json_util.get_str(args, "worktree_path"),
+                    some(ctx.bot_name),
+                ) {
+                    ok(t)  => t
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                ok(tool.ok_out(json_util.stable_encode(task_to_json(created))))
+            }
+            "list" => {
+                let gid_opt: str? = match json_util.get_str(args, "group_id") {
+                    some(gref) => match self.resolve_group(gref) {
+                        ok(g)  => some(g.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => none
+                }
+                let st_opt = json_util.get_str(args, "status")
+                let list = self.db.list_tasks(gid_opt, st_opt)?
+                let items: List[json.Value] = []
+                for t in list {
+                    items.push(task_to_json(t))
+                }
+                let out = json_util.obj()
+                out.set_list("tasks", items)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "get" => {
+                let tid = match json_util.get_str(args, "task_id") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task get requires 'task_id'"))
+                }
+                let t = match self.db.get_task(tid)? {
+                    some(tk) => tk
+                    none     => return ok(tool.err_out("task not found: {tid}"))
+                }
+                let deps = self.db.list_task_dependencies(tid)?
+                let dep_vals: List[json.Value] = []
+                for d in deps {
+                    dep_vals.push(json.Value.str(d))
+                }
+                let out = json_util.obj()
+                out.set_val("task", task_to_json(t))
+                out.set_list("depends_on", dep_vals)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "assign" => {
+                let tid = match json_util.get_str(args, "task_id") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task assign requires 'task_id'"))
+                }
+                let cur = match self.db.get_task(tid)? {
+                    some(tk) => tk
+                    none     => return ok(tool.err_out("task not found: {tid}"))
+                }
+                let assignee_opt: str? = match json_util.get_str(args, "assignee") {
+                    some(bref) => match self.resolve_bot(bref) {
+                        ok(b)  => some(b.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => cur.assignee_bot_id
+                }
+                let reviewer_opt: str? = match json_util.get_str(args, "reviewer") {
+                    some(bref) => match self.resolve_bot(bref) {
+                        ok(b)  => some(b.id)
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    none => cur.reviewer_bot_id
+                }
+                let _ = self.db.assign_task(tid, assignee_opt, reviewer_opt)?
+                let updated = self.db.get_task(tid)?.expect("task exists")
+                ok(tool.ok_out(json_util.stable_encode(task_to_json(updated))))
+            }
+            "add_dependency" => {
+                let tid = match json_util.get_str(args, "task_id") {
+                    some(s) => s
+                    none => return ok(
+                        tool.err_out("manage_task add_dependency requires 'task_id'"),
+                    )
+                }
+                let dep_id = match json_util.get_str(args, "depends_on_id") {
+                    some(s) => s
+                    none => return ok(
+                        tool.err_out("manage_task add_dependency requires 'depends_on_id'"),
+                    )
+                }
+                match self.tasks.add_dependency(tid, dep_id) {
+                    ok(_)  => {}
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                let out = json_util.obj()
+                out.set_str("task_id", tid)
+                out.set_str("depends_on_id", dep_id)
+                out.set_bool("added", true)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "set_status" => {
+                let tid = match json_util.get_str(args, "task_id") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task set_status requires 'task_id'"))
+                }
+                let st = match json_util.get_str(args, "status") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task set_status requires 'status'"))
+                }
+                let (updated, unlocked) = match self.tasks.set_status(tid, st, ctx.bot_name) {
+                    ok(pair) => pair
+                    err(e)   => return ok(tool.err_out(e.message()))
+                }
+                let wakeups = self.wake_unlocked_tasks(updated, unlocked, ctx.bot_id)?
+                let out = json_util.obj()
+                out.set_val("task", task_to_json(updated))
+                let unl_vals: List[json.Value] = []
+                for ut in unlocked {
+                    unl_vals.push(task_to_json(ut))
+                }
+                out.set_list("unlocked", unl_vals)
+                let w_vals: List[json.Value] = []
+                for w in wakeups {
+                    w_vals.push(wakeup_to_json(w))
+                }
+                out.set_list("wakeups", w_vals)
+                ok(tool.ok_out(out.to_stable_json()))
+            }
+            "set_git" => {
+                let tid = match json_util.get_str(args, "task_id") {
+                    some(s) => s
+                    none    => return ok(tool.err_out("manage_task set_git requires 'task_id'"))
+                }
+                let cur = match self.db.get_task(tid)? {
+                    some(tk) => tk
+                    none     => return ok(tool.err_out("task not found: {tid}"))
+                }
+                let branch = json_util.get_str(args, "git_branch") or cur.git_branch
+                let wt = json_util.get_str(args, "worktree_path") or cur.worktree_path
+                let _ = self.db.update_task_git(tid, branch, wt)?
+                let updated = self.db.get_task(tid)?.expect("task exists")
+                ok(tool.ok_out(json_util.stable_encode(task_to_json(updated))))
+            }
+            _ => ok(tool.err_out("unsupported manage_task action '{action}'"))
+        }
+    }
+
+    fn run_post_to_room(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let rref = match json_util.get_str(args, "room") or json_util.get_str(args, "room_id") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'room'"))
+        }
+        let content = match json_util.get_str(args, "content") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'content'"))
+        }
+        if content.trim().is_empty() {
+            return ok(tool.err_out("content must not be empty"))
+        }
+        let gid_opt: str? = match json_util.get_str(args, "group_id") {
+            some(gref) => match self.resolve_group(gref) {
+                ok(g)  => some(g.id)
+                err(e) => return ok(tool.err_out(e.message()))
+            }
+            none => none
+        }
+        let room = match self.resolve_room(rref, gid_opt) {
+            ok(rm) => rm
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+
+        let res = self.rooms.post_message(
+            room.id,
+            "coordinator",
+            some(ctx.bot_id),
+            none,
+            content,
+            0,
+            true,
+        )?
+        let out = json_util.obj()
+        out.set_str("room_id", room.id)
+        out.set_str("message_id", res.message.id)
+        out.set_int("wakeup_count", res.wakeups.len())
+        out.set_str_opt("paused_reason", res.paused_reason)
+        let w_vals: List[json.Value] = []
+        for w in res.wakeups {
+            w_vals.push(wakeup_to_json(w))
+        }
+        out.set_list("wakeups", w_vals)
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    fn run_summarize_group(
+        self,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput] {
+        let _coord = match self.require_coordinator(ctx.bot_id) {
+            ok(c)  => c
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        let gref = match json_util.get_str(args, "group") or json_util.get_str(args, "group_id") {
+            some(s) => s
+            none    => return ok(tool.err_out("missing required string argument 'group'"))
+        }
+        let g = match self.resolve_group(gref) {
+            ok(gr) => gr
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+
+        let rms = self.db.list_rooms(some(g.id))?
+        let tsks = self.db.list_tasks(some(g.id), none)?
+        let docs = self.db.list_blackboard_docs(g.id)?
+        let spend = self.db.get_group_spend(g.id)?
+
+        let rm_vals: List[json.Value] = []
+        for r in rms {
+            rm_vals.push(room_to_json(r))
+        }
+
+        let mut backlog_n = 0
+        let mut in_progress_n = 0
+        let mut in_review_n = 0
+        let mut blocked_n = 0
+        let mut done_n = 0
+        let t_vals: List[json.Value] = []
+        for t in tsks {
+            t_vals.push(task_to_json(t))
+            match t.status {
+                "backlog"     => backlog_n += 1
+                "in_progress" => in_progress_n += 1
+                "in_review"   => in_review_n += 1
+                "blocked"     => blocked_n += 1
+                "done"        => done_n += 1
+                _             => {}
+            }
+        }
+
+        let d_vals: List[json.Value] = []
+        for d in docs {
+            let do_b = json_util.obj()
+            do_b.set_str("name", d.name)
+            do_b.set_bool("locked", d.locked)
+            do_b.set_int("version", d.version)
+            do_b.set_str_opt("updated_by", d.updated_by)
+            d_vals.push(do_b.build())
+        }
+
+        let counts = json_util.obj()
+        counts.set_int("backlog", backlog_n)
+        counts.set_int("in_progress", in_progress_n)
+        counts.set_int("in_review", in_review_n)
+        counts.set_int("blocked", blocked_n)
+        counts.set_int("done", done_n)
+        counts.set_int("total", tsks.len())
+
+        let sp_obj = json_util.obj()
+        sp_obj.set_int("total_tokens", spend.total_tokens)
+        sp_obj.set_float("total_usd", spend.total_usd)
+
+        let out = json_util.obj()
+        out.set_val("group", group_to_json(g))
+        out.set_list("rooms", rm_vals)
+        out.set_val("task_counts", counts.build())
+        out.set_list("tasks", t_vals)
+        out.set_list("blackboard_docs", d_vals)
+        out.set_val("spend", sp_obj.build())
+        return ok(tool.ok_out(out.to_stable_json()))
+    }
+
+    /// Executes an orchestrator collaboration or coordinator tool by name,
+    /// returning `none` for tools not handled by the orchestrator (so built-in tools run normally).
+    pub fn execute_tool(
+        self,
+        name: str,
+        args: json.Value,
+        ctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput]? {
+        return match name {
+            "send_to_room"     => some(self.run_send_to_room(args, ctx))
+            "blackboard_read"  => some(self.run_blackboard_read(args, ctx))
+            "blackboard_write" => some(self.run_blackboard_write(args, ctx))
+            "task_update"      => some(self.run_task_update(args, ctx))
+            "manage_bot"       => some(self.run_manage_bot(args, ctx))
+            "manage_group"     => some(self.run_manage_group(args, ctx))
+            "manage_room"      => some(self.run_manage_room(args, ctx))
+            "manage_task"      => some(self.run_manage_task(args, ctx))
+            "post_to_room"     => some(self.run_post_to_room(args, ctx))
+            "summarize_group"  => some(self.run_summarize_group(args, ctx))
+            _                  => none
+        }
+    }
+
+    /// Builds a closure compatible with `harness.LoopContext.extra_tool_executor`.
+    pub fn build_extra_tool_executor(
+        self,
+    ) -> fn(str, json.Value, tool.ToolContext) -> Result[tool.ToolOutput]? {
+        let orch = self
+        return fn(name: str, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOutput]? {
+            return orch.execute_tool(name, args, ctx)
+        }
+    }
+}

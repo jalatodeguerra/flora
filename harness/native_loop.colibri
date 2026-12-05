@@ -584,7 +584,11 @@ pub fn run_native_turn(
     // 2. Load frozen Layer 1 tools and Layer 2 system prompt.
     let rules = approvals.load_policy_rules(ctx.home)?
     let mcp_allowlist = parse_str_list_json(bot.mcp_allowlist_json)
-    let all_specs = toolsets.all_builtin_tool_specs()
+    let all_specs = if ctx.extra_tool_executor.is_some() {
+        toolsets.all_tool_specs(true)
+    } else {
+        toolsets.all_builtin_tool_specs()
+    }
     let allowed_specs = toolsets.filter_tools_for_bot(all_specs, bot.toolset, mcp_allowlist)
     let allowed_map = Map[str, tool.ToolSpec]()
     for s in allowed_specs {
@@ -1031,9 +1035,19 @@ pub fn run_native_turn(
                 rules: rules,
             }
 
-            let out = match toolsets.execute_builtin_tool(tc.name, args_val, tctx) {
-                ok(o)  => o
-                err(e) => tool.err_out("Tool execution error: {e.message()}")
+            let mut extra_res_opt: Result[tool.ToolOutput]? = none
+            if let some(extra_exec) = ctx.extra_tool_executor {
+                extra_res_opt = extra_exec(tc.name, args_val, tctx)
+            }
+            let out = match extra_res_opt {
+                some(res) => match res {
+                    ok(o)  => o
+                    err(e) => tool.err_out("Tool execution error: {e.message()}")
+                }
+                none => match toolsets.execute_builtin_tool(tc.name, args_val, tctx) {
+                    ok(o)  => o
+                    err(e) => tool.err_out("Tool execution error: {e.message()}")
+                }
             }
             let safe_content = redaction.scrub_text(out.content).text
 

@@ -1,0 +1,854 @@
+/// Milestone 3 — Wave 3B-1 end-to-end HTTP + SSE tests for room groups,
+/// locked blackboard, rooms & members, pause/resume, Task DAG, and live
+/// multi-bot + cross-room execution over `florad`.
+import flora_native
+import fs
+import http
+import httpd
+import json
+import path
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import storage.db
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn mock_server_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    cfg: config.FloraConfig,
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+fn make_deepseek_mock_config(mock_addr: str) -> config.FloraConfig {
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{mock_addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-deepseek-key"),
+        enabled: true,
+    }
+    return cfg
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+// ---- Test 1: Groups, Rooms, Members, Pause/Resume, Blackboard Lock, and Task DAG ----
+
+fn client_test1_crud_blackboard_and_dag(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // Auth guard check
+    let unauth = http.request("GET", "{base}/v1/groups", {:}, "").expect("unauth GET /v1/groups")
+    assert_eq(unauth.status, 401)
+
+    // 1. Create & query Room Group
+    let grp_body = json_util.obj()
+    grp_body.set_str("name", "payments")
+    grp_body.set_str("description", "Payments workspace")
+    grp_body.set_float("budget_usd_limit", 25.0)
+    grp_body.set_int("budget_token_limit", 50000)
+    let grp_resp = http
+        .request("POST", "{base}/v1/groups", hdrs, grp_body.to_stable_json())
+        .expect("POST /v1/groups")
+    assert_eq(grp_resp.status, 201)
+    let grp_json = json.parse(grp_resp.body).expect("parse group resp")
+    let grp_obj = grp_json.get("group").expect("group field")
+    let grp_id = json_util.get_str(grp_obj, "id").expect("group id")
+    assert_eq(json_util.get_str(grp_obj, "name"), some("payments"))
+
+    // Duplicate group name rejected with 409
+    let dup_resp = http
+        .request("POST", "{base}/v1/groups", hdrs, grp_body.to_stable_json())
+        .expect("duplicate group")
+    assert_eq(dup_resp.status, 409)
+
+    let list_grp = http.request("GET", "{base}/v1/groups", hdrs, "").expect("GET /v1/groups")
+    assert_eq(list_grp.status, 200)
+    let groups_arr = json_util
+        .get_list(json.parse(list_grp.body).expect("parse groups"), "groups")
+        .expect("groups list")
+    assert_eq(groups_arr.len(), 1)
+
+    // 2. Create bots for rooms & task assignments
+    let b1 = json_util.obj()
+    b1.set_str("name", "api-dev")
+    b1.set_str("role", "implementer")
+    b1.set_str("model", "deepseek/deepseek-chat")
+    let r_b1 = http.request("POST", "{base}/v1/bots", hdrs, b1.to_stable_json()).expect("bot 1")
+    assert_eq(r_b1.status, 201)
+    let api_dev_id = json_util
+        .get_str(json.parse(r_b1.body).expect("parse b1"), "id")
+        .expect("api_dev_id")
+
+    let b2 = json_util.obj()
+    b2.set_str("name", "reviewer")
+    b2.set_str("role", "reviewer")
+    b2.set_str("model", "deepseek/deepseek-chat")
+    let r_b2 = http.request("POST", "{base}/v1/bots", hdrs, b2.to_stable_json()).expect("bot 2")
+    assert_eq(r_b2.status, 201)
+    let reviewer_id = json_util
+        .get_str(json.parse(r_b2.body).expect("parse b2"), "id")
+        .expect("reviewer_id")
+
+    // 3. Create Room, resolve by group:name, manage members, pause/resume
+    let rm_body = json_util.obj()
+    rm_body.set_str("name", "backend")
+    rm_body.set_str("group", "payments")
+    rm_body.set_str("purpose", "Backend API engineering")
+    rm_body.set_str("lead_bot", "api-dev")
+    rm_body.set_int("max_hops", 6)
+    rm_body.set_float("budget_usd_limit", 5.0)
+    let rm_resp = http
+        .request("POST", "{base}/v1/rooms", hdrs, rm_body.to_stable_json())
+        .expect("POST /v1/rooms")
+    assert_eq(rm_resp.status, 201)
+    let rm_obj = json.parse(rm_resp.body).expect("parse rm").get("room").expect("room")
+    let room_id = json_util.get_str(rm_obj, "id").expect("room_id")
+    assert_eq(json_util.get_str(rm_obj, "group_id"), some(grp_id))
+    assert_eq(json_util.get_str(rm_obj, "lead_bot_id"), some(api_dev_id))
+
+    // GET /v1/groups/payments includes backend room
+    let get_grp = http
+        .request("GET", "{base}/v1/groups/payments", hdrs, "")
+        .expect("GET /v1/groups/payments")
+    assert_eq(get_grp.status, 200)
+    let grp_rooms = json_util
+        .get_list(json.parse(get_grp.body).expect("parse get grp"), "rooms")
+        .expect("rooms")
+    assert_eq(grp_rooms.len(), 1)
+
+    // GET /v1/rooms?group=payments
+    let list_rm = http
+        .request("GET", "{base}/v1/rooms?group=payments", hdrs, "")
+        .expect("GET /v1/rooms")
+    assert_eq(list_rm.status, 200)
+    assert_eq(
+        json_util
+            .get_list(json.parse(list_rm.body).expect("parse rms"), "rooms")
+            .expect("rooms")
+            .len(),
+        1,
+    )
+
+    // Add member by bot name, verify GET /v1/rooms/payments:backend, then remove member
+    let add_m = json_util.obj()
+    add_m.set_str("bot", "reviewer")
+    add_m.set_str("role", "reviewer")
+    let add_m_resp = http
+        .request("POST", "{base}/v1/rooms/{room_id}/members", hdrs, add_m.to_stable_json())
+        .expect("POST member")
+    assert_eq(add_m_resp.status, 201)
+
+    let get_rm = http
+        .request("GET", "{base}/v1/rooms/payments:backend", hdrs, "")
+        .expect("GET /v1/rooms/payments:backend")
+    assert_eq(get_rm.status, 200)
+    let members = json_util
+        .get_list(json.parse(get_rm.body).expect("parse get_rm"), "members")
+        .expect("members")
+    assert_eq(members.len(), 2)
+
+    let del_m = http
+        .request("DELETE", "{base}/v1/rooms/{room_id}/members/reviewer", hdrs, "")
+        .expect("DELETE member")
+    assert_eq(del_m.status, 200)
+    assert_eq(
+        json_util.get_bool(json.parse(del_m.body).expect("parse del_m"), "removed"),
+        some(true),
+    )
+
+    // Pause room -> posting does not wake lead -> Resume resets ping-pong detector
+    let pause_b = json_util.obj()
+    pause_b.set_bool("paused", true)
+    let pause_resp = http
+        .request("POST", "{base}/v1/rooms/{room_id}/pause", hdrs, pause_b.to_stable_json())
+        .expect("pause room")
+    assert_eq(pause_resp.status, 200)
+    assert_eq(
+        json_util.get_bool(
+            json.parse(pause_resp.body).expect("parse pause").get("room").expect("r"),
+            "paused",
+        ),
+        some(true),
+    )
+
+    let paused_post = json_util.obj()
+    paused_post.set_str("content", "Hello while paused")
+    let pp_resp = http
+        .request("POST", "{base}/v1/rooms/{room_id}/messages", hdrs, paused_post.to_stable_json())
+        .expect("post while paused")
+    assert_eq(pp_resp.status, 201)
+    let pp_j = json.parse(pp_resp.body).expect("parse pp")
+    assert_eq(json_util.get_int(pp_j, "wakeups"), some(0))
+    assert_eq(json_util.get_str(pp_j, "paused_reason"), some("room is paused"))
+
+    // Seed ping-pong history and confirm resume clears it
+    let _ = ctx.orchestrator.rooms.ping_pong.record_and_check(
+        room_id,
+        api_dev_id,
+        reviewer_id,
+        false,
+        3,
+    )
+    let _ = ctx.orchestrator.rooms.ping_pong.record_and_check(
+        room_id,
+        reviewer_id,
+        api_dev_id,
+        false,
+        3,
+    )
+
+    let resume_b = json_util.obj()
+    resume_b.set_bool("paused", false)
+    let resume_resp = http
+        .request("POST", "{base}/v1/rooms/{room_id}/pause", hdrs, resume_b.to_stable_json())
+        .expect("resume room")
+    assert_eq(resume_resp.status, 200)
+    assert_eq(
+        json_util.get_bool(
+            json.parse(resume_resp.body).expect("parse resume").get("room").expect("r"),
+            "paused",
+        ),
+        some(false),
+    )
+    // After resume, first non-progress bounce must NOT trigger max_bounces=3
+    assert(
+        !ctx.orchestrator.rooms.ping_pong.record_and_check(
+            room_id,
+            api_dev_id,
+            reviewer_id,
+            false,
+            3,
+        ),
+    )
+
+    // 4. Blackboard over HTTP (including locking API_CONTRACT.md)
+    let bb_put = json_util.obj()
+    bb_put.set_str("content", "# API Contract\nGET /v1/invoices?cursor=\n")
+    bb_put.set_str("actor", "alice")
+    let bb_put_resp = http
+        .request(
+            "PUT",
+            "{base}/v1/groups/payments/blackboard/API_CONTRACT.md",
+            hdrs,
+            bb_put.to_stable_json(),
+        )
+        .expect("PUT blackboard")
+    assert_eq(bb_put_resp.status, 200)
+    let bb_doc1 = json.parse(bb_put_resp.body).expect("parse bb_put").get("doc").expect("doc")
+    assert_eq(json_util.get_str(bb_doc1, "name"), some("API_CONTRACT.md"))
+    assert_eq(json_util.get_bool(bb_doc1, "locked"), some(false))
+    assert_eq(json_util.get_int(bb_doc1, "version"), some(1))
+
+    let bb_lock = json_util.obj()
+    bb_lock.set_bool("locked", true)
+    let bb_lock_resp = http
+        .request(
+            "POST",
+            "{base}/v1/groups/payments/blackboard/API_CONTRACT.md/lock",
+            hdrs,
+            bb_lock.to_stable_json(),
+        )
+        .expect("lock blackboard")
+    assert_eq(bb_lock_resp.status, 200)
+    let bb_locked_doc = json.parse(bb_lock_resp.body).expect("parse lock").get("doc").expect("doc")
+    assert_eq(json_util.get_bool(bb_locked_doc, "locked"), some(true))
+
+    // Bot write is blocked while locked
+    let bot_write = ctx.orchestrator.blackboard.write_doc(
+        "payments",
+        "API_CONTRACT.md",
+        "bot overwrite",
+        "api-dev",
+        true,
+    )
+    assert(bot_write.is_err())
+    assert(bot_write.err().expect("err").message().contains("locked"))
+
+    // Human PUT still succeeds when locked and bumps version
+    let bb_put2 = json_util.obj()
+    bb_put2.set_str("content", "# API Contract v2\nGET /v1/invoices?cursor=&limit=\n")
+    bb_put2.set_str("actor", "alice")
+    let bb_put2_resp = http
+        .request(
+            "PUT",
+            "{base}/v1/groups/payments/blackboard/API_CONTRACT.md",
+            hdrs,
+            bb_put2.to_stable_json(),
+        )
+        .expect("PUT locked blackboard as human")
+    assert_eq(bb_put2_resp.status, 200)
+
+    let bb_list = http
+        .request("GET", "{base}/v1/groups/payments/blackboard", hdrs, "")
+        .expect("GET blackboard list")
+    assert_eq(bb_list.status, 200)
+    assert_eq(
+        json_util
+            .get_list(json.parse(bb_list.body).expect("parse bb list"), "docs")
+            .expect("docs")
+            .len(),
+        1,
+    )
+
+    let bb_get = http
+        .request("GET", "{base}/v1/groups/payments/blackboard/API_CONTRACT.md", hdrs, "")
+        .expect("GET blackboard doc")
+    assert_eq(bb_get.status, 200)
+    let bb_get_j = json.parse(bb_get.body).expect("parse bb get")
+    assert_eq(json_util.get_str(bb_get_j, "name"), some("API_CONTRACT.md"))
+    assert_eq(json_util.get_bool(bb_get_j, "locked"), some(true))
+    assert_eq(json_util.get_int(bb_get_j, "version"), some(2))
+    assert((json_util.get_str(bb_get_j, "content") or "").contains("API Contract v2"))
+
+    // 5. Task DAG over HTTP (create, depends_on, cycle 400, auto-unlock + room notice)
+    let t1_b = json_util.obj()
+    t1_b.set_str("group", "payments")
+    t1_b.set_str("title", "Implement invoice cursor API")
+    t1_b.set_str("description", "Add cursor pagination to GET /v1/invoices")
+    t1_b.set_str("room", "backend")
+    t1_b.set_str("assignee", "api-dev")
+    t1_b.set_str("reviewer", "reviewer")
+    let t1_resp = http
+        .request("POST", "{base}/v1/tasks", hdrs, t1_b.to_stable_json())
+        .expect("POST t1")
+    assert_eq(t1_resp.status, 201)
+    let t1_id = json_util
+        .get_str(json.parse(t1_resp.body).expect("parse t1").get("task").expect("t"), "id")
+        .expect("t1_id")
+
+    let t2_b = json_util.obj()
+    t2_b.set_str("group", "payments")
+    t2_b.set_str("title", "Verify invoice API integration")
+    t2_b.set_str("room", "backend")
+    t2_b.set_str("assignee", "reviewer")
+    t2_b.set_str("status", "blocked")
+    let t2_resp = http
+        .request("POST", "{base}/v1/tasks", hdrs, t2_b.to_stable_json())
+        .expect("POST t2")
+    assert_eq(t2_resp.status, 201)
+    let t2_id = json_util
+        .get_str(json.parse(t2_resp.body).expect("parse t2").get("task").expect("t"), "id")
+        .expect("t2_id")
+
+    // Add valid dependency t2 -> t1
+    let dep_ok_b = json_util.obj()
+    dep_ok_b.set_str("depends_on", t1_id)
+    let dep_ok_resp = http
+        .request("POST", "{base}/v1/tasks/{t2_id}/deps", hdrs, dep_ok_b.to_stable_json())
+        .expect("POST dep t2->t1")
+    assert_eq(dep_ok_resp.status, 200)
+    let dep_ok_j = json.parse(dep_ok_resp.body).expect("parse dep ok")
+    assert_eq(json_util.get_str(dep_ok_j, "task_id"), some(t2_id))
+    assert_eq(json_util.get_str(dep_ok_j, "depends_on"), some(t1_id))
+
+    // Reject cycle t1 -> t2 with 400
+    let dep_cyc_b = json_util.obj()
+    dep_cyc_b.set_str("depends_on", t2_id)
+    let dep_cyc_resp = http
+        .request("POST", "{base}/v1/tasks/{t1_id}/deps", hdrs, dep_cyc_b.to_stable_json())
+        .expect("POST cycle t1->t2")
+    assert_eq(dep_cyc_resp.status, 400)
+    assert(dep_cyc_resp.body.contains("cycle"))
+
+    // Verify GET /v1/tasks includes depends_on array
+    let tasks_resp = http
+        .request("GET", "{base}/v1/tasks?group=payments", hdrs, "")
+        .expect("GET tasks")
+    assert_eq(tasks_resp.status, 200)
+    let task_list = json_util
+        .get_list(json.parse(tasks_resp.body).expect("parse tasks"), "tasks")
+        .expect("tasks")
+    assert_eq(task_list.len(), 2)
+    let t2_listed = task_list.filter(fn(t) => json_util.get_str(t, "id") == some(t2_id))[0]
+    let t2_deps = json_util.get_list(t2_listed, "depends_on").expect("depends_on")
+    assert_eq(t2_deps.len(), 1)
+    assert_eq(t2_deps[0].as_str(), some(t1_id))
+
+    // Mark t1 done via PATCH /v1/tasks/:id -> auto-unlocks t2 -> backlog and posts notification to #backend
+    let patch_t1 = json_util.obj()
+    patch_t1.set_str("status", "done")
+    patch_t1.set_bool("dispatch", false)
+    let patch_resp = http
+        .request("PATCH", "{base}/v1/tasks/{t1_id}", hdrs, patch_t1.to_stable_json())
+        .expect("PATCH t1 done")
+    assert_eq(patch_resp.status, 200)
+    let patch_j = json.parse(patch_resp.body).expect("parse patch")
+    assert_eq(
+        json_util.get_str(patch_j.get("task").expect("task"), "status"),
+        some("done"),
+    )
+    let unlocked = json_util.get_list(patch_j, "unlocked").expect("unlocked")
+    assert_eq(unlocked.len(), 1)
+    assert_eq(json_util.get_str(unlocked[0], "id"), some(t2_id))
+    assert_eq(json_util.get_str(unlocked[0], "status"), some("backlog"))
+
+    let msgs_resp = http
+        .request("GET", "{base}/v1/rooms/{room_id}/messages?limit=50", hdrs, "")
+        .expect("GET room messages")
+    assert_eq(msgs_resp.status, 200)
+    let msgs = json_util
+        .get_list(json.parse(msgs_resp.body).expect("parse msgs"), "messages")
+        .expect("messages")
+    assert(
+        msgs.any(
+            fn(m) {
+                let c = json_util.get_str(m, "content") or ""
+                return c.contains("unlocked") && c.contains("@reviewer") && c.contains(t2_id)
+            },
+        ),
+        "expected auto-wake unlock notification in room messages",
+    )
+
+    // Delete group cascades cleanly
+    let del_grp = http
+        .request("DELETE", "{base}/v1/groups/{grp_id}", hdrs, "")
+        .expect("DELETE /v1/groups/:id")
+    assert_eq(del_grp.status, 200)
+    assert_eq(
+        json_util.get_bool(json.parse(del_grp.body).expect("parse del grp"), "deleted"),
+        some(true),
+    )
+
+    let after_del = http
+        .request("GET", "{base}/v1/groups/payments", hdrs, "")
+        .expect("GET deleted group")
+    assert_eq(after_del.status, 404)
+}
+
+test "M3 daemon rooms: HTTP CRUD, pause/resume, blackboard lock, and task DAG cycle/unlock" {
+    let tmp = fs.make_temp_dir("flora_m3_daemon_t1_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let cfg = config.FloraConfig.default()
+    let token = "m3-daemon-t1-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon")
+    let base = "http://{srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(srv, server.build_handler(ctx)))
+    g.go(server_guard(srv, ctx.bus, 10.0))
+    g.go(client_test1_crud_blackboard_and_dag(base, token, ctx, srv))
+    g.join_all()
+}
+
+// ---- Test 2: Live Multi-Bot Room + Cross-Room Execution over HTTP + SSE ----
+
+class MockXRoomState {
+    api_step: int
+    ui_step: int
+}
+
+fn client_test2_live_cross_room_sse(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+    state: MockXRoomState,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // 1. Create @api-dev and @ui-dev bots with distinct SOUL personas
+    let b_api = json_util.obj()
+    b_api.set_str("name", "api-dev")
+    b_api.set_str("role", "implementer")
+    b_api.set_str("model", "deepseek/deepseek-chat")
+    b_api.set_str("approval_policy", "auto")
+    let r_api = http
+        .request("POST", "{base}/v1/bots", hdrs, b_api.to_stable_json())
+        .expect("create api-dev")
+    assert_eq(r_api.status, 201)
+    let api_dev_id = json_util
+        .get_str(json.parse(r_api.body).expect("parse api"), "id")
+        .expect("api_dev_id")
+
+    let b_ui = json_util.obj()
+    b_ui.set_str("name", "ui-dev")
+    b_ui.set_str("role", "implementer")
+    b_ui.set_str("model", "deepseek/deepseek-chat")
+    b_ui.set_str("approval_policy", "auto")
+    let r_ui = http
+        .request("POST", "{base}/v1/bots", hdrs, b_ui.to_stable_json())
+        .expect("create ui-dev")
+    assert_eq(r_ui.status, 201)
+    let ui_dev_id = json_util
+        .get_str(json.parse(r_ui.body).expect("parse ui"), "id")
+        .expect("ui_dev_id")
+
+    let soul_api = json_util.obj()
+    soul_api.set_str("content", "# api-dev\nAPI_DEV_PERSONA\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/bots/api-dev/soul", hdrs, soul_api.to_stable_json())
+            .expect("soul api").status,
+        200,
+    )
+
+    let soul_ui = json_util.obj()
+    soul_ui.set_str("content", "# ui-dev\nUI_DEV_PERSONA\n")
+    assert_eq(
+        http
+            .request("PUT", "{base}/v1/bots/ui-dev/soul", hdrs, soul_ui.to_stable_json())
+            .expect("soul ui").status,
+        200,
+    )
+
+    // 2. Create group `payments` and rooms `#backend` (lead @api-dev) + `#frontend` (lead @ui-dev)
+    let grp_b = json_util.obj()
+    grp_b.set_str("name", "payments")
+    assert_eq(
+        http
+            .request("POST", "{base}/v1/groups", hdrs, grp_b.to_stable_json())
+            .expect("create group").status,
+        201,
+    )
+
+    let be_b = json_util.obj()
+    be_b.set_str("name", "backend")
+    be_b.set_str("group", "payments")
+    be_b.set_str("lead_bot", "api-dev")
+    let be_resp = http
+        .request("POST", "{base}/v1/rooms", hdrs, be_b.to_stable_json())
+        .expect("create backend room")
+    assert_eq(be_resp.status, 201)
+    let be_id = json_util
+        .get_str(json.parse(be_resp.body).expect("parse be").get("room").expect("room"), "id")
+        .expect("be_id")
+
+    let fe_b = json_util.obj()
+    fe_b.set_str("name", "frontend")
+    fe_b.set_str("group", "payments")
+    fe_b.set_str("lead_bot", "ui-dev")
+    let fe_resp = http
+        .request("POST", "{base}/v1/rooms", hdrs, fe_b.to_stable_json())
+        .expect("create frontend room")
+    assert_eq(fe_resp.status, 201)
+    let fe_id = json_util
+        .get_str(json.parse(fe_resp.body).expect("parse fe").get("room").expect("room"), "id")
+        .expect("fe_id")
+
+    // 3. Subscribe to #frontend SSE stream BEFORE posting to #backend
+    let stream = flora_native
+        .http_stream_open(
+            method: "GET",
+            url: "{base}/v1/rooms/{fe_id}/stream",
+            headers: {"authorization": "Bearer {token}"},
+            body: "",
+            timeout_secs: 10.0,
+        )
+        .expect("open #frontend SSE stream")
+    defer stream.close()
+    assert_eq(stream.status(), 200)
+
+    let mut seen_cross_room_sse = false
+    let mut seen_ui_reply_sse = false
+    let mut current_event = ""
+    let mut current_data = ""
+
+    while true {
+        match stream.read_line().expect("read SSE line") {
+            some(line) => {
+                if line.is_empty() {
+                    if !current_event.is_empty() {
+                        if current_event == "ready" {
+                            let rj = json.parse(current_data).expect("parse ready")
+                            assert_eq(json_util.get_str(rj, "status"), some("connected"))
+                            assert_eq(json_util.get_str(rj, "room_id"), some(fe_id))
+
+                            // 4. Human posts to #backend -> triggers @api-dev -> send_to_room(#frontend) -> wakes @ui-dev!
+                            let post_b = json_util.obj()
+                            post_b.set_str(
+                                "content",
+                                "Build invoice pagination and notify #frontend",
+                            )
+                            let post_resp = http
+                                .request(
+                                    "POST",
+                                    "{base}/v1/rooms/{be_id}/messages",
+                                    hdrs,
+                                    post_b.to_stable_json(),
+                                )
+                                .expect("POST #backend message")
+                            assert_eq(post_resp.status, 202)
+                            let pj = json.parse(post_resp.body).expect("parse 202")
+                            assert_eq(json_util.get_int(pj, "wakeups"), some(1))
+                        } else if current_event == "room_message" {
+                            let ev_j = json.parse(current_data).expect("parse room_message")
+                            assert_eq(json_util.get_str(ev_j, "room_id"), some(fe_id))
+                            let payload = ev_j.get("payload").expect("payload")
+                            let stype = json_util.get_str(payload, "sender_type") or ""
+                            let sbot = json_util.get_str(payload, "sender_bot_id")
+                            let content = json_util.get_str(payload, "content") or ""
+                            if stype == "cross_room" && sbot == some(api_dev_id) {
+                                assert_eq(
+                                    json_util.get_str(payload, "from_room_id"),
+                                    some(be_id),
+                                )
+                                assert(content.contains("?cursor= pagination"))
+                                seen_cross_room_sse = true
+                            } else if stype == "bot" && sbot == some(ui_dev_id) {
+                                assert(content.contains("wiring invoice pagination UI"))
+                                seen_ui_reply_sse = true
+                            }
+                            if seen_cross_room_sse && seen_ui_reply_sse {
+                                break
+                            }
+                        }
+                    }
+                    current_event = ""
+                    current_data = ""
+                } else if line.starts_with("event:") {
+                    current_event = line[6..line.len()].trim()
+                } else if line.starts_with("data:") {
+                    current_data = line[5..line.len()].trim()
+                }
+            }
+            none => break
+        }
+    }
+
+    assert(seen_cross_room_sse, "expected live cross_room room_message SSE on #frontend")
+    assert(seen_ui_reply_sse, "expected @ui-dev bot reply room_message SSE on #frontend")
+
+    // Wait briefly for @api-dev's post-tool final reply in #backend to persist
+    let mut waited = 0
+    let mut api_replied = false
+    while waited < 60 {
+        let be_msgs_resp = http
+            .request("GET", "{base}/v1/rooms/{be_id}/messages?limit=50", hdrs, "")
+            .expect("GET #backend messages")
+        assert_eq(be_msgs_resp.status, 200)
+        let be_msgs = json_util
+            .get_list(json.parse(be_msgs_resp.body).expect("parse be msgs"), "messages")
+            .expect("messages")
+        if be_msgs.any(
+            fn(m) {
+                return json_util.get_str(m, "sender_type") == some("bot")
+                    && (json_util.get_str(m, "content") or "").contains(
+                        "Built invoice pagination and notified #frontend.",
+                    )
+            },
+        ) {
+            api_replied = true
+            break
+        }
+        wait(0.05)
+        waited += 1
+    }
+    assert(api_replied, "expected @api-dev final reply in #backend timeline")
+
+    // Verify both room timelines cleanly recorded cross-room and bot messages
+    let be_msgs_final = json_util
+        .get_list(
+            json
+                .parse(
+                    http
+                        .request("GET", "{base}/v1/rooms/{be_id}/messages?limit=50", hdrs, "")
+                        .expect("GET #backend").body,
+                )
+                .expect("parse be"),
+            "messages",
+        )
+        .expect("be msgs")
+    assert(
+        be_msgs_final.any(
+            fn(m) => json_util.get_str(m, "sender_type") == some("cross_room_out")
+                && (json_util.get_str(m, "content") or "").contains("#frontend"),
+        ),
+        "expected cross_room_out note in #backend",
+    )
+
+    let fe_msgs_final = json_util
+        .get_list(
+            json
+                .parse(
+                    http
+                        .request("GET", "{base}/v1/rooms/{fe_id}/messages?limit=50", hdrs, "")
+                        .expect("GET #frontend").body,
+                )
+                .expect("parse fe"),
+            "messages",
+        )
+        .expect("fe msgs")
+    assert(
+        fe_msgs_final.any(
+            fn(m) => json_util.get_str(m, "sender_type") == some("cross_room")
+                && json_util.get_str(m, "from_room_id") == some(be_id),
+        ),
+        "expected cross_room message in #frontend",
+    )
+    assert(
+        fe_msgs_final.any(
+            fn(m) => json_util.get_str(m, "sender_type") == some("bot")
+                && json_util.get_str(m, "sender_bot_id") == some(ui_dev_id),
+        ),
+        "expected @ui-dev reply in #frontend",
+    )
+
+    // Verify per-bot room-backed threads exist for KV cache prefix continuity
+    let api_threads = json_util
+        .get_list(
+            json
+                .parse(
+                    http
+                        .request("GET", "{base}/v1/bots/api-dev/threads", hdrs, "")
+                        .expect("GET api-dev threads").body,
+                )
+                .expect("parse api threads"),
+            "threads",
+        )
+        .expect("api threads")
+    assert(api_threads.any(fn(t) => json_util.get_str(t, "room_id") == some(be_id)))
+
+    let ui_threads = json_util
+        .get_list(
+            json
+                .parse(
+                    http
+                        .request("GET", "{base}/v1/bots/ui-dev/threads", hdrs, "")
+                        .expect("GET ui-dev threads").body,
+                )
+                .expect("parse ui threads"),
+            "threads",
+        )
+        .expect("ui threads")
+    assert(ui_threads.any(fn(t) => json_util.get_str(t, "room_id") == some(fe_id)))
+
+    assert_eq(state.api_step, 2)
+    assert_eq(state.ui_step, 1)
+}
+
+test "M3 daemon rooms: live multi-bot cross-room execution over HTTP + SSE" {
+    let tmp = fs.make_temp_dir("flora_m3_daemon_t2_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let state = MockXRoomState { api_step: 0, ui_step: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            let is_ui = body.contains("UI_DEV_PERSONA")
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if is_ui {
+                        state.ui_step += 1
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-ui-1","choices":[{"index":0,"delta":{"role":"assistant","content":"Acknowledged in #frontend: wiring invoice pagination UI."},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":12}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        let idx = state.api_step
+                        state.api_step += 1
+                        if idx == 0 {
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"cmpl-api-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_xroom_1","type":"function","function":{"name":"send_to_room","arguments":"{\"target_room\":\"frontend\",\"content\":\"GET /v1/invoices now supports ?cursor= pagination.\"}"}}]},"finish_reason":null}]}"#,
+                                ),
+                            )?
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"cmpl-api-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":110,"completion_tokens":20}}"#,
+                                ),
+                            )?
+                            w.write_str("data: [DONE]\n\n")?
+                        } else {
+                            w.write_str(
+                                sse_chunk(
+                                    r#"{"id":"cmpl-api-2","choices":[{"index":0,"delta":{"role":"assistant","content":"Built invoice pagination and notified #frontend."},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":14,"prompt_cache_hit_tokens":110,"prompt_cache_miss_tokens":40}}"#,
+                                ),
+                            )?
+                            w.write_str("data: [DONE]\n\n")?
+                        }
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let cfg = make_deepseek_mock_config(mock_srv.addr())
+    let token = "m3-daemon-t2-token"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("listen daemon")
+    let base = "http://{daemon_srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(serve_handler(daemon_srv, server.build_handler(ctx)))
+    g.go(server_guard(daemon_srv, ctx.bus, 12.0))
+    g.go(mock_server_guard(mock_srv, 12.0))
+    g.go(client_test2_live_cross_room_sse(base, token, ctx, daemon_srv, mock_srv, state))
+    g.join_all()
+}

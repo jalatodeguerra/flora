@@ -1,5 +1,5 @@
 /// Flora CLI subcommand router (`cli.app.run`) covering init, auth, models, bots, chat, send,
-/// approvals, drafts, resume, rules, audit, stats, daemon, and remotes.
+/// groups, rooms, tasks, blackboard, approvals, drafts, resume, rules, audit, stats, daemon, and remotes.
 import fs
 import json
 import os
@@ -62,6 +62,17 @@ fn known_value_opts() -> Set[str] {
         "ttl",
         "limit",
         "bot",
+        "repo",
+        "desc",
+        "budget-usd",
+        "budget-tokens",
+        "lead",
+        "purpose",
+        "max-hops",
+        "status",
+        "room",
+        "assignee",
+        "reviewer",
     ] {
         s.add(k)
     }
@@ -240,6 +251,25 @@ Bots & Conversations:
   chat [bot] [--thread T] [--model M]                  Interactive streaming REPL (default: chief)
   send <bot> [-m|--model M] [--thread T] <prompt...>   One-shot streaming turn
   resume <thread-id> [note...]                         Resume a handoff_required thread
+
+Groups, Rooms, Tasks & Blackboard:
+  group list                                           List room groups
+  group create <name> [--repo R] [--desc D] [--budget-usd U] [--budget-tokens T]
+  group delete <name>                                  Delete a room group
+  room list [group]                                    List rooms (optionally by group)
+  room create <group> <name> [--lead B] [--purpose P] [--max-hops N] [--budget-usd U]
+  room add-member <room-ref> <bot> [--role R]          Add a bot member to a room
+  room pause <room-ref> | resume <room-ref>            Pause or resume a room
+  room send <room-ref> <message...>                    Post a message to a room
+  room join <room-ref>                                 Join a live multi-bot room REPL
+  task list [group] [--status S]                       List tasks on the DAG board
+  task create <group> <title> [--room R] [--assignee B] [--reviewer R] [--desc D]
+  task status <id> <status>                            Update task status & show unlocked tasks
+  task dep <id> <depends_on_id>                        Add a task dependency edge
+  blackboard list <group>                              List group blackboard docs
+  blackboard read <group> <doc>                        Read a blackboard document
+  blackboard write <group> <doc> <content...>          Write a blackboard document
+  blackboard lock <group> <doc> | unlock <group> <doc> Lock or unlock a blackboard doc
 
 Guardrails, Drafts & Telemetry:
   approvals list [--all]                               List pending (or all) approvals
@@ -1146,6 +1176,536 @@ fn cmd_remote(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn parse_opt_pos_int(parsed: ParsedArgs, key: str) -> Result[int?] {
+    let raw = match parsed.get_opt(key) {
+        some(s) => s.trim()
+        none    => return ok(none)
+    }
+    match str.parse_int(raw) {
+        ok(n) => {
+            if n <= 0 {
+                return err(error("--{key} must be a positive integer"))
+            }
+            return ok(some(n))
+        }
+        err(_) => return err(error("invalid --{key} '{raw}' (expected positive integer)"))
+    }
+}
+
+fn parse_opt_pos_float(parsed: ParsedArgs, key: str) -> Result[float?] {
+    let raw = match parsed.get_opt(key) {
+        some(s) => s.trim()
+        none    => return ok(none)
+    }
+    match str.parse_float(raw) {
+        ok(v) => {
+            if v.is_nan() || v <= 0.0 {
+                return err(error("--{key} must be a positive number"))
+            }
+            return ok(some(v))
+        }
+        err(_) => return err(error("invalid --{key} '{raw}' (expected positive number)"))
+    }
+}
+
+fn cmd_group(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora group <list | create | delete>"))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora group list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let groups = c.list_groups()?
+            if groups.is_empty() {
+                emit("No room groups configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for g in groups {
+                let usd = match json_util.get_float(g, "budget_usd_limit") {
+                    some(u) => "${format.format_fixed(u, 2)}"
+                    none    => "-"
+                }
+                let toks = match json_util.get_int(g, "budget_token_limit") {
+                    some(t) => t.to_str()
+                    none    => "-"
+                }
+                rows.push(
+                    [
+                        json_util.get_str(g, "name") or "",
+                        format.truncate(json_util.get_str(g, "repo_path") or "-", 36),
+                        usd,
+                        toks,
+                        json_util.get_str(g, "id") or "",
+                    ],
+                )
+            }
+            emit(format.render_table(["NAME", "REPO", "USD_LIMIT", "TOKEN_LIMIT", "ID"], rows))
+            return ok(())
+        }
+        "create" => {
+            validate_options(
+                parsed,
+                [],
+                ["repo", "desc", "budget-usd", "budget-tokens"],
+            )?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora group create <name> [--repo R] [--desc D] [--budget-usd U] [--budget-tokens T]",
+                    ),
+                )
+            }
+            let name = parsed.positionals[2].trim()
+            if name.is_empty() {
+                return err(error("group name must not be empty"))
+            }
+            let budget_usd = parse_opt_pos_float(parsed, "budget-usd")?
+            let budget_tokens = parse_opt_pos_int(parsed, "budget-tokens")?
+
+            let c = client.FloraClient.from_home(home)?
+            let res = c.create_group(
+                name,
+                parsed.get_opt("desc"),
+                parsed.get_opt("repo"),
+                budget_usd,
+                budget_tokens,
+            )?
+            let g = res.get("group") or res
+            let gid = json_util.get_str(g, "id") or ""
+            let gname = json_util.get_str(g, "name") or name
+            emit(format.green("Created group '{gname}' (id={gid})"))
+            return ok(())
+        }
+        "delete" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora group delete <name>"))
+            }
+            let target = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.delete_group(target)?
+            emit(format.green("Deleted group '{target}'."))
+            return ok(())
+        }
+        _ => return err(error("unknown group subcommand '{sub}' (expected list|create|delete)"))
+    }
+}
+
+fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(
+            error(
+                "usage: flora room <list | create | add-member | pause | resume | send | join>",
+            ),
+        )
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() > 3 {
+                return err(error("usage: flora room list [group]"))
+            }
+            let grp_opt: str? = if parsed.positionals.len() == 3 {
+                some(parsed.positionals[2].trim())
+            } else {
+                none
+            }
+            let c = client.FloraClient.from_home(home)?
+            let rooms = c.list_rooms(grp_opt)?
+            if rooms.is_empty() {
+                emit("No rooms found.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for r in rooms {
+                let rname = json_util.get_str(r, "name") or ""
+                let grp = json_util.get_str(r, "group_name")
+                    or (json_util.get_str(r, "group") or (json_util.get_str(r, "group_id") or "-"))
+                let lead = json_util.get_str(r, "lead_bot")
+                    or (json_util.get_str(r, "lead_bot_id") or "-")
+                let paused = if json_util.get_bool(r, "paused") or false { "yes" } else { "no" }
+                let hops = match json_util.get_int(r, "max_hops") {
+                    some(h) => h.to_str()
+                    none    => "-"
+                }
+                let rid = json_util.get_str(r, "id") or ""
+                rows.push(["#{rname}", grp, lead, paused, hops, rid])
+            }
+            emit(format.render_table(["ROOM", "GROUP", "LEAD", "PAUSED", "MAX_HOPS", "ID"], rows))
+            return ok(())
+        }
+        "create" => {
+            validate_options(parsed, [], ["lead", "purpose", "max-hops", "budget-usd"])?
+            if parsed.positionals.len() != 4 {
+                return err(
+                    error(
+                        "usage: flora room create <group> <name> [--lead B] [--purpose P] [--max-hops N] [--budget-usd U]",
+                    ),
+                )
+            }
+            let grp = parsed.positionals[2].trim()
+            let name = parsed.positionals[3].trim()
+            if grp.is_empty() || name.is_empty() {
+                return err(error("group and room name must not be empty"))
+            }
+            let max_hops = parse_opt_pos_int(parsed, "max-hops")?
+            let budget_usd = parse_opt_pos_float(parsed, "budget-usd")?
+
+            let c = client.FloraClient.from_home(home)?
+            let res = c.create_room(
+                name,
+                some(grp),
+                parsed.get_opt("purpose"),
+                parsed.get_opt("lead"),
+                max_hops,
+                budget_usd,
+            )?
+            let r = res.get("room") or res
+            let rid = json_util.get_str(r, "id") or ""
+            let rname = json_util.get_str(r, "name") or name
+            emit(format.green("Created room '{grp}/#{rname}' (id={rid})"))
+            return ok(())
+        }
+        "add-member" => {
+            validate_options(parsed, [], ["role"])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora room add-member <room-ref> <bot> [--role R]"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let bot = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            let res = c.add_room_member(rid, bot, parsed.get_opt("role"))?
+            let m = res.get("member") or res
+            let role = json_util.get_str(m, "role") or (parsed.get_opt("role") or "implementer")
+            emit(format.green("Added '{bot}' to room '{room_ref}' (role={role})"))
+            return ok(())
+        }
+        "remove-member" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora room remove-member <room-ref> <bot>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let bot = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            let _ = c.remove_room_member(rid, bot)?
+            emit(format.yellow("Removed '{bot}' from room '{room_ref}'."))
+            return ok(())
+        }
+        "pause" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora room pause <room-ref>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            let _ = c.pause_room(rid, true)?
+            emit(format.yellow("Paused room '{room_ref}'."))
+            return ok(())
+        }
+        "resume" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora room resume <room-ref>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            let _ = c.pause_room(rid, false)?
+            emit(format.green("Resumed room '{room_ref}'."))
+            return ok(())
+        }
+        "send" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() < 4 {
+                return err(error("usage: flora room send <room-ref> <message...>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let parts: List[str] = []
+            for idx in 3..parsed.positionals.len() {
+                parts.push(parsed.positionals[idx])
+            }
+            let msg = parts.join(" ")
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            let res = c.post_room_message(rid, msg)?
+            let wakeups = json_util.get_int(res, "wakeups") or 0
+            if let some(pr) = json_util.get_str(res, "paused_reason") {
+                if !pr.trim().is_empty() {
+                    emit(format.yellow("Sent message to '{room_ref}' (paused: {pr})"))
+                    return ok(())
+                }
+            }
+            emit(format.green("Sent message to '{room_ref}' (wakeups: {wakeups})"))
+            return ok(())
+        }
+        "join" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora room join <room-ref>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let rid = c.resolve_room_ref(room_ref)?
+            return repl.run_room_repl(c, rid, room_ref)
+        }
+        _ => return err(
+            error(
+                "unknown room subcommand '{sub}' (expected list|create|add-member|pause|resume|send|join)",
+            ),
+        )
+    }
+}
+
+fn cmd_task(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora task <list | create | status | dep>"))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], ["status"])?
+            if parsed.positionals.len() > 3 {
+                return err(error("usage: flora task list [group] [--status S]"))
+            }
+            let grp_opt: str? = if parsed.positionals.len() == 3 {
+                some(parsed.positionals[2].trim())
+            } else {
+                none
+            }
+            let c = client.FloraClient.from_home(home)?
+            let tasks = c.list_tasks(grp_opt, parsed.get_opt("status"))?
+            if tasks.is_empty() {
+                emit("No tasks found.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for t in tasks {
+                let tid = json_util.get_str(t, "id") or ""
+                let status = json_util.get_str(t, "status") or "backlog"
+                let title = format.truncate(json_util.get_str(t, "title") or "", 44)
+                let assignee = json_util.get_str(t, "assignee_bot_id")
+                    or (json_util.get_str(t, "assignee") or "-")
+                let reviewer = json_util.get_str(t, "reviewer_bot_id")
+                    or (json_util.get_str(t, "reviewer") or "-")
+                let room = json_util.get_str(t, "room_id") or (json_util.get_str(t, "room") or "-")
+                rows.push([tid, status, title, assignee, reviewer, room])
+            }
+            emit(
+                format.render_table(
+                    ["ID", "STATUS", "TITLE", "ASSIGNEE", "REVIEWER", "ROOM"],
+                    rows,
+                ),
+            )
+            return ok(())
+        }
+        "create" => {
+            validate_options(parsed, [], ["room", "assignee", "reviewer", "desc"])?
+            if parsed.positionals.len() != 4 {
+                return err(
+                    error(
+                        "usage: flora task create <group> <title> [--room R] [--assignee B] [--reviewer R] [--desc D]",
+                    ),
+                )
+            }
+            let grp = parsed.positionals[2].trim()
+            let title = parsed.positionals[3].trim()
+            if grp.is_empty() || title.is_empty() {
+                return err(error("group and task title must not be empty"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let room_opt: str? = match parsed.get_opt("room") {
+                some(r) => {
+                    let rt = r.trim()
+                    if rt.is_empty() {
+                        none
+                    } else if rt.contains("/") || rt.starts_with("#") {
+                        some(c.resolve_room_ref(rt)?)
+                    } else {
+                        some(rt)
+                    }
+                }
+                none => none
+            }
+            let res = c.create_task(
+                grp,
+                title,
+                parsed.get_opt("desc"),
+                room_opt,
+                parsed.get_opt("assignee"),
+                parsed.get_opt("reviewer"),
+            )?
+            let t = res.get("task") or res
+            let tid = json_util.get_str(t, "id") or ""
+            let status = json_util.get_str(t, "status") or "backlog"
+            emit(format.green("Created task '{title}' (id={tid}, status={status})"))
+            return ok(())
+        }
+        "status" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora task status <id> <status>"))
+            }
+            let tid = parsed.positionals[2].trim()
+            let status = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.update_task(tid, some(status), none, none)?
+            let t = res.get("task") or res
+            let resolved_st = json_util.get_str(t, "status") or status
+            emit(format.green("Updated task '{tid}' -> {resolved_st}"))
+            if let some(unlocked) = json_util.get_list(res, "unlocked") {
+                if !unlocked.is_empty() {
+                    emit(format.cyan("Unlocked {unlocked.len()} downstream task(s):"))
+                    for u in unlocked {
+                        let uid = json_util.get_str(u, "id") or ""
+                        let utitle = json_util.get_str(u, "title") or ""
+                        let ust = json_util.get_str(u, "status") or "backlog"
+                        emit("  - {uid}: {utitle} ({ust})")
+                    }
+                }
+            }
+            return ok(())
+        }
+        "dep" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora task dep <id> <depends_on_id>"))
+            }
+            let tid = parsed.positionals[2].trim()
+            let dep_id = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.add_task_dep(tid, dep_id)?
+            emit(format.green("Added dependency: {tid} depends on {dep_id}"))
+            return ok(())
+        }
+        _ => return err(error("unknown task subcommand '{sub}' (expected list|create|status|dep)"))
+    }
+}
+
+fn cmd_blackboard(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(error("usage: flora blackboard <list | read | write | lock | unlock>"))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora blackboard list <group>"))
+            }
+            let grp = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let docs = c.list_blackboard(grp)?
+            if docs.is_empty() {
+                emit("No blackboard documents in group '{grp}'.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for d in docs {
+                let name = json_util.get_str(d, "name") or ""
+                let ver = match json_util.get_int(d, "version") {
+                    some(v) => "v{v}"
+                    none    => "v1"
+                }
+                let locked = if json_util.get_bool(d, "locked") or false { "yes" } else { "no" }
+                let by = json_util.get_str(d, "updated_by") or "-"
+                let at = json_util.get_str(d, "updated_at") or "-"
+                rows.push([name, ver, locked, by, at])
+            }
+            emit(format.render_table(["DOC", "VER", "LOCKED", "UPDATED_BY", "UPDATED_AT"], rows))
+            return ok(())
+        }
+        "read" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora blackboard read <group> <doc>"))
+            }
+            let grp = parsed.positionals[2].trim()
+            let doc_name = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.read_blackboard(grp, doc_name)?
+            let name = json_util.get_str(res, "name") or doc_name
+            let ver = json_util.get_int(res, "version") or 1
+            let locked = json_util.get_bool(res, "locked") or false
+            let lock_tag = if locked { " [LOCKED]" } else { "" }
+            let content = json_util.get_str(res, "content") or ""
+            emit(format.dim("# {name} (v{ver}){lock_tag}"))
+            emit(content.trim_end())
+            return ok(())
+        }
+        "write" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() < 5 {
+                return err(error("usage: flora blackboard write <group> <doc> <content...>"))
+            }
+            let grp = parsed.positionals[2].trim()
+            let doc_name = parsed.positionals[3].trim()
+            let parts: List[str] = []
+            for idx in 4..parsed.positionals.len() {
+                parts.push(parsed.positionals[idx])
+            }
+            let content = parts.join(" ")
+            let c = client.FloraClient.from_home(home)?
+            let res = c.write_blackboard(grp, doc_name, content)?
+            let d = res.get("doc") or res
+            let ver = json_util.get_int(d, "version") or 1
+            emit(format.green("Updated blackboard '{grp}/{doc_name}' (v{ver})."))
+            return ok(())
+        }
+        "lock" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora blackboard lock <group> <doc>"))
+            }
+            let grp = parsed.positionals[2].trim()
+            let doc_name = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.lock_blackboard(grp, doc_name, true)?
+            let d = res.get("doc") or res
+            let ver = json_util.get_int(d, "version") or 1
+            emit(format.green("Locked blackboard '{grp}/{doc_name}' (v{ver})."))
+            return ok(())
+        }
+        "unlock" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 4 {
+                return err(error("usage: flora blackboard unlock <group> <doc>"))
+            }
+            let grp = parsed.positionals[2].trim()
+            let doc_name = parsed.positionals[3].trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.lock_blackboard(grp, doc_name, false)?
+            let d = res.get("doc") or res
+            let ver = json_util.get_int(d, "version") or 1
+            emit(format.yellow("Unlocked blackboard '{grp}/{doc_name}' (v{ver})."))
+            return ok(())
+        }
+        _ => return err(
+            error(
+                "unknown blackboard subcommand '{sub}' (expected list|read|write|lock|unlock)",
+            ),
+        )
+    }
+}
+
 /// Runs the Flora CLI for `argv`, emitting lines via `emit`.
 pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     let parsed = parse_argv(argv)?
@@ -1171,23 +1731,27 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     }
 
     return match cmd {
-        "init"      => cmd_init(parsed, emit)
-        "auth"      => cmd_auth(parsed, emit)
-        "models"    => cmd_models(parsed, emit)
-        "bot"       => cmd_bot(parsed, emit)
-        "chat"      => cmd_chat(parsed)
-        "send"      => cmd_send(parsed)
-        "approvals" => cmd_approvals(parsed, emit)
-        "approve"   => cmd_approve(parsed, emit)
-        "deny"      => cmd_deny(parsed, emit)
-        "drafts"    => cmd_drafts(parsed, emit)
-        "resume"    => cmd_resume(parsed, emit)
-        "rules"     => cmd_rules(parsed, emit)
-        "audit"     => cmd_audit(parsed, emit)
-        "stats"     => cmd_stats(parsed, emit)
-        "daemon"    => cmd_daemon(parsed, emit)
-        "remote"    => cmd_remote(parsed, emit)
-        _           => err(error("unknown command '{cmd}' (run 'flora --help' for usage)"))
+        "init"       => cmd_init(parsed, emit)
+        "auth"       => cmd_auth(parsed, emit)
+        "models"     => cmd_models(parsed, emit)
+        "bot"        => cmd_bot(parsed, emit)
+        "chat"       => cmd_chat(parsed)
+        "send"       => cmd_send(parsed)
+        "group"      => cmd_group(parsed, emit)
+        "room"       => cmd_room(parsed, emit)
+        "task"       => cmd_task(parsed, emit)
+        "blackboard" => cmd_blackboard(parsed, emit)
+        "approvals"  => cmd_approvals(parsed, emit)
+        "approve"    => cmd_approve(parsed, emit)
+        "deny"       => cmd_deny(parsed, emit)
+        "drafts"     => cmd_drafts(parsed, emit)
+        "resume"     => cmd_resume(parsed, emit)
+        "rules"      => cmd_rules(parsed, emit)
+        "audit"      => cmd_audit(parsed, emit)
+        "stats"      => cmd_stats(parsed, emit)
+        "daemon"     => cmd_daemon(parsed, emit)
+        "remote"     => cmd_remote(parsed, emit)
+        _            => err(error("unknown command '{cmd}' (run 'flora --help' for usage)"))
     }
 }
 

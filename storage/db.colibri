@@ -150,6 +150,74 @@ pub struct DraftRow {
     pub resolved_at: str? = none
 }
 
+/// Stored room group (project workspace) record.
+pub struct RoomGroupRecord {
+    pub id: str = ""
+    pub name: str
+    pub description: str = ""
+    pub repo_path: str? = none
+    pub blueprint: str? = none
+    pub budget_usd_limit: float? = none
+    pub budget_token_limit: int? = none
+    pub created_at: str = ""
+}
+
+/// Stored multi-bot collaboration room record.
+pub struct RoomRecord {
+    pub id: str = ""
+    pub group_id: str? = none
+    pub name: str
+    pub purpose: str = ""
+    pub lead_bot_id: str? = none
+    pub paused: bool = false
+    pub max_hops: int = 12
+    pub budget_usd_limit: float? = none
+    pub created_at: str = ""
+}
+
+/// Stored room membership record.
+pub struct RoomMemberRecord {
+    pub room_id: str
+    pub bot_id: str
+    pub role: str
+    pub joined_at: str = ""
+}
+
+/// Stored shared DAG task board record.
+pub struct TaskRecord {
+    pub id: str = ""
+    pub group_id: str
+    pub room_id: str? = none
+    pub title: str
+    pub description: str = ""
+    pub assignee_bot_id: str? = none
+    pub reviewer_bot_id: str? = none
+    pub status: str = "backlog"
+    pub git_branch: str? = none
+    pub worktree_path: str? = none
+    pub created_by: str? = none
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+/// Stored shared blackboard document metadata record.
+pub struct BlackboardDocRecord {
+    pub id: str = ""
+    pub group_id: str
+    pub name: str
+    pub path: str
+    pub locked: bool = false
+    pub version: int = 1
+    pub updated_by: str? = none
+    pub updated_at: str = ""
+}
+
+/// Aggregated token and USD spend summary for budget enforcement.
+pub struct SpendSummary {
+    pub total_tokens: int = 0
+    pub total_usd: float = 0.0
+}
+
 fn gen_id(prefix: str) -> str {
     let bb = BytesBuilder()
     for _ in 0..8 {
@@ -167,6 +235,20 @@ fn json_float(v: json.Value, key: str) -> float? => v.get(key)?.as_float()
 fn opt_str_val(v: str?) -> sqlite.Value {
     return match v {
         some(s) => .Str(s)
+        none    => .Null
+    }
+}
+
+fn opt_int_val(v: int?) -> sqlite.Value {
+    return match v {
+        some(n) => .Int(n)
+        none    => .Null
+    }
+}
+
+fn opt_float_val(v: float?) -> sqlite.Value {
+    return match v {
+        some(f) => .Float(f)
         none    => .Null
     }
 }
@@ -327,6 +409,109 @@ fn row_to_draft(row: sqlite.Row) -> Result[DraftRow] {
             resolved_at: row.get_opt_str("resolved_at")?,
         },
     )
+}
+
+fn row_to_room_group(row: sqlite.Row) -> Result[RoomGroupRecord] {
+    return ok(
+        RoomGroupRecord {
+            id: row.get_str("id")?,
+            name: row.get_str("name")?,
+            description: row.get_str("description")?,
+            repo_path: row.get_opt_str("repo_path")?,
+            blueprint: row.get_opt_str("blueprint")?,
+            budget_usd_limit: row.get_opt_float("budget_usd_limit")?,
+            budget_token_limit: row.get_opt_int("budget_token_limit")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
+fn row_to_room(row: sqlite.Row) -> Result[RoomRecord] {
+    return ok(
+        RoomRecord {
+            id: row.get_str("id")?,
+            group_id: row.get_opt_str("group_id")?,
+            name: row.get_str("name")?,
+            purpose: row.get_str("purpose")?,
+            lead_bot_id: row.get_opt_str("lead_bot_id")?,
+            paused: row.get_int("paused")? != 0,
+            max_hops: row.get_int("max_hops")?,
+            budget_usd_limit: row.get_opt_float("budget_usd_limit")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
+fn row_to_room_member(row: sqlite.Row) -> Result[RoomMemberRecord] {
+    return ok(
+        RoomMemberRecord {
+            room_id: row.get_str("room_id")?,
+            bot_id: row.get_str("bot_id")?,
+            role: row.get_str("role")?,
+            joined_at: row.get_str("joined_at")?,
+        },
+    )
+}
+
+fn row_to_task(row: sqlite.Row) -> Result[TaskRecord] {
+    return ok(
+        TaskRecord {
+            id: row.get_str("id")?,
+            group_id: row.get_str("group_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            title: row.get_str("title")?,
+            description: row.get_str("description")?,
+            assignee_bot_id: row.get_opt_str("assignee_bot_id")?,
+            reviewer_bot_id: row.get_opt_str("reviewer_bot_id")?,
+            status: row.get_str("status")?,
+            git_branch: row.get_opt_str("git_branch")?,
+            worktree_path: row.get_opt_str("worktree_path")?,
+            created_by: row.get_opt_str("created_by")?,
+            created_at: row.get_str("created_at")?,
+            updated_at: row.get_str("updated_at")?,
+        },
+    )
+}
+
+fn row_to_blackboard_doc(row: sqlite.Row) -> Result[BlackboardDocRecord] {
+    return ok(
+        BlackboardDocRecord {
+            id: row.get_str("id")?,
+            group_id: row.get_str("group_id")?,
+            name: row.get_str("name")?,
+            path: row.get_str("path")?,
+            locked: row.get_int("locked")? != 0,
+            version: row.get_int("version")?,
+            updated_by: row.get_opt_str("updated_by")?,
+            updated_at: row.get_str("updated_at")?,
+        },
+    )
+}
+
+fn sum_usage_rows(rows: List[sqlite.Row]) -> Result[SpendSummary] {
+    let mut total_tokens = 0
+    let mut total_usd = 0.0
+    for r in rows {
+        let raw = r.get_str("usage_json")?
+        let parsed = match json.parse(raw) {
+            ok(v)  => v
+            err(_) => continue
+        }
+        let inp = json_int(parsed, "input_tokens") or 0
+        let cr = json_int(parsed, "cache_read_tokens") or 0
+        let cw = json_int(parsed, "cache_write_tokens") or 0
+        let out = json_int(parsed, "output_tokens") or 0
+        total_tokens += inp + cr + cw + out
+        let usd = match json_float(parsed, "estimated_usd") {
+            some(f) => f
+            none => match json_int(parsed, "estimated_usd") {
+                some(i) => float(i)
+                none    => 0.0
+            }
+        }
+        total_usd += usd
+    }
+    return ok(SpendSummary { total_tokens: total_tokens, total_usd: total_usd })
 }
 
 /// High-level SQLite storage handle for Flora.
@@ -1240,5 +1425,566 @@ impl FloraDb {
             [.Str(status), .Str(now), .Str(draft_id)],
         )?
         return ok(changed > 0)
+    }
+
+    // ---- Room Groups ----
+
+    /// Inserts a new room group record and returns the persisted record.
+    pub fn create_room_group(self, group: RoomGroupRecord) -> Result[RoomGroupRecord] {
+        let now = now_iso()
+        let id = if group.id.is_empty() { gen_id("grp") } else { group.id }
+        let created_at = if group.created_at.is_empty() { now } else { group.created_at }
+
+        let stored = RoomGroupRecord {
+            id: id,
+            name: group.name,
+            description: group.description,
+            repo_path: group.repo_path,
+            blueprint: group.blueprint,
+            budget_usd_limit: group.budget_usd_limit,
+            budget_token_limit: group.budget_token_limit,
+            created_at: created_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO room_groups (
+                    id, name, description, repo_path, blueprint,
+                    budget_usd_limit, budget_token_limit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                .Str(stored.name),
+                .Str(stored.description),
+                opt_str_val(stored.repo_path),
+                opt_str_val(stored.blueprint),
+                opt_float_val(stored.budget_usd_limit),
+                opt_int_val(stored.budget_token_limit),
+                .Str(stored.created_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a room group by ID.
+    pub fn get_room_group(self, group_id: str) -> Result[RoomGroupRecord?] {
+        let row = self.db.query_one(
+            "SELECT * FROM room_groups WHERE id = ?",
+            [.Str(group_id)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_room_group(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Fetches a room group by unique name.
+    pub fn get_room_group_by_name(self, name: str) -> Result[RoomGroupRecord?] {
+        let row = self.db.query_one(
+            "SELECT * FROM room_groups WHERE name = ?",
+            [.Str(name)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_room_group(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists all room groups ordered alphabetically by name.
+    pub fn list_room_groups(self) -> Result[List[RoomGroupRecord]] {
+        let rows = self.db.query("SELECT * FROM room_groups ORDER BY name ASC")?
+        let out: List[RoomGroupRecord] = []
+        for r in rows {
+            out.push(row_to_room_group(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Deletes a room group by ID. Returns `true` if a row was removed.
+    pub fn delete_room_group(self, group_id: str) -> Result[bool] {
+        let changed = self.db.execute(
+            "DELETE FROM room_groups WHERE id = ?",
+            [.Str(group_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    // ---- Rooms & Room Members ----
+
+    /// Inserts a new room record and returns the persisted record.
+    pub fn create_room(self, room: RoomRecord) -> Result[RoomRecord] {
+        let now = now_iso()
+        let id = if room.id.is_empty() { gen_id("rm") } else { room.id }
+        let created_at = if room.created_at.is_empty() { now } else { room.created_at }
+
+        let stored = RoomRecord {
+            id: id,
+            group_id: room.group_id,
+            name: room.name,
+            purpose: room.purpose,
+            lead_bot_id: room.lead_bot_id,
+            paused: room.paused,
+            max_hops: room.max_hops,
+            budget_usd_limit: room.budget_usd_limit,
+            created_at: created_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO rooms (
+                    id, group_id, name, purpose, lead_bot_id,
+                    paused, max_hops, budget_usd_limit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.group_id),
+                .Str(stored.name),
+                .Str(stored.purpose),
+                opt_str_val(stored.lead_bot_id),
+                bool_val(stored.paused),
+                .Int(stored.max_hops),
+                opt_float_val(stored.budget_usd_limit),
+                .Str(stored.created_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a room by ID.
+    pub fn get_room(self, room_id: str) -> Result[RoomRecord?] {
+        let row = self.db.query_one("SELECT * FROM rooms WHERE id = ?", [.Str(room_id)])?
+        return match row {
+            some(r) => ok(some(row_to_room(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Fetches a room by optional `group_id` and `name`.
+    pub fn get_room_by_name(self, group_id: str?, name: str) -> Result[RoomRecord?] {
+        let row = match group_id {
+            some(gid) => self.db.query_one(
+                "SELECT * FROM rooms WHERE group_id = ? AND name = ?",
+                [.Str(gid), .Str(name)],
+            )?
+            none => self.db.query_one(
+                "SELECT * FROM rooms WHERE group_id IS NULL AND name = ?",
+                [.Str(name)],
+            )?
+        }
+        return match row {
+            some(r) => ok(some(row_to_room(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists rooms, optionally filtered by `group_id`.
+    pub fn list_rooms(self, group_id: str? = none) -> Result[List[RoomRecord]] {
+        let rows = match group_id {
+            some(gid) => self.db.query(
+                "SELECT * FROM rooms WHERE group_id = ? ORDER BY created_at ASC, name ASC",
+                [.Str(gid)],
+            )?
+            none => self.db.query(
+                "SELECT * FROM rooms ORDER BY created_at ASC, name ASC",
+            )?
+        }
+        let out: List[RoomRecord] = []
+        for r in rows {
+            out.push(row_to_room(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Sets a room's paused state. Returns `true` if the room existed.
+    pub fn set_room_paused(self, room_id: str, paused: bool) -> Result[bool] {
+        let changed = self.db.execute(
+            "UPDATE rooms SET paused = ? WHERE id = ?",
+            [bool_val(paused), .Str(room_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Adds or updates a bot's membership and role in a room.
+    pub fn add_room_member(
+        self,
+        room_id: str,
+        bot_id: str,
+        role: str,
+    ) -> Result[RoomMemberRecord] {
+        let now = now_iso()
+        self.db.execute(
+            """
+                INSERT INTO room_members (room_id, bot_id, role, joined_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(room_id, bot_id) DO UPDATE SET
+                    role = excluded.role
+                """,
+            [.Str(room_id), .Str(bot_id), .Str(role), .Str(now)],
+        )?
+        let row = self.db.query_one(
+            "SELECT * FROM room_members WHERE room_id = ? AND bot_id = ?",
+            [.Str(room_id), .Str(bot_id)],
+        )?
+        return match row {
+            some(r) => row_to_room_member(r)
+            none    => err("failed to read back room member")
+        }
+    }
+
+    /// Removes a bot from a room. Returns `true` if the membership existed.
+    pub fn remove_room_member(self, room_id: str, bot_id: str) -> Result[bool] {
+        let changed = self.db.execute(
+            "DELETE FROM room_members WHERE room_id = ? AND bot_id = ?",
+            [.Str(room_id), .Str(bot_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Lists all member bots in a room ordered by join time.
+    pub fn list_room_members(self, room_id: str) -> Result[List[RoomMemberRecord]] {
+        let rows = self.db.query(
+            "SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at ASC, rowid ASC",
+            [.Str(room_id)],
+        )?
+        let out: List[RoomMemberRecord] = []
+        for r in rows {
+            out.push(row_to_room_member(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Lists messages in a room in chronological order.
+    pub fn list_room_messages(
+        self,
+        room_id: str,
+        limit: int = 200,
+    ) -> Result[List[MessageRecord]] {
+        if limit <= 0 {
+            return ok([])
+        }
+        let rows = self.db.query(
+            "SELECT * FROM messages WHERE room_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            [.Str(room_id), .Int(limit)],
+        )?
+        let out: List[MessageRecord] = []
+        for r in rows {
+            out.push(row_to_message(r)?)
+        }
+        return ok(out)
+    }
+
+    // ---- Tasks & Task Dependencies ----
+
+    /// Inserts a new task record and returns the persisted record.
+    pub fn create_task(self, task: TaskRecord) -> Result[TaskRecord] {
+        let now = now_iso()
+        let id = if task.id.is_empty() { gen_id("tsk") } else { task.id }
+        let created_at = if task.created_at.is_empty() { now } else { task.created_at }
+        let updated_at = if task.updated_at.is_empty() { now } else { task.updated_at }
+
+        let stored = TaskRecord {
+            id: id,
+            group_id: task.group_id,
+            room_id: task.room_id,
+            title: task.title,
+            description: task.description,
+            assignee_bot_id: task.assignee_bot_id,
+            reviewer_bot_id: task.reviewer_bot_id,
+            status: task.status,
+            git_branch: task.git_branch,
+            worktree_path: task.worktree_path,
+            created_by: task.created_by,
+            created_at: created_at,
+            updated_at: updated_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO tasks (
+                    id, group_id, room_id, title, description,
+                    assignee_bot_id, reviewer_bot_id, status,
+                    git_branch, worktree_path, created_by,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                .Str(stored.group_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.title),
+                .Str(stored.description),
+                opt_str_val(stored.assignee_bot_id),
+                opt_str_val(stored.reviewer_bot_id),
+                .Str(stored.status),
+                opt_str_val(stored.git_branch),
+                opt_str_val(stored.worktree_path),
+                opt_str_val(stored.created_by),
+                .Str(stored.created_at),
+                .Str(stored.updated_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a task by ID.
+    pub fn get_task(self, task_id: str) -> Result[TaskRecord?] {
+        let row = self.db.query_one("SELECT * FROM tasks WHERE id = ?", [.Str(task_id)])?
+        return match row {
+            some(r) => ok(some(row_to_task(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists tasks optionally filtered by `group_id` and/or `status_filter`.
+    pub fn list_tasks(
+        self,
+        group_id: str? = none,
+        status_filter: str? = none,
+    ) -> Result[List[TaskRecord]] {
+        let clauses: List[str] = []
+        let params: List[sqlite.Value] = []
+
+        if let some(gid) = group_id {
+            clauses.push("group_id = ?")
+            params.push(.Str(gid))
+        }
+        if let some(st) = status_filter {
+            clauses.push("status = ?")
+            params.push(.Str(st))
+        }
+
+        let sql = if clauses.is_empty() {
+            "SELECT * FROM tasks ORDER BY created_at ASC, rowid ASC"
+        } else {
+            "SELECT * FROM tasks WHERE {clauses.join(" AND ")} ORDER BY created_at ASC, rowid ASC"
+        }
+
+        let rows = self.db.query(sql, params)?
+        let out: List[TaskRecord] = []
+        for r in rows {
+            out.push(row_to_task(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates a task's status. Returns `true` if the task existed.
+    pub fn update_task_status(self, task_id: str, status: str) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+            [.Str(status), .Str(now), .Str(task_id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Updates a task's assignee and reviewer bots. Returns `true` if the task existed.
+    pub fn assign_task(
+        self,
+        task_id: str,
+        assignee_bot_id: str?,
+        reviewer_bot_id: str?,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE tasks SET assignee_bot_id = ?, reviewer_bot_id = ?, updated_at = ? WHERE id = ?",
+            [
+                opt_str_val(assignee_bot_id),
+                opt_str_val(reviewer_bot_id),
+                .Str(now),
+                .Str(task_id),
+            ],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Updates a task's git branch and worktree path. Returns `true` if the task existed.
+    pub fn update_task_git(
+        self,
+        task_id: str,
+        branch: str?,
+        worktree_path: str?,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE tasks SET git_branch = ?, worktree_path = ?, updated_at = ? WHERE id = ?",
+            [
+                opt_str_val(branch),
+                opt_str_val(worktree_path),
+                .Str(now),
+                .Str(task_id),
+            ],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Records that `task_id` depends on `depends_on_id`.
+    pub fn add_task_dependency(self, task_id: str, depends_on_id: str) -> Result[()] {
+        self.db.execute(
+            """
+                INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id)
+                VALUES (?, ?)
+                """,
+            [.Str(task_id), .Str(depends_on_id)],
+        )?
+        return ok(())
+    }
+
+    /// Lists task IDs that `task_id` directly depends on.
+    pub fn list_task_dependencies(self, task_id: str) -> Result[List[str]] {
+        let rows = self.db.query(
+            "SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ? ORDER BY rowid ASC",
+            [.Str(task_id)],
+        )?
+        let out: List[str] = []
+        for r in rows {
+            out.push(r.get_str("depends_on_task_id")?)
+        }
+        return ok(out)
+    }
+
+    /// Lists task IDs that directly depend on `task_id`.
+    pub fn list_dependent_tasks(self, task_id: str) -> Result[List[str]] {
+        let rows = self.db.query(
+            "SELECT task_id FROM task_dependencies WHERE depends_on_task_id = ? ORDER BY rowid ASC",
+            [.Str(task_id)],
+        )?
+        let out: List[str] = []
+        for r in rows {
+            out.push(r.get_str("task_id")?)
+        }
+        return ok(out)
+    }
+
+    // ---- Blackboard Docs ----
+
+    /// Inserts or updates a blackboard document metadata record, bumping `version` on update.
+    pub fn upsert_blackboard_doc(
+        self,
+        group_id: str,
+        name: str,
+        doc_path: str,
+        locked: bool,
+        updated_by: str?,
+    ) -> Result[BlackboardDocRecord] {
+        let now = now_iso()
+        let id = gen_id("bb")
+        self.db.execute(
+            """
+                INSERT INTO blackboard_docs (
+                    id, group_id, name, path, locked, version, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(group_id, name) DO UPDATE SET
+                    path = excluded.path,
+                    locked = excluded.locked,
+                    version = blackboard_docs.version + 1,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+            [
+                .Str(id),
+                .Str(group_id),
+                .Str(name),
+                .Str(doc_path),
+                bool_val(locked),
+                opt_str_val(updated_by),
+                .Str(now),
+            ],
+        )?
+        let stored = self.get_blackboard_doc(group_id, name)?
+        return match stored {
+            some(rec) => ok(rec)
+            none      => err("failed to read back blackboard doc '{name}'")
+        }
+    }
+
+    /// Fetches a blackboard document record by `(group_id, name)`.
+    pub fn get_blackboard_doc(self, group_id: str, name: str) -> Result[BlackboardDocRecord?] {
+        let row = self.db.query_one(
+            "SELECT * FROM blackboard_docs WHERE group_id = ? AND name = ?",
+            [.Str(group_id), .Str(name)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_blackboard_doc(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists all blackboard documents belonging to `group_id`.
+    pub fn list_blackboard_docs(self, group_id: str) -> Result[List[BlackboardDocRecord]] {
+        let rows = self.db.query(
+            "SELECT * FROM blackboard_docs WHERE group_id = ? ORDER BY name ASC",
+            [.Str(group_id)],
+        )?
+        let out: List[BlackboardDocRecord] = []
+        for r in rows {
+            out.push(row_to_blackboard_doc(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Locks or unlocks a blackboard document. Returns `true` if the document existed.
+    pub fn set_blackboard_locked(self, group_id: str, name: str, locked: bool) -> Result[bool] {
+        let now = now_iso()
+        let changed = self.db.execute(
+            "UPDATE blackboard_docs SET locked = ?, updated_at = ? WHERE group_id = ? AND name = ?",
+            [bool_val(locked), .Str(now), .Str(group_id), .Str(name)],
+        )?
+        return ok(changed > 0)
+    }
+
+    // ---- Budget Spend Queries ----
+
+    /// Sums total tokens and estimated USD spent within `room_id`.
+    pub fn get_room_spend(self, room_id: str) -> Result[SpendSummary] {
+        let rows = self.db.query(
+            """
+                SELECT m.usage_json
+                FROM messages m
+                LEFT JOIN threads t ON t.id = m.thread_id
+                WHERE m.usage_json IS NOT NULL
+                  AND m.usage_json != ''
+                  AND (m.room_id = ? OR t.room_id = ?)
+                """,
+            [.Str(room_id), .Str(room_id)],
+        )?
+        return sum_usage_rows(rows)
+    }
+
+    /// Sums total tokens and estimated USD spent across all rooms in `group_id`.
+    pub fn get_group_spend(self, group_id: str) -> Result[SpendSummary] {
+        let rows = self.db.query(
+            """
+                SELECT m.usage_json
+                FROM messages m
+                LEFT JOIN threads t ON t.id = m.thread_id
+                JOIN rooms r ON r.id = COALESCE(m.room_id, t.room_id)
+                WHERE r.group_id = ?
+                  AND m.usage_json IS NOT NULL
+                  AND m.usage_json != ''
+                """,
+            [.Str(group_id)],
+        )?
+        return sum_usage_rows(rows)
+    }
+
+    /// Sums total tokens and estimated USD spent on messages whose `created_at` starts with `iso_day_prefix`.
+    pub fn get_daily_spend(self, iso_day_prefix: str) -> Result[SpendSummary] {
+        let trimmed = iso_day_prefix.trim()
+        if trimmed.is_empty() {
+            return ok(SpendSummary {})
+        }
+        let rows = self.db.query(
+            """
+                SELECT usage_json
+                FROM messages
+                WHERE usage_json IS NOT NULL
+                  AND usage_json != ''
+                  AND created_at LIKE ?
+                """,
+            [.Str("{trimmed}%")],
+        )?
+        return sum_usage_rows(rows)
     }
 }

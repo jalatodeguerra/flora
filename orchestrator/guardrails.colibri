@@ -1,0 +1,176 @@
+/// Orchestrator budget circuit breakers, hop budgets, and bot-to-bot ping-pong loop detection.
+import datetime
+import storage.db
+
+/// Result of checking room, group, and daily spend budgets.
+pub struct BudgetCheck {
+    pub allowed: bool
+    pub reason: str? = none
+}
+
+/// Checks room `budget_usd_limit`, group `budget_usd_limit` & `budget_token_limit`,
+/// and optional `daily_usd_limit` against persisted `messages.usage_json` totals.
+pub fn check_budget(
+    fdb: db.FloraDb,
+    room_id: str?,
+    group_id: str?,
+    daily_usd_limit: float?,
+) -> Result[BudgetCheck] {
+    let mut effective_group_id = group_id
+
+    if let some(rid) = room_id {
+        if let some(room) = fdb.get_room(rid)? {
+            if effective_group_id.is_none() {
+                effective_group_id = room.group_id
+            }
+            if let some(room_limit) = room.budget_usd_limit {
+                let r_spend = fdb.get_room_spend(rid)?
+                if r_spend.total_usd >= room_limit {
+                    return ok(
+                        BudgetCheck {
+                            allowed: false,
+                            reason: some(
+                                "room USD budget exceeded ({r_spend.total_usd} >= {room_limit})",
+                            ),
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if let some(gid) = effective_group_id {
+        if let some(group) = fdb.get_room_group(gid)? {
+            let g_spend = fdb.get_group_spend(gid)?
+            if let some(g_usd_limit) = group.budget_usd_limit {
+                if g_spend.total_usd >= g_usd_limit {
+                    return ok(
+                        BudgetCheck {
+                            allowed: false,
+                            reason: some(
+                                "group USD budget exceeded ({g_spend.total_usd} >= {g_usd_limit})",
+                            ),
+                        },
+                    )
+                }
+            }
+            if let some(g_tok_limit) = group.budget_token_limit {
+                if g_spend.total_tokens >= g_tok_limit {
+                    return ok(
+                        BudgetCheck {
+                            allowed: false,
+                            reason: some(
+                                "group token budget exceeded ({g_spend.total_tokens} >= {g_tok_limit})",
+                            ),
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if let some(d_limit) = daily_usd_limit {
+        let iso = datetime.to_iso(datetime.now())
+        let day_prefix = if iso.len() >= 10 { iso[0..10] } else { iso }
+        let d_spend = fdb.get_daily_spend(day_prefix)?
+        if d_spend.total_usd >= d_limit {
+            return ok(
+                BudgetCheck {
+                    allowed: false,
+                    reason: some(
+                        "daily USD budget exceeded ({d_spend.total_usd} >= {d_limit})",
+                    ),
+                },
+            )
+        }
+    }
+
+    return ok(BudgetCheck { allowed: true, reason: none })
+}
+
+struct ExchangeRecord {
+    sender_id: str
+    target_id: str
+    made_progress: bool
+}
+
+fn canonical_pair(a: str, b: str) -> str {
+    if a <= b {
+        return "{a}<->{b}"
+    }
+    return "{b}<->{a}"
+}
+
+/// Tracks per-room bot-to-bot exchanges and detects zero-progress ping-pong loops.
+pub class PingPongDetector {
+    history: Map[str, List[ExchangeRecord]]
+}
+
+impl PingPongDetector {
+    /// Creates a new `PingPongDetector`.
+    pub fn new() -> PingPongDetector {
+        return PingPongDetector { history: Map[str, List[ExchangeRecord]]() }
+    }
+
+    /// Records an exchange `(sender_id, target_id, made_progress)` in `room_id` and returns `true`
+    /// when two bots bounce `>= max_bounces` consecutive times with `made_progress == false`.
+    pub fn record_and_check(
+        self,
+        room_id: str,
+        sender_id: str,
+        target_id: str,
+        made_progress: bool,
+        max_bounces: int = 3,
+    ) -> bool {
+        let list = match self.history.get(room_id) {
+            some(existing) => existing
+            none => {
+                let fresh: List[ExchangeRecord] = []
+                self.history[room_id] = fresh
+                fresh
+            }
+        }
+        list.push(
+            ExchangeRecord {
+                sender_id: sender_id,
+                target_id: target_id,
+                made_progress: made_progress,
+            },
+        )
+        if list.len() > 64 {
+            let _ = list.remove(0)
+        }
+
+        if made_progress {
+            return false
+        }
+
+        let limit = if max_bounces < 1 { 1 } else { max_bounces }
+        let pair = canonical_pair(sender_id, target_id)
+        let mut consecutive = 0
+        let mut idx = list.len() - 1
+        while idx >= 0 {
+            let item = list[idx]
+            if item.made_progress {
+                break
+            }
+            if canonical_pair(item.sender_id, item.target_id) != pair {
+                break
+            }
+            consecutive += 1
+            if consecutive >= limit {
+                return true
+            }
+            idx -= 1
+        }
+        return false
+    }
+
+    /// Clears recorded exchange history for `room_id`.
+    pub fn reset_room(self, room_id: str) {
+        let _ = self.history.remove(room_id)
+    }
+}
+
+/// Returns `true` when `hop_count < max_hops`.
+pub fn check_hop_budget(hop_count: int, max_hops: int) -> bool => hop_count < max_hops

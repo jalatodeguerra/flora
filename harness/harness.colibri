@@ -1,10 +1,12 @@
 /// Cooperative cancellation flag, harness execution context, and turn outcome types.
+import json
 import core.approvals
 import core.config
 import core.drafts
 import core.events
 import core.types
 import storage.db
+import tools.tool
 
 /// Cooperative cancellation signal shared across an active turn and `/v1/threads/:id/cancel`.
 pub class CancelFlag {
@@ -33,6 +35,9 @@ pub struct LoopContext {
     pub bus: events.EventBus
     pub gatekeeper: approvals.ApprovalGatekeeper
     pub drafts: drafts.DraftStore
+    pub extra_tool_executor: (fn(str, json.Value, tool.ToolContext) -> Result[
+        tool.ToolOutput,
+    ]?)? = none
 }
 
 /// Summary outcome returned when a native (or ACP) agent turn finishes or suspends for handoff.

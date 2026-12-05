@@ -1,0 +1,171 @@
+/// Shared per-group Blackboard document store with lock enforcement and prompt-injection scanning.
+import fs
+import path
+import core.events
+import core.json_util
+import core.redaction
+import storage.db
+
+fn sanitize_segment(raw: str, label: str) -> Result[str] {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return err("{label} must not be empty")
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains("/")
+        || trimmed.contains("\\") {
+        return err("invalid {label} '{raw}': path traversal is not allowed")
+    }
+    for c in trimmed.chars() {
+        if c == '\0' {
+            return err("invalid {label} '{raw}': null byte not allowed")
+        }
+    }
+    return ok(trimmed)
+}
+
+/// Manages shared group Blackboard files under `<home>/groups/<group_name>/blackboard/<doc_name>`.
+pub class BlackboardManager {
+    pub home: str
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+}
+
+impl BlackboardManager {
+    /// Creates a new `BlackboardManager`.
+    pub fn new(home: str, db: db.FloraDb, bus: events.EventBus) -> BlackboardManager {
+        return BlackboardManager { home: home, db: db, bus: bus }
+    }
+
+    fn resolve_group(self, group_id_or_name: str) -> Result[db.RoomGroupRecord] {
+        let key = group_id_or_name.trim()
+        if key.is_empty() {
+            return err("room group identifier must not be empty")
+        }
+        if let some(g) = self.db.get_room_group(key)? {
+            return ok(g)
+        }
+        if let some(g) = self.db.get_room_group_by_name(key)? {
+            return ok(g)
+        }
+        return err("room group not found: {key}")
+    }
+
+    fn doc_paths(self, group: db.RoomGroupRecord, doc_name: str) -> Result[(str, str, str)] {
+        let safe_group = sanitize_segment(group.name, "group name")?
+        let safe_doc = sanitize_segment(doc_name, "blackboard doc name")?
+        let bb_dir = path.join(path.join(path.join(self.home, "groups"), safe_group), "blackboard")
+        let full_path = path.normalize(path.join(bb_dir, safe_doc))
+        let norm_dir = path.normalize(bb_dir)
+        if !full_path.starts_with("{norm_dir}/") && full_path != norm_dir {
+            return err("invalid blackboard doc '{doc_name}': escapes blackboard directory")
+        }
+        return ok((safe_doc, bb_dir, full_path))
+    }
+
+    fn emit_updated(self, group: db.RoomGroupRecord, rec: db.BlackboardDocRecord, actor: str) {
+        let p = json_util.obj()
+        p.set_str("group_id", group.id)
+        p.set_str("group_name", group.name)
+        p.set_str("name", rec.name)
+        p.set_str("path", rec.path)
+        p.set_bool("locked", rec.locked)
+        p.set_int("version", rec.version)
+        p.set_str("updated_by", actor)
+        let _ = self.bus.publish("blackboard_updated", none, none, none, p.to_stable_json())
+    }
+
+    /// Reads the contents of a shared Blackboard document.
+    pub fn read_doc(self, group_id_or_name: str, doc_name: str) -> Result[str] {
+        let group = self.resolve_group(group_id_or_name)?
+        let (safe_doc, _bb_dir, doc_path) = self.doc_paths(group, doc_name)?
+        let rec_opt = self.db.get_blackboard_doc(group.id, safe_doc)?
+        let target_path = match rec_opt {
+            some(rec) => rec.path
+            none      => doc_path
+        }
+        if !fs.is_file(target_path) {
+            return err("blackboard doc '{safe_doc}' not found in group '{group.name}'")
+        }
+        return fs.read(target_path)
+    }
+
+    /// Writes a shared Blackboard document. Rejects locked docs when `is_bot == true`
+    /// and scans bot writes for prompt-injection/exfiltration directives.
+    pub fn write_doc(
+        self,
+        group_id_or_name: str,
+        doc_name: str,
+        content: str,
+        actor: str,
+        is_bot: bool,
+    ) -> Result[db.BlackboardDocRecord] {
+        let group = self.resolve_group(group_id_or_name)?
+        let (safe_doc, bb_dir, doc_path) = self.doc_paths(group, doc_name)?
+
+        let existing = self.db.get_blackboard_doc(group.id, safe_doc)?
+        if let some(rec) = existing {
+            if rec.locked && is_bot {
+                return err("blackboard doc '{safe_doc}' is locked (human-writable only)")
+            }
+        }
+
+        let mut final_content = content
+        if is_bot {
+            let scan = redaction.scan_memory_write(content)
+            if !scan.safe {
+                let reason = scan.reason or "suspicious content detected"
+                return err("blackboard write rejected by security scan: {reason}")
+            }
+            final_content = redaction.scrub_text(content).text
+        }
+
+        let keep_locked = match existing {
+            some(rec) => rec.locked
+            none      => false
+        }
+
+        fs.create_dir(bb_dir)?
+        fs.write(doc_path, final_content)?
+
+        let stored = self.db.upsert_blackboard_doc(
+            group.id,
+            safe_doc,
+            doc_path,
+            keep_locked,
+            some(actor),
+        )?
+        self.emit_updated(group, stored, actor)
+        return ok(stored)
+    }
+
+    /// Locks or unlocks a shared Blackboard document and emits `blackboard_updated`.
+    pub fn set_locked(
+        self,
+        group_id_or_name: str,
+        doc_name: str,
+        locked: bool,
+        actor: str,
+    ) -> Result[db.BlackboardDocRecord] {
+        let group = self.resolve_group(group_id_or_name)?
+        let (safe_doc, _bb_dir, _doc_path) = self.doc_paths(group, doc_name)?
+        if self.db.get_blackboard_doc(group.id, safe_doc)?.is_none() {
+            return err("blackboard doc '{safe_doc}' not found in group '{group.name}'")
+        }
+        let _ = self.db.set_blackboard_locked(group.id, safe_doc, locked)?
+        let updated = match self.db.get_blackboard_doc(group.id, safe_doc)? {
+            some(rec) => rec
+            none      => return err("blackboard doc '{safe_doc}' disappeared")
+        }
+        self.emit_updated(group, updated, actor)
+        return ok(updated)
+    }
+
+    /// Lists all Blackboard document records for a group.
+    pub fn list_docs(self, group_id_or_name: str) -> Result[List[db.BlackboardDocRecord]] {
+        let group = self.resolve_group(group_id_or_name)?
+        return self.db.list_blackboard_docs(group.id)
+    }
+}

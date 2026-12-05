@@ -1,0 +1,410 @@
+/// Multi-bot room routing, @mention resolution, quiet ack suppression, cross-room handoffs,
+/// and anti-loop / budget circuit-breaker enforcement.
+import core.events
+import core.json_util
+import orchestrator.guardrails
+import storage.db
+
+fn is_slug_char(c: char) -> bool {
+    return (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_'
+}
+
+fn is_mention_boundary(prev: char) -> bool {
+    return !is_slug_char(prev) && prev != '.' && prev != '@'
+}
+
+/// Extracts `@slug` mentions (such as `@api-dev`, `@reviewer`, `@all`) from `text`,
+/// lowercased and deduplicated in order of first appearance.
+pub fn parse_mentions(text: str) -> List[str] {
+    let chars = text.chars().to_list()
+    let out: List[str] = []
+    let seen = Set[str]()
+    let mut i = 0
+    while i < chars.len() {
+        if chars[i] == '@' && (i == 0 || is_mention_boundary(chars[i - 1])) {
+            let sb = StrBuilder()
+            let mut j = i + 1
+            while j < chars.len() && is_slug_char(chars[j]) {
+                sb.push_char(chars[j])
+                j += 1
+            }
+            let slug = sb.to_str().to_lower()
+            if !slug.is_empty() && !seen.contains(slug) {
+                seen.add(slug)
+                out.push(slug)
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+/// Returns `true` if trimmed `text` equals `"NO_REPLY"` or `"ACK_SILENT"` (case-insensitive).
+pub fn is_quiet_ack(text: str) -> bool {
+    let t = text.trim().to_upper()
+    return t == "NO_REPLY" || t == "ACK_SILENT"
+}
+
+/// Wakeup directive produced by `RoomRouter` for a targeted member bot.
+pub struct WakeupAction {
+    pub room_id: str
+    pub bot_id: str
+    pub trigger_message: str
+    pub hop_count: int
+}
+
+/// Result of posting a message to a room.
+pub struct PostResult {
+    pub message: db.MessageRecord
+    pub wakeups: List[WakeupAction]
+    pub paused_reason: str? = none
+    pub suppressed: bool = false
+}
+
+/// Routes room messages, resolves `@mention` and lead wakeups, handles cross-room handoffs,
+/// and enforces budget, hop, and ping-pong guardrails.
+pub class RoomRouter {
+    pub db: db.FloraDb
+    pub bus: events.EventBus
+    pub ping_pong: guardrails.PingPongDetector
+    pub daily_usd_limit: float?
+}
+
+impl RoomRouter {
+    /// Creates a new `RoomRouter`.
+    pub fn new(
+        db: db.FloraDb,
+        bus: events.EventBus,
+        daily_usd_limit: float? = none,
+    ) -> RoomRouter {
+        return RoomRouter {
+            db: db,
+            bus: bus,
+            ping_pong: guardrails.PingPongDetector.new(),
+            daily_usd_limit: daily_usd_limit,
+        }
+    }
+
+    fn find_coordinator_bot_id(self) -> Result[str?] {
+        let bots = self.db.list_bots()?
+        for b in bots {
+            if b.is_coordinator {
+                return ok(some(b.id))
+            }
+        }
+        return ok(none)
+    }
+
+    /// Posts a message into `room_id`, persists it, emits `room_message`, enforces guardrails,
+    /// and computes targeted `WakeupAction`s.
+    pub fn post_message(
+        self,
+        room_id: str,
+        sender_type: str,
+        sender_bot_id: str?,
+        from_room_id: str?,
+        content: str,
+        hop_count: int = 0,
+        made_progress: bool = false,
+    ) -> Result[PostResult] {
+        let room = match self.db.get_room(room_id)? {
+            some(r) => r
+            none    => return err("room not found: {room_id}")
+        }
+
+        if sender_type == "bot" && is_quiet_ack(content) {
+            return ok(
+                PostResult {
+                    message: db.MessageRecord {
+                        room_id: some(room_id),
+                        sender_type: sender_type,
+                        sender_bot_id: sender_bot_id,
+                        from_room_id: from_room_id,
+                        role: "assistant",
+                        content: content,
+                    },
+                    wakeups: [],
+                    paused_reason: none,
+                    suppressed: true,
+                },
+            )
+        }
+
+        let msg_role = if sender_type == "bot" { "assistant" } else { "user" }
+        let stored_msg = self.db.append_message(
+            db.MessageRecord {
+                room_id: some(room_id),
+                sender_type: sender_type,
+                sender_bot_id: sender_bot_id,
+                from_room_id: from_room_id,
+                role: msg_role,
+                content: content,
+            },
+        )?
+
+        let msg_p = json_util.obj()
+        msg_p.set_str("message_id", stored_msg.id)
+        msg_p.set_str("room_id", room_id)
+        msg_p.set_str("sender_type", sender_type)
+        msg_p.set_str_opt("sender_bot_id", sender_bot_id)
+        msg_p.set_str_opt("from_room_id", from_room_id)
+        msg_p.set_str("content", content)
+        msg_p.set_int("hop_count", hop_count)
+        let _ = self.bus.publish(
+            "room_message",
+            sender_bot_id,
+            none,
+            some(room_id),
+            msg_p.to_stable_json(),
+        )
+
+        if room.paused {
+            return ok(
+                PostResult {
+                    message: stored_msg,
+                    wakeups: [],
+                    paused_reason: some("room is paused"),
+                },
+            )
+        }
+
+        let bcheck = guardrails.check_budget(
+            self.db,
+            some(room_id),
+            room.group_id,
+            self.daily_usd_limit,
+        )?
+        if !bcheck.allowed {
+            let reason = bcheck.reason or "budget exceeded"
+            let _ = self.db.set_room_paused(room_id, true)?
+            let bp = json_util.obj()
+            bp.set_str("room_id", room_id)
+            bp.set_str_opt("group_id", room.group_id)
+            bp.set_str("reason", reason)
+            let _ = self.bus.publish(
+                "budget_exceeded",
+                sender_bot_id,
+                none,
+                some(room_id),
+                bp.to_stable_json(),
+            )
+            return ok(
+                PostResult {
+                    message: stored_msg,
+                    wakeups: [],
+                    paused_reason: some(reason),
+                },
+            )
+        }
+
+        if !guardrails.check_hop_budget(hop_count, room.max_hops) {
+            let reason = "hop budget exceeded ({hop_count} >= {room.max_hops})"
+            let _ = self.db.set_room_paused(room_id, true)?
+            let hp = json_util.obj()
+            hp.set_str("room_id", room_id)
+            hp.set_int("hop_count", hop_count)
+            hp.set_int("max_hops", room.max_hops)
+            hp.set_str("reason", reason)
+            let _ = self.bus.publish(
+                "hop_budget_exceeded",
+                sender_bot_id,
+                none,
+                some(room_id),
+                hp.to_stable_json(),
+            )
+            return ok(
+                PostResult {
+                    message: stored_msg,
+                    wakeups: [],
+                    paused_reason: some(reason),
+                },
+            )
+        }
+
+        let members = self.db.list_room_members(room_id)?
+        let member_bots: List[(str, str)] = []
+        let name_to_id = Map[str, str]()
+        for m in members {
+            if let some(b) = self.db.get_bot_by_id(m.bot_id)? {
+                let low = b.name.to_lower()
+                member_bots.push((b.id, low))
+                name_to_id[low] = b.id
+            }
+        }
+
+        let mentions = parse_mentions(content)
+        let targets: List[str] = []
+        let target_seen = Set[str]()
+
+        let mut has_all = false
+        for m in mentions {
+            if m == "all" {
+                has_all = true
+                break
+            }
+        }
+
+        if has_all {
+            for (bid, _bname) in member_bots {
+                if some(bid) != sender_bot_id && !target_seen.contains(bid) {
+                    target_seen.add(bid)
+                    targets.push(bid)
+                }
+            }
+        } else {
+            for m in mentions {
+                if let some(bid) = name_to_id.get(m) {
+                    if some(bid) != sender_bot_id && !target_seen.contains(bid) {
+                        target_seen.add(bid)
+                        targets.push(bid)
+                    }
+                }
+            }
+            if targets.is_empty()
+                && (
+                    sender_type == "user"
+                        || sender_type == "cross_room"
+                        || sender_type == "system"
+                        || sender_type == "coordinator"
+                ) {
+                if let some(lead_id) = room.lead_bot_id {
+                    if some(lead_id) != sender_bot_id {
+                        target_seen.add(lead_id)
+                        targets.push(lead_id)
+                    }
+                }
+            }
+        }
+
+        if sender_type == "bot" && !targets.is_empty() {
+            if let some(sbid) = sender_bot_id {
+                for tid in targets {
+                    if self.ping_pong.record_and_check(room_id, sbid, tid, made_progress, 3) {
+                        let reason = "ping-pong loop detected between {sbid} and {tid} without progress"
+                        let _ = self.db.set_room_paused(room_id, true)?
+                        let coord_id = self.find_coordinator_bot_id()?
+
+                        let pp = json_util.obj()
+                        pp.set_str("room_id", room_id)
+                        pp.set_str("sender_bot_id", sbid)
+                        pp.set_str("target_bot_id", tid)
+                        pp.set_str_opt("coordinator_bot_id", coord_id)
+                        pp.set_str("reason", reason)
+                        let detail_json = pp.to_stable_json()
+
+                        let _ = self.bus.publish(
+                            "ping_pong_paused",
+                            some(sbid),
+                            none,
+                            some(room_id),
+                            detail_json,
+                        )
+                        let _ = self.db.insert_audit_log(
+                            coord_id,
+                            none,
+                            some(room_id),
+                            "ping_pong_escalation",
+                            "room_router",
+                            detail_json,
+                        )
+                        let _ = self.bus.publish(
+                            "coordinator_escalation",
+                            coord_id,
+                            none,
+                            some(room_id),
+                            detail_json,
+                        )
+
+                        return ok(
+                            PostResult {
+                                message: stored_msg,
+                                wakeups: [],
+                                paused_reason: some(reason),
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        let wakeups: List[WakeupAction] = []
+        for tid in targets {
+            wakeups.push(
+                WakeupAction {
+                    room_id: room_id,
+                    bot_id: tid,
+                    trigger_message: content,
+                    hop_count: hop_count + 1,
+                },
+            )
+        }
+
+        return ok(
+            PostResult {
+                message: stored_msg,
+                wakeups: wakeups,
+            },
+        )
+    }
+
+    /// Logs an outgoing cross-room handoff note in `from_room_id` and posts a `cross_room`
+    /// message into `target_room_id`, waking the target room's lead or `@mentioned` bot.
+    pub fn send_to_room(
+        self,
+        from_room_id: str,
+        target_room_id: str,
+        sender_bot_id: str,
+        content: str,
+        hop_count: int = 0,
+    ) -> Result[PostResult] {
+        let from_room = match self.db.get_room(from_room_id)? {
+            some(r) => r
+            none    => return err("source room not found: {from_room_id}")
+        }
+        let target_room = match self.db.get_room(target_room_id)? {
+            some(r) => r
+            none    => return err("target room not found: {target_room_id}")
+        }
+
+        let out_note = "[Cross-room -> #{target_room.name}] {content}"
+        let _ = self.db.append_message(
+            db.MessageRecord {
+                room_id: some(from_room.id),
+                sender_type: "cross_room_out",
+                sender_bot_id: some(sender_bot_id),
+                role: "assistant",
+                content: out_note,
+            },
+        )?
+
+        let out_p = json_util.obj()
+        out_p.set_str("room_id", from_room.id)
+        out_p.set_str("target_room_id", target_room.id)
+        out_p.set_str("sender_type", "cross_room_out")
+        out_p.set_str("sender_bot_id", sender_bot_id)
+        out_p.set_str("content", out_note)
+        let _ = self.bus.publish(
+            "room_message",
+            some(sender_bot_id),
+            none,
+            some(from_room.id),
+            out_p.to_stable_json(),
+        )
+
+        return self.post_message(
+            target_room.id,
+            "cross_room",
+            some(sender_bot_id),
+            some(from_room.id),
+            content,
+            hop_count,
+            true,
+        )
+    }
+}

@@ -1,0 +1,1186 @@
+/// HTTP and SSE daemon routes for room groups, locked group blackboard,
+/// multi-bot rooms, live room turn dispatch, and the shared DAG task board.
+import httpd
+import json
+import str
+import core.json_util
+import core.events
+import core.types
+import daemon.context
+import harness.harness
+import harness.native_loop
+import orchestrator.rooms
+import storage.db
+import tools.tool
+
+fn resolve_group(ctx: context.DaemonContext, raw_ref: str) -> Result[db.RoomGroupRecord] {
+    let key = raw_ref.trim()
+    if key.is_empty() {
+        return err(httpd.fail(400, "group identifier must not be empty"))
+    }
+    if let some(g) = ctx.db.get_room_group(key)? {
+        return ok(g)
+    }
+    if let some(g) = ctx.db.get_room_group_by_name(key)? {
+        return ok(g)
+    }
+    return err(httpd.fail(404, "room group not found: {key}"))
+}
+
+fn resolve_bot_ref(ctx: context.DaemonContext, raw_ref: str) -> Result[db.BotRecord] {
+    let trimmed = raw_ref.trim()
+    let clean = if trimmed.starts_with("@") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if clean.is_empty() {
+        return err(httpd.fail(400, "bot identifier must not be empty"))
+    }
+    return ctx.resolve_bot(clean)
+}
+
+fn resolve_room(
+    ctx: context.DaemonContext,
+    raw_ref: str,
+    group_id_opt: str? = none,
+) -> Result[db.RoomRecord] {
+    let trimmed = raw_ref.trim()
+    if trimmed.is_empty() {
+        return err(httpd.fail(400, "room identifier must not be empty"))
+    }
+    if let some(r) = ctx.db.get_room(trimmed)? {
+        return ok(r)
+    }
+    if let some((g_part, r_part)) = trimmed.split_once(":") {
+        let g_key = g_part.trim()
+        let r_raw = r_part.trim()
+        let r_name = if r_raw.starts_with("#") {
+            r_raw[1..r_raw.len()].trim()
+        } else {
+            r_raw
+        }
+        if !g_key.is_empty() && !r_name.is_empty() {
+            let grp = resolve_group(ctx, g_key)?
+            if let some(r) = ctx.db.get_room_by_name(some(grp.id), r_name)? {
+                return ok(r)
+            }
+            return err(httpd.fail(404, "room not found: {trimmed}"))
+        }
+    }
+
+    let clean = if trimmed.starts_with("#") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if clean.is_empty() {
+        return err(httpd.fail(400, "room identifier must not be empty"))
+    }
+
+    if let some(gid) = group_id_opt {
+        if let some(r) = ctx.db.get_room_by_name(some(gid), clean)? {
+            return ok(r)
+        }
+    }
+    if let some(r) = ctx.db.get_room_by_name(none, clean)? {
+        return ok(r)
+    }
+
+    let all_rooms = ctx.db.list_rooms(none)?
+    let matches: List[db.RoomRecord] = []
+    for r in all_rooms {
+        if r.name == clean {
+            matches.push(r)
+        }
+    }
+    if matches.len() == 1 {
+        return ok(matches[0])
+    }
+    if matches.len() > 1 {
+        return err(
+            httpd.fail(409, "ambiguous room name '{clean}'; specify room ID or group:name"),
+        )
+    }
+    return err(httpd.fail(404, "room not found: {trimmed}"))
+}
+
+fn opt_str_param(body: json.Value, key: str) -> Result[str?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(s) = val.as_str() {
+            let t = s.trim()
+            if t.is_empty() {
+                return ok(none)
+            }
+            return ok(some(t))
+        }
+        return err(httpd.fail(400, "field '{key}' must be a string or null"))
+    }
+    return ok(none)
+}
+
+fn opt_float_param(body: json.Value, key: str) -> Result[float?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(f) = val.as_float() {
+            return ok(some(f))
+        }
+        if let some(i) = val.as_int() {
+            return ok(some(float(i)))
+        }
+        return err(httpd.fail(400, "field '{key}' must be a number or null"))
+    }
+    return ok(none)
+}
+
+fn opt_int_param(body: json.Value, key: str) -> Result[int?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(i) = val.as_int() {
+            return ok(some(i))
+        }
+        return err(httpd.fail(400, "field '{key}' must be an integer or null"))
+    }
+    return ok(none)
+}
+
+fn opt_bool_param(body: json.Value, key: str, default_val: bool) -> Result[bool] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(default_val)
+        }
+        if let some(b) = val.as_bool() {
+            return ok(b)
+        }
+        return err(httpd.fail(400, "field '{key}' must be a boolean"))
+    }
+    return ok(default_val)
+}
+
+fn query_group_id(ctx: context.DaemonContext, req: httpd.Request) -> Result[str?] {
+    if let some(raw) = req.query_value("group") {
+        let t = raw.trim()
+        if !t.is_empty() {
+            let grp = resolve_group(ctx, t)?
+            return ok(some(grp.id))
+        }
+    }
+    return ok(none)
+}
+
+// ---- Live Room Wakeup Execution ----
+
+fn find_or_create_room_thread(
+    ctx: context.DaemonContext,
+    bot: db.BotRecord,
+    room: db.RoomRecord,
+) -> Result[db.ThreadRecord] {
+    let threads = ctx.db.list_bot_threads(bot.id)?
+    for t in threads {
+        if t.room_id == some(room.id) {
+            return ok(t)
+        }
+    }
+    return ctx.db.create_thread(
+        db.ThreadRecord {
+            bot_id: some(bot.id),
+            room_id: some(room.id),
+            title: "#{room.name} ({bot.name})",
+        },
+    )
+}
+
+fn parse_wakeups_from_tool_output(raw_json: str) -> List[rooms.WakeupAction] {
+    let parsed = match json.parse(raw_json) {
+        ok(v)  => v
+        err(_) => return []
+    }
+    let list = match json_util.get_list(parsed, "wakeups") {
+        some(xs) => xs
+        none     => return []
+    }
+    let out: List[rooms.WakeupAction] = []
+    for item in list {
+        let rid = json_util.get_str(item, "room_id") or ""
+        let bid = json_util.get_str(item, "bot_id") or ""
+        let msg = json_util.get_str(item, "trigger_message") or ""
+        let hops = json_util.get_int(item, "hop_count") or 0
+        if !rid.is_empty() && !bid.is_empty() {
+            out.push(
+                rooms.WakeupAction {
+                    room_id: rid,
+                    bot_id: bid,
+                    trigger_message: msg,
+                    hop_count: hops,
+                },
+            )
+        }
+    }
+    return out
+}
+
+fn build_room_loop_context(
+    ctx: context.DaemonContext,
+    current_hop_count: int,
+) -> harness.LoopContext {
+    let base_ctx = ctx.loop_context()
+    let base_exec_opt = base_ctx.extra_tool_executor
+    let wrapped_exec = fn(
+        name: str,
+        args: json.Value,
+        tctx: tool.ToolContext,
+    ) -> Result[tool.ToolOutput]? {
+        let mut effective_args = args
+        if name == "send_to_room" && args.kind() == "map" && args.get("hop_count").is_none() {
+            if let some(m) = args.as_map() {
+                let cloned = m.clone()
+                cloned["hop_count"] = json.Value.int(current_hop_count)
+                effective_args = json.Value.map(cloned)
+            }
+        }
+        let base_exec = match base_exec_opt {
+            some(ex) => ex
+            none     => return none
+        }
+        let res_opt = base_exec(name, effective_args, tctx)
+        if let some(ok(out)) = res_opt {
+            if !out.is_error
+                && (
+                    name == "send_to_room"
+                        || name == "post_to_room"
+                        || name == "task_update"
+                        || name == "manage_task"
+                ) {
+                let tool_wakeups = parse_wakeups_from_tool_output(out.content)
+                if !tool_wakeups.is_empty() {
+                    go dispatch_wakeups(ctx, tool_wakeups)
+                }
+            }
+        }
+        return res_opt
+    }
+
+    return harness.LoopContext {
+        home: base_ctx.home,
+        config: base_ctx.config,
+        db: base_ctx.db,
+        bus: base_ctx.bus,
+        gatekeeper: base_ctx.gatekeeper,
+        drafts: base_ctx.drafts,
+        extra_tool_executor: some(wrapped_exec),
+    }
+}
+
+fn run_single_wakeup(ctx: context.DaemonContext, wakeup: rooms.WakeupAction) {
+    let bot = match ctx.db.get_bot_by_id(wakeup.bot_id) {
+        ok(some(b)) => b
+        _           => return
+    }
+    let room = match ctx.db.get_room(wakeup.room_id) {
+        ok(some(r)) => r
+        _           => return
+    }
+    if room.paused {
+        return
+    }
+
+    let thread = match find_or_create_room_thread(ctx, bot, room) {
+        ok(t) => t
+        err(e) => {
+            let ep = json_util.obj()
+            ep.set_str("message", e.message())
+            let _ = ctx.bus.publish(
+                "error",
+                some(bot.id),
+                none,
+                some(room.id),
+                ep.to_stable_json(),
+            )
+            return
+        }
+    }
+
+    let mut waited = 0
+    while ctx.active_cancels.contains_key(thread.id) && waited < 600 {
+        wait(0.05)
+        waited += 1
+    }
+
+    let cancel = harness.CancelFlag.new()
+    ctx.active_cancels[thread.id] = cancel
+    defer {
+        let _ = ctx.active_cancels.remove(thread.id)
+    }
+
+    let turn_ctx = build_room_loop_context(ctx, wakeup.hop_count)
+    let outcome = match native_loop.run_native_turn(
+        turn_ctx,
+        bot,
+        thread.id,
+        wakeup.trigger_message,
+        none,
+        cancel,
+    ) {
+        ok(o) => o
+        err(e) => {
+            let _ = ctx.db.update_thread_status(thread.id, "idle", none)
+            let ep = json_util.obj()
+            ep.set_str("message", e.message())
+            let _ = ctx.bus.publish(
+                "error",
+                some(bot.id),
+                some(thread.id),
+                some(room.id),
+                ep.to_stable_json(),
+            )
+            return
+        }
+    }
+
+    if outcome.text.trim().is_empty() {
+        return
+    }
+
+    let reply_res = match ctx.orchestrator.rooms.post_message(
+        wakeup.room_id,
+        "bot",
+        some(bot.id),
+        none,
+        outcome.text,
+        wakeup.hop_count + 1,
+        outcome.steps > 1,
+    ) {
+        ok(r) => r
+        err(e) => {
+            let ep = json_util.obj()
+            ep.set_str("message", e.message())
+            let _ = ctx.bus.publish(
+                "error",
+                some(bot.id),
+                some(thread.id),
+                some(room.id),
+                ep.to_stable_json(),
+            )
+            return
+        }
+    }
+
+    if !reply_res.wakeups.is_empty() {
+        dispatch_wakeups(ctx, reply_res.wakeups)
+    }
+}
+
+fn dispatch_wakeups(ctx: context.DaemonContext, wakeups: List[rooms.WakeupAction]) {
+    for w in wakeups {
+        go run_single_wakeup(ctx, w)
+    }
+}
+
+// ---- 1. Room Groups ----
+
+fn handle_list_groups(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let groups = ctx.db.list_room_groups()?
+    let items: List[json.Value] = []
+    for g in groups {
+        items.push(ctx.group_to_json(g))
+    }
+    let out = json_util.obj()
+    out.set_list("groups", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_create_group(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let name = match json_util.get_str(body, "name") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'name'"))
+    }
+    if name.is_empty() {
+        return err(httpd.fail(400, "field 'name' must not be empty"))
+    }
+    if ctx.db.get_room_group_by_name(name)?.is_some() {
+        return err(httpd.fail(409, "room group '{name}' already exists"))
+    }
+
+    let description = (opt_str_param(body, "description")?) or ""
+    let repo_path = opt_str_param(body, "repo_path")?
+    let blueprint = opt_str_param(body, "blueprint")?
+    let budget_usd_limit = opt_float_param(body, "budget_usd_limit")?
+    let budget_token_limit = opt_int_param(body, "budget_token_limit")?
+
+    let created = ctx.db.create_room_group(
+        db.RoomGroupRecord {
+            name: name,
+            description: description,
+            repo_path: repo_path,
+            blueprint: blueprint,
+            budget_usd_limit: budget_usd_limit,
+            budget_token_limit: budget_token_limit,
+        },
+    )?
+
+    let g_val = ctx.group_to_json(created)
+    let _ = ctx.bus.publish(
+        "group_created",
+        none,
+        none,
+        none,
+        json_util.stable_encode(g_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("group", g_val)
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_get_group(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_name = req.param("id").expect("route param id")
+    let grp = resolve_group(ctx, id_or_name)?
+    let rms = ctx.db.list_rooms(some(grp.id))?
+    let room_items: List[json.Value] = []
+    for r in rms {
+        room_items.push(ctx.room_to_json(r))
+    }
+
+    let out = json_util.obj()
+    out.set_val("group", ctx.group_to_json(grp))
+    out.set_list("rooms", room_items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_delete_group(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_name = req.param("id").expect("route param id")
+    let grp = resolve_group(ctx, id_or_name)?
+    let deleted = ctx.db.delete_room_group(grp.id)?
+    if !deleted {
+        return err(httpd.fail(404, "room group not found: {id_or_name}"))
+    }
+
+    let p = json_util.obj()
+    p.set_str("id", grp.id)
+    p.set_str("name", grp.name)
+    let _ = ctx.bus.publish("group_deleted", none, none, none, p.to_stable_json())
+
+    let out = json_util.obj()
+    out.set_bool("deleted", true)
+    out.set_str("id", grp.id)
+    return ok(ctx.json_ok(out.build()))
+}
+
+// ---- 2. Group Blackboard ----
+
+fn handle_list_blackboard(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let grp = resolve_group(ctx, req.param("id").expect("route param id"))?
+    let docs = ctx.orchestrator.blackboard.list_docs(grp.id)?
+    let items: List[json.Value] = []
+    for d in docs {
+        items.push(ctx.blackboard_doc_to_json(d))
+    }
+    let out = json_util.obj()
+    out.set_list("docs", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_get_blackboard_doc(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let grp = resolve_group(ctx, req.param("id").expect("route param id"))?
+    let doc_name = req.param("doc").expect("route param doc")
+    let content = match ctx.orchestrator.blackboard.read_doc(grp.id, doc_name) {
+        ok(c) => c
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let rec_opt = ctx.db.get_blackboard_doc(grp.id, doc_name.trim())?
+    let out = json_util.obj()
+    match rec_opt {
+        some(rec) => {
+            out.set_str("name", rec.name)
+            out.set_str("content", content)
+            out.set_bool("locked", rec.locked)
+            out.set_int("version", rec.version)
+            out.set_str_opt("updated_by", rec.updated_by)
+            out.set_str("updated_at", rec.updated_at)
+        }
+        none => {
+            out.set_str("name", doc_name.trim())
+            out.set_str("content", content)
+            out.set_bool("locked", false)
+            out.set_int("version", 1)
+        }
+    }
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_put_blackboard_doc(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let grp = resolve_group(ctx, req.param("id").expect("route param id"))?
+    let doc_name = req.param("doc").expect("route param doc")
+    let body = ctx.parse_json_body(req)?
+
+    let content = match json_util.get_str(body, "content") {
+        some(c) => c
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    let actor = (opt_str_param(body, "actor")?) or "user"
+
+    let rec = match ctx.orchestrator.blackboard.write_doc(
+        grp.id,
+        doc_name,
+        content,
+        actor,
+        false,
+    ) {
+        ok(r)  => r
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+
+    let out = json_util.obj()
+    out.set_val("doc", ctx.blackboard_doc_to_json(rec))
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_lock_blackboard_doc(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let grp = resolve_group(ctx, req.param("id").expect("route param id"))?
+    let doc_name = req.param("doc").expect("route param doc")
+    let body = ctx.parse_json_body(req)?
+
+    let locked = match json_util.get_bool(body, "locked") {
+        some(b) => b
+        none    => return err(httpd.fail(400, "missing required boolean field 'locked'"))
+    }
+    let actor = (opt_str_param(body, "actor")?) or "user"
+
+    let rec = match ctx.orchestrator.blackboard.set_locked(grp.id, doc_name, locked, actor) {
+        ok(r) => r
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let out = json_util.obj()
+    out.set_val("doc", ctx.blackboard_doc_to_json(rec))
+    return ok(ctx.json_ok(out.build()))
+}
+
+// ---- 3. Rooms & Members ----
+
+fn handle_list_rooms(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let gid_opt = query_group_id(ctx, req)?
+    let rms = ctx.db.list_rooms(gid_opt)?
+    let items: List[json.Value] = []
+    for r in rms {
+        items.push(ctx.room_to_json(r))
+    }
+    let out = json_util.obj()
+    out.set_list("rooms", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_create_room(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let raw_name = match json_util.get_str(body, "name") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'name'"))
+    }
+    let clean_name = if raw_name.starts_with("#") {
+        raw_name[1..raw_name.len()].trim()
+    } else {
+        raw_name
+    }
+    if clean_name.is_empty() {
+        return err(httpd.fail(400, "field 'name' must not be empty"))
+    }
+
+    let group_ref = (opt_str_param(body, "group_id")?) or (opt_str_param(body, "group")?)
+    let gid_opt: str? = match group_ref {
+        some(gref) => some(resolve_group(ctx, gref)?.id)
+        none       => none
+    }
+
+    if ctx.db.get_room_by_name(gid_opt, clean_name)?.is_some() {
+        return err(httpd.fail(409, "room '{clean_name}' already exists"))
+    }
+
+    let lead_ref = (opt_str_param(body, "lead_bot")?) or (opt_str_param(body, "lead_bot_id")?)
+    let lead_bot_id: str? = match lead_ref {
+        some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+        none       => none
+    }
+
+    let purpose = (opt_str_param(body, "purpose")?) or ""
+    let max_hops = (opt_int_param(body, "max_hops")?) or 12
+    if max_hops <= 0 {
+        return err(httpd.fail(400, "field 'max_hops' must be a positive integer"))
+    }
+    let budget_usd_limit = opt_float_param(body, "budget_usd_limit")?
+
+    let created = ctx.db.create_room(
+        db.RoomRecord {
+            group_id: gid_opt,
+            name: clean_name,
+            purpose: purpose,
+            lead_bot_id: lead_bot_id,
+            max_hops: max_hops,
+            budget_usd_limit: budget_usd_limit,
+        },
+    )?
+
+    if let some(lid) = lead_bot_id {
+        let _ = ctx.db.add_room_member(created.id, lid, "lead")?
+    }
+
+    let r_val = ctx.room_to_json(created)
+    let _ = ctx.bus.publish(
+        "room_created",
+        lead_bot_id,
+        none,
+        some(created.id),
+        json_util.stable_encode(r_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("room", r_val)
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_get_room(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let gid_opt = query_group_id(ctx, req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"), gid_opt)?
+    let members = ctx.db.list_room_members(room.id)?
+    let member_items: List[json.Value] = []
+    for m in members {
+        member_items.push(ctx.room_member_to_json(m))
+    }
+
+    let out = json_util.obj()
+    out.set_val("room", ctx.room_to_json(room))
+    out.set_list("members", member_items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_add_room_member(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+
+    let bot_ref = match (opt_str_param(body, "bot")?) or (opt_str_param(body, "bot_id")?) {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'bot'"))
+    }
+    let bot = resolve_bot_ref(ctx, bot_ref)?
+    let role = (opt_str_param(body, "role")?) or bot.role
+
+    let member = ctx.db.add_room_member(room.id, bot.id, role)?
+    let m_val = ctx.room_member_to_json(member)
+    let _ = ctx.bus.publish(
+        "room_member_added",
+        some(bot.id),
+        none,
+        some(room.id),
+        json_util.stable_encode(m_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("member", m_val)
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_remove_room_member(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"))?
+    let bot = resolve_bot_ref(ctx, req.param("bot_id").expect("route param bot_id"))?
+
+    let removed = ctx.db.remove_room_member(room.id, bot.id)?
+    if !removed {
+        return err(httpd.fail(404, "bot '{bot.name}' is not a member of room '{room.name}'"))
+    }
+
+    let p = json_util.obj()
+    p.set_str("room_id", room.id)
+    p.set_str("bot_id", bot.id)
+    let _ = ctx.bus.publish(
+        "room_member_removed",
+        some(bot.id),
+        none,
+        some(room.id),
+        p.to_stable_json(),
+    )
+
+    let out = json_util.obj()
+    out.set_bool("removed", true)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_pause_room(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+
+    let paused = match json_util.get_bool(body, "paused") {
+        some(b) => b
+        none    => return err(httpd.fail(400, "missing required boolean field 'paused'"))
+    }
+
+    let _ = ctx.db.set_room_paused(room.id, paused)?
+    if !paused {
+        ctx.orchestrator.rooms.ping_pong.reset_room(room.id)
+    }
+
+    let updated = ctx.db.get_room(room.id)?.expect("room exists")
+    let r_val = ctx.room_to_json(updated)
+    let ev_type = if paused { "room_paused" } else { "room_resumed" }
+    let _ = ctx.bus.publish(
+        ev_type,
+        none,
+        none,
+        some(room.id),
+        json_util.stable_encode(r_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("room", r_val)
+    return ok(ctx.json_ok(out.build()))
+}
+
+// ---- 4. Live Multi-Bot Room Messaging & SSE ----
+
+fn handle_list_room_messages(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let gid_opt = query_group_id(ctx, req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"), gid_opt)?
+
+    let mut limit = match req.query_value("limit") {
+        some(s) => str.parse_int(s.trim()) or 50
+        none    => 50
+    }
+    if limit < 0 {
+        limit = 0
+    } else if limit > 500 {
+        limit = 500
+    }
+
+    let msgs = ctx.db.list_room_messages(room.id, limit)?
+    let items: List[json.Value] = []
+    for m in msgs {
+        items.push(ctx.message_to_json(m))
+    }
+
+    let out = json_util.obj()
+    out.set_list("messages", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_post_room_message(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"))?
+    let body = ctx.parse_json_body(req)?
+
+    let content = match json_util.get_str(body, "content") {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'content'"))
+    }
+    if content.trim().is_empty() {
+        return err(httpd.fail(400, "field 'content' must not be empty"))
+    }
+
+    let sender_type = ((opt_str_param(body, "sender_type")?) or "user").to_lower()
+    let sender_bot_ref = (opt_str_param(body, "sender_bot")?)
+        or (opt_str_param(body, "sender_bot_id")?)
+    let sender_bot_id: str? = match sender_bot_ref {
+        some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+        none       => none
+    }
+    let should_dispatch = opt_bool_param(body, "dispatch", true)?
+
+    let post_res = ctx.orchestrator.rooms.post_message(
+        room.id,
+        sender_type,
+        sender_bot_id,
+        none,
+        content,
+        0,
+        true,
+    )?
+
+    let dispatched = should_dispatch && !post_res.wakeups.is_empty()
+    if dispatched {
+        dispatch_wakeups(ctx, post_res.wakeups)
+    }
+
+    let out = json_util.obj()
+    out.set_val("message", ctx.message_to_json(post_res.message))
+    out.set_int("wakeups", post_res.wakeups.len())
+    out.set_str_opt("paused_reason", post_res.paused_reason)
+
+    let status = if dispatched { 202 } else { 201 }
+    return ok(context.json_response(status, out.build()))
+}
+
+fn handle_room_stream(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let gid_opt = query_group_id(ctx, req)?
+    let room = resolve_room(ctx, req.param("id").expect("route param id"), gid_opt)?
+
+    let (sub_id, ch) = ctx.bus.subscribe()
+    let ready_b = json_util.obj()
+    ready_b.set_str("status", "connected")
+    ready_b.set_str("room_id", room.id)
+    let ready_frame = "event: ready\ndata: {ready_b.to_stable_json()}\n\n"
+
+    let resp = httpd.stream(
+        200,
+        "text/event-stream",
+        fn(w) {
+            defer ctx.bus.unsubscribe(sub_id)
+            w.write_str(ready_frame)?
+            while true {
+                match task.select([ch], timeout: 15.0) {
+                    some((_, some(ev))) => {
+                        if ev.room_id == some(room.id) {
+                            w.write_str(events.format_sse(ev))?
+                        }
+                    }
+                    some((_, none)) => break
+                    none => {
+                        w.write_str(": keepalive\n\n")?
+                    }
+                }
+            }
+            return ok(())
+        },
+    )
+    resp.header("cache-control", "no-cache")
+    resp.header("x-accel-buffering", "no")
+    return ok(context.apply_cors(resp))
+}
+
+// ---- 5. Shared Task Board (DAG) ----
+
+fn handle_list_tasks(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let gid_opt = query_group_id(ctx, req)?
+
+    let status_opt: str? = match req.query_value("status") {
+        some(raw) => {
+            let st = raw.trim().to_lower()
+            if st.is_empty() {
+                none
+            } else {
+                if types.TaskStatus.from_str(st).is_none() {
+                    return err(httpd.fail(400, "invalid task status: {raw}"))
+                }
+                some(st)
+            }
+        }
+        none => none
+    }
+
+    let task_rows = ctx.db.list_tasks(gid_opt, status_opt)?
+    let items: List[json.Value] = []
+    for t in task_rows {
+        let deps = ctx.db.list_task_dependencies(t.id)?
+        items.push(ctx.task_to_json(t, some(deps)))
+    }
+    let out = json_util.obj()
+    out.set_list("tasks", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_create_task(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let group_ref = match (opt_str_param(body, "group")?) or (opt_str_param(body, "group_id")?) {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'group'"))
+    }
+    let grp = resolve_group(ctx, group_ref)?
+
+    let title = match json_util.get_str(body, "title") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'title'"))
+    }
+    if title.is_empty() {
+        return err(httpd.fail(400, "field 'title' must not be empty"))
+    }
+
+    let description = (opt_str_param(body, "description")?) or ""
+    let status = (opt_str_param(body, "status")?) or "backlog"
+
+    let room_ref = (opt_str_param(body, "room")?) or (opt_str_param(body, "room_id")?)
+    let room_id_opt: str? = match room_ref {
+        some(rref) => some(resolve_room(ctx, rref, some(grp.id))?.id)
+        none       => none
+    }
+
+    let assignee_ref = (opt_str_param(body, "assignee")?)
+        or (opt_str_param(body, "assignee_bot_id")?)
+    let assignee_opt: str? = match assignee_ref {
+        some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+        none       => none
+    }
+
+    let reviewer_ref = (opt_str_param(body, "reviewer")?)
+        or (opt_str_param(body, "reviewer_bot_id")?)
+    let reviewer_opt: str? = match reviewer_ref {
+        some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+        none       => none
+    }
+
+    let git_branch = opt_str_param(body, "git_branch")?
+    let worktree_path = opt_str_param(body, "worktree_path")?
+    let created_by = (opt_str_param(body, "created_by")?) or "user"
+
+    let created = match ctx.orchestrator.tasks.create_task(
+        grp.id,
+        title,
+        description,
+        room_id_opt,
+        assignee_opt,
+        reviewer_opt,
+        status,
+        git_branch,
+        worktree_path,
+        some(created_by),
+    ) {
+        ok(t)  => t
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+
+    let out = json_util.obj()
+    out.set_val("task", ctx.task_to_json(created, some([])))
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_patch_task(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    let mut current = match ctx.db.get_task(task_id)? {
+        some(t) => t
+        none    => return err(httpd.fail(404, "task not found: {task_id}"))
+    }
+
+    let body = ctx.parse_json_body(req)?
+    let has_assignee = body.get("assignee").is_some() || body.get("assignee_bot_id").is_some()
+    let has_reviewer = body.get("reviewer").is_some() || body.get("reviewer_bot_id").is_some()
+    if has_assignee || has_reviewer {
+        let next_assignee: str? = if has_assignee {
+            let aref = (opt_str_param(body, "assignee")?)
+                or (opt_str_param(body, "assignee_bot_id")?)
+            match aref {
+                some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+                none       => none
+            }
+        } else {
+            current.assignee_bot_id
+        }
+        let next_reviewer: str? = if has_reviewer {
+            let rref = (opt_str_param(body, "reviewer")?)
+                or (opt_str_param(body, "reviewer_bot_id")?)
+            match rref {
+                some(bref) => some(resolve_bot_ref(ctx, bref)?.id)
+                none       => none
+            }
+        } else {
+            current.reviewer_bot_id
+        }
+        let _ = ctx.db.assign_task(task_id, next_assignee, next_reviewer)?
+        if let some(refreshed) = ctx.db.get_task(task_id)? {
+            current = refreshed
+        }
+    }
+
+    let has_branch = body.get("git_branch").is_some()
+    let has_wt = body.get("worktree_path").is_some()
+    if has_branch || has_wt {
+        let next_branch = if has_branch {
+            opt_str_param(body, "git_branch")?
+        } else {
+            current.git_branch
+        }
+        let next_wt = if has_wt {
+            opt_str_param(body, "worktree_path")?
+        } else {
+            current.worktree_path
+        }
+        let _ = ctx.db.update_task_git(task_id, next_branch, next_wt)?
+        if let some(refreshed) = ctx.db.get_task(task_id)? {
+            current = refreshed
+        }
+    }
+
+    let should_dispatch = opt_bool_param(body, "dispatch", true)?
+    let mut unlocked: List[db.TaskRecord] = []
+    if let some(st_val) = body.get("status") {
+        let new_status = match st_val.as_str() {
+            some(s) => s.trim()
+            none    => return err(httpd.fail(400, "field 'status' must be a string"))
+        }
+        if new_status.is_empty() {
+            return err(httpd.fail(400, "field 'status' must not be empty"))
+        }
+        let (updated, unl) = match ctx.orchestrator.tasks.set_status(
+            task_id,
+            new_status,
+            "user",
+        ) {
+            ok(pair) => pair
+            err(e)   => return err(httpd.fail(400, e.message()))
+        }
+        current = updated
+        unlocked = unl
+
+        for ut in unlocked {
+            if let some(rid) = ut.room_id {
+                let mut prefix = ""
+                if let some(abid) = ut.assignee_bot_id {
+                    if let some(assignee) = ctx.db.get_bot_by_id(abid)? {
+                        prefix = "@{assignee.name} "
+                    }
+                }
+                let msg = "{prefix}Task '{ut.title}' ({ut.id}) is unlocked because prerequisite '{current.title}' ({current.id}) is now done."
+                let post_res = ctx.orchestrator.rooms.post_message(
+                    rid,
+                    "system",
+                    none,
+                    none,
+                    msg,
+                    0,
+                    true,
+                )?
+                if should_dispatch && !post_res.wakeups.is_empty() {
+                    dispatch_wakeups(ctx, post_res.wakeups)
+                }
+            }
+        }
+    }
+
+    let unlocked_vals: List[json.Value] = []
+    for ut in unlocked {
+        unlocked_vals.push(ctx.task_to_json(ut))
+    }
+
+    let out = json_util.obj()
+    out.set_val("task", ctx.task_to_json(current))
+    out.set_list("unlocked", unlocked_vals)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_add_task_dep(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    let body = ctx.parse_json_body(req)?
+
+    let dep_id = match (opt_str_param(body, "depends_on")?)
+        or (opt_str_param(body, "depends_on_id")?)
+        or (opt_str_param(body, "depends_on_task_id")?) {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'depends_on'"))
+    }
+
+    match ctx.orchestrator.tasks.add_dependency(task_id, dep_id) {
+        ok(_) => {}
+        err(e) => {
+            let msg = e.message()
+            if msg.contains("not found") {
+                return err(httpd.fail(404, msg))
+            }
+            return err(httpd.fail(400, msg))
+        }
+    }
+
+    let out = json_util.obj()
+    out.set_str("task_id", task_id)
+    out.set_str("depends_on", dep_id)
+    return ok(ctx.json_ok(out.build()))
+}
+
+/// Registers group, blackboard, room, room messaging/SSE, and task DAG routes on `router`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/v1/groups", fn(req) => handle_list_groups(ctx, req))
+    router.post("/v1/groups", fn(req) => handle_create_group(ctx, req))
+    router.get("/v1/groups/:id", fn(req) => handle_get_group(ctx, req))
+    router.delete("/v1/groups/:id", fn(req) => handle_delete_group(ctx, req))
+
+    router.get("/v1/groups/:id/blackboard", fn(req) => handle_list_blackboard(ctx, req))
+    router.get("/v1/groups/:id/blackboard/:doc", fn(req) => handle_get_blackboard_doc(ctx, req))
+    router.put("/v1/groups/:id/blackboard/:doc", fn(req) => handle_put_blackboard_doc(ctx, req))
+    router.post(
+        "/v1/groups/:id/blackboard/:doc/lock",
+        fn(req) => handle_lock_blackboard_doc(ctx, req),
+    )
+
+    router.get("/v1/rooms", fn(req) => handle_list_rooms(ctx, req))
+    router.post("/v1/rooms", fn(req) => handle_create_room(ctx, req))
+    router.get("/v1/rooms/:id", fn(req) => handle_get_room(ctx, req))
+    router.post("/v1/rooms/:id/members", fn(req) => handle_add_room_member(ctx, req))
+    router.delete(
+        "/v1/rooms/:id/members/:bot_id",
+        fn(req) => handle_remove_room_member(ctx, req),
+    )
+    router.post("/v1/rooms/:id/pause", fn(req) => handle_pause_room(ctx, req))
+
+    router.get("/v1/rooms/:id/messages", fn(req) => handle_list_room_messages(ctx, req))
+    router.post("/v1/rooms/:id/messages", fn(req) => handle_post_room_message(ctx, req))
+    router.get("/v1/rooms/:id/stream", fn(req) => handle_room_stream(ctx, req))
+
+    router.get("/v1/tasks", fn(req) => handle_list_tasks(ctx, req))
+    router.post("/v1/tasks", fn(req) => handle_create_task(ctx, req))
+    router.patch("/v1/tasks/:id", fn(req) => handle_patch_task(ctx, req))
+    router.post("/v1/tasks/:id/deps", fn(req) => handle_add_task_dep(ctx, req))
+}

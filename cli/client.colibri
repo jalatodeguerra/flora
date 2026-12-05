@@ -120,7 +120,8 @@ fn extract_http_error(status: int, body: str) -> str {
     return "HTTP {status}: {snippet}"
 }
 
-fn parse_sse_json(raw_data: str) -> json.Value {
+/// Parses an SSE `data:` JSON string, unwrapping `EventBus` `{event_type, payload}` envelopes.
+pub fn parse_sse_json(raw_data: str) -> json.Value {
     let trimmed = raw_data.trim()
     if trimmed.is_empty() {
         return json.Value.map(Map[str, json.Value]())
@@ -166,6 +167,7 @@ fn sse_reader_worker(
     timeout_secs: float,
     ready_ch: Channel[str],
     ev_ch: Channel[(str, str)],
+    stop_on_terminal: bool = true,
 ) {
     defer ev_ch.close()
 
@@ -208,7 +210,7 @@ fn sse_reader_worker(
                             let _ = ready_ch.try_send("")
                         }
                         ev_ch.send((ev_name, raw_data))
-                        if is_terminal_sse_event(ev_name) {
+                        if stop_on_terminal && is_terminal_sse_event(ev_name) {
                             break
                         }
                     }
@@ -251,6 +253,23 @@ fn sse_reader_worker(
 
     if !signalled_ready {
         let _ = ready_ch.try_send("ERR:stream closed before ready")
+    }
+}
+
+fn strip_room_hash(name: str) -> str {
+    let t = name.trim()
+    if t.starts_with("#") {
+        return t[1..t.len()].trim()
+    }
+    return t
+}
+
+fn set_trimmed_opt(b: json_util.ObjBuilder, key: str, val: str?) {
+    if let some(s) = val {
+        let t = s.trim()
+        if !t.is_empty() {
+            b.set_str(key, t)
+        }
     }
 }
 
@@ -802,5 +821,437 @@ impl FloraClient {
 
         group.cancel()
         return ok(())
+    }
+
+    // ---- Groups, Blackboard, Rooms & Tasks (/v1) ----
+
+    /// `GET /v1/groups`
+    pub fn list_groups(self) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/groups")?
+        return ok(extract_list(doc, ["groups", "items"]))
+    }
+
+    /// `POST /v1/groups`
+    pub fn create_group(
+        self,
+        name: str,
+        description: str? = none,
+        repo_path: str? = none,
+        budget_usd_limit: float? = none,
+        budget_token_limit: int? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("name", name.trim())
+        set_trimmed_opt(b, "description", description)
+        set_trimmed_opt(b, "repo_path", repo_path)
+        b.set_float_opt("budget_usd_limit", budget_usd_limit)
+        b.set_int_opt("budget_token_limit", budget_token_limit)
+        return self.post_json("/v1/groups", some(b.build()))
+    }
+
+    /// `GET /v1/groups/:id`
+    pub fn get_group(self, id_or_name: str) -> Result[json.Value] => self.get_json(
+        "/v1/groups/{url.encode(id_or_name)}",
+    )
+
+    /// `DELETE /v1/groups/:id`
+    pub fn delete_group(self, id_or_name: str) -> Result[json.Value] => self.delete_json(
+        "/v1/groups/{url.encode(id_or_name)}",
+    )
+
+    /// `GET /v1/groups/:id/blackboard`
+    pub fn list_blackboard(self, group: str) -> Result[List[json.Value]] {
+        let doc = self.get_json("/v1/groups/{url.encode(group)}/blackboard")?
+        return ok(extract_list(doc, ["docs", "items"]))
+    }
+
+    /// `GET /v1/groups/:id/blackboard/:doc`
+    pub fn read_blackboard(self, group: str, doc_name: str) -> Result[json.Value] => self.get_json(
+        "/v1/groups/{url.encode(group)}/blackboard/{url.encode(doc_name)}",
+    )
+
+    /// `PUT /v1/groups/:id/blackboard/:doc`
+    pub fn write_blackboard(
+        self,
+        group: str,
+        doc_name: str,
+        content: str,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("content", content)
+        return self.put_json(
+            "/v1/groups/{url.encode(group)}/blackboard/{url.encode(doc_name)}",
+            b.build(),
+        )
+    }
+
+    /// `POST /v1/groups/:id/blackboard/:doc/lock`
+    pub fn lock_blackboard(
+        self,
+        group: str,
+        doc_name: str,
+        locked: bool,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_bool("locked", locked)
+        return self.post_json(
+            "/v1/groups/{url.encode(group)}/blackboard/{url.encode(doc_name)}/lock",
+            some(b.build()),
+        )
+    }
+
+    /// `GET /v1/rooms` with optional `group` filter.
+    pub fn list_rooms(self, group: str? = none) -> Result[List[json.Value]] {
+        let path_q = match group {
+            some(g) => {
+                let gt = g.trim()
+                if gt.is_empty() {
+                    "/v1/rooms"
+                } else {
+                    "/v1/rooms?{url.format_query([("group", gt)])}"
+                }
+            }
+            none => "/v1/rooms"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["rooms", "items"]))
+    }
+
+    /// `POST /v1/rooms`
+    pub fn create_room(
+        self,
+        name: str,
+        group: str? = none,
+        purpose: str? = none,
+        lead_bot: str? = none,
+        max_hops: int? = none,
+        budget_usd_limit: float? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("name", strip_room_hash(name))
+        set_trimmed_opt(b, "group", group)
+        set_trimmed_opt(b, "purpose", purpose)
+        set_trimmed_opt(b, "lead_bot", lead_bot)
+        b.set_int_opt("max_hops", max_hops)
+        b.set_float_opt("budget_usd_limit", budget_usd_limit)
+        return self.post_json("/v1/rooms", some(b.build()))
+    }
+
+    /// `GET /v1/rooms/:id`
+    pub fn get_room(self, room_id: str) -> Result[json.Value] => self.get_json(
+        "/v1/rooms/{url.encode(room_id)}",
+    )
+
+    /// `POST /v1/rooms/:id/members`
+    pub fn add_room_member(
+        self,
+        room_id: str,
+        bot: str,
+        role: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("bot", bot.trim())
+        set_trimmed_opt(b, "role", role)
+        return self.post_json("/v1/rooms/{url.encode(room_id)}/members", some(b.build()))
+    }
+
+    /// `DELETE /v1/rooms/:id/members/:bot_id`
+    pub fn remove_room_member(self, room_id: str, bot_id: str) -> Result[json.Value] {
+        return self.delete_json(
+            "/v1/rooms/{url.encode(room_id)}/members/{url.encode(bot_id)}",
+        )
+    }
+
+    /// `POST /v1/rooms/:id/pause`
+    pub fn pause_room(self, room_id: str, paused: bool) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_bool("paused", paused)
+        return self.post_json("/v1/rooms/{url.encode(room_id)}/pause", some(b.build()))
+    }
+
+    /// `GET /v1/rooms/:id/messages?limit=`
+    pub fn list_room_messages(self, room_id: str, limit: int = 50) -> Result[List[json.Value]] {
+        let qs = url.format_query([("limit", limit.to_str())])
+        let doc = self.get_json("/v1/rooms/{url.encode(room_id)}/messages?{qs}")?
+        return ok(extract_list(doc, ["messages", "items"]))
+    }
+
+    /// `POST /v1/rooms/:id/messages`
+    pub fn post_room_message(self, room_id: str, content: str) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("content", content)
+        return self.post_json("/v1/rooms/{url.encode(room_id)}/messages", some(b.build()))
+    }
+
+    /// Opens `GET /v1/rooms/:id/stream` and invokes `on_sse_event` for each parsed SSE frame
+    /// until the stream closes (EOF).
+    pub fn stream_room(
+        self,
+        room_id: str,
+        on_sse_event: fn(str, json.Value),
+    ) -> Result[()] {
+        let stream_url = self.full_url("/v1/rooms/{url.encode(room_id)}/stream")
+        let hdrs = self.build_headers(false, "text/event-stream")
+        let stream = flora_native.http_stream_open(
+            "GET",
+            stream_url,
+            hdrs,
+            "",
+            self.stream_timeout_secs,
+        )?
+        defer stream.close()
+
+        let status = stream.status()
+        if status < 200 || status >= 300 {
+            let body = stream.read_all() or ""
+            return err(error(extract_http_error(status, body)))
+        }
+
+        let mut current_event = ""
+        let data_lines: List[str] = []
+
+        while true {
+            match stream.read_line()? {
+                some(line) => {
+                    if line == "" {
+                        if !data_lines.is_empty() || !current_event.is_empty() {
+                            let ev_name = if current_event.is_empty() {
+                                "message"
+                            } else {
+                                current_event
+                            }
+                            let raw_data = data_lines.join("\n")
+                            current_event = ""
+                            data_lines.clear()
+
+                            on_sse_event(ev_name, parse_sse_json(raw_data))
+                        }
+                    } else if line.starts_with(":") {
+                        continue
+                    } else if line.starts_with("event:") {
+                        current_event = line[6..line.len()].trim()
+                    } else if line.starts_with("data:") {
+                        let after = line[5..line.len()]
+                        let val = if after.starts_with(" ") {
+                            after[1..after.len()]
+                        } else {
+                            after
+                        }
+                        data_lines.push(val)
+                    }
+                }
+                none => {
+                    if !data_lines.is_empty() || !current_event.is_empty() {
+                        let ev_name = if current_event.is_empty() {
+                            "message"
+                        } else {
+                            current_event
+                        }
+                        let raw_data = data_lines.join("\n")
+                        on_sse_event(ev_name, parse_sse_json(raw_data))
+                    }
+                    break
+                }
+            }
+        }
+        return ok(())
+    }
+
+    /// Opens `GET /v1/rooms/:id/stream` in a background coroutine under `group`, waits for the
+    /// initial SSE frame (`ready`), and returns the `(event_name, raw_data)` channel.
+    pub fn spawn_room_stream(
+        self,
+        room_id: str,
+        group: CoGroup,
+    ) -> Result[Channel[(str, str)]] {
+        let stream_url = self.full_url("/v1/rooms/{url.encode(room_id)}/stream")
+        let hdrs = self.build_headers(false, "text/event-stream")
+        let ready_ch = Channel[str](capacity: 1)
+        let ev_ch = Channel[(str, str)](capacity: 128)
+
+        group.go(
+            sse_reader_worker(
+                stream_url,
+                hdrs,
+                self.stream_timeout_secs,
+                ready_ch,
+                ev_ch,
+                false,
+            ),
+        )
+
+        let ready_status = ready_ch.recv() or "ERR:room stream aborted before ready"
+        if ready_status.starts_with("ERR:") {
+            group.cancel()
+            return err(error(ready_status[4..ready_status.len()]))
+        }
+        return ok(ev_ch)
+    }
+
+    /// Resolves `"payments/#backend"`, `"payments/backend"`, `"#backend"`, or a direct room ID
+    /// to a canonical room ID by querying `list_rooms`.
+    pub fn resolve_room_ref(self, ref: str) -> Result[str] {
+        let raw = ref.trim()
+        if raw.is_empty() {
+            return err(error("room reference must not be empty"))
+        }
+
+        if let some((g_raw, r_raw)) = raw.split_once("/") {
+            let g = g_raw.trim()
+            let r_name = strip_room_hash(r_raw)
+            if g.is_empty() || r_name.is_empty() {
+                return err(error("invalid room reference '{ref}'"))
+            }
+            let g_low = g.to_lower()
+            let r_low = r_name.to_lower()
+            let rooms = self.list_rooms(some(g))?
+
+            let mut fallback_id: str? = none
+            for rm in rooms {
+                let rid = json_util.get_str(rm, "id") or ""
+                if rid.is_empty() {
+                    continue
+                }
+                let rname = strip_room_hash(json_util.get_str(rm, "name") or "")
+                let name_matches = rname.to_lower() == r_low || rid == r_name
+                if !name_matches {
+                    continue
+                }
+
+                let gname = json_util.get_str(rm, "group_name")
+                    or (json_util.get_str(rm, "group") or "")
+                let gid = json_util.get_str(rm, "group_id") or ""
+
+                if (!gname.is_empty() && gname.trim().to_lower() == g_low)
+                    || (!gid.is_empty() && gid.trim().to_lower() == g_low) {
+                    return ok(rid)
+                }
+                if gname.is_empty() && fallback_id.is_none() {
+                    fallback_id = some(rid)
+                }
+            }
+            if let some(fid) = fallback_id {
+                return ok(fid)
+            }
+            return err(error("room '{ref}' not found"))
+        }
+
+        let rooms = self.list_rooms(none)?
+        if raw.starts_with("#") {
+            let target = strip_room_hash(raw)
+            if target.is_empty() {
+                return err(error("invalid room reference '{ref}'"))
+            }
+            let t_low = target.to_lower()
+            let matches: List[str] = []
+            for rm in rooms {
+                let rid = json_util.get_str(rm, "id") or ""
+                let rname = strip_room_hash(json_util.get_str(rm, "name") or "")
+                if !rid.is_empty() && rname.to_lower() == t_low {
+                    matches.push(rid)
+                }
+            }
+            if matches.len() == 1 {
+                return ok(matches[0])
+            }
+            if matches.len() > 1 {
+                return err(error("ambiguous room '{ref}': specify <group>/{raw}"))
+            }
+            return err(error("room '{ref}' not found"))
+        }
+
+        // Direct room ID first, then unique unprefixed room name
+        for rm in rooms {
+            let rid = json_util.get_str(rm, "id") or ""
+            if rid == raw {
+                return ok(rid)
+            }
+        }
+        let raw_low = raw.to_lower()
+        let name_matches: List[str] = []
+        for rm in rooms {
+            let rid = json_util.get_str(rm, "id") or ""
+            let rname = strip_room_hash(json_util.get_str(rm, "name") or "")
+            if !rid.is_empty() && rname.to_lower() == raw_low {
+                name_matches.push(rid)
+            }
+        }
+        if name_matches.len() == 1 {
+            return ok(name_matches[0])
+        }
+        if name_matches.len() > 1 {
+            return err(error("ambiguous room '{ref}': specify <group>/#{raw}"))
+        }
+        return err(error("room '{ref}' not found"))
+    }
+
+    /// `GET /v1/tasks` with optional `group` and `status` filters.
+    pub fn list_tasks(
+        self,
+        group: str? = none,
+        status: str? = none,
+    ) -> Result[List[json.Value]] {
+        let pairs: List[(str, str)] = []
+        if let some(g) = group {
+            let gt = g.trim()
+            if !gt.is_empty() {
+                pairs.push(("group", gt))
+            }
+        }
+        if let some(st) = status {
+            let st_t = st.trim()
+            if !st_t.is_empty() {
+                pairs.push(("status", st_t))
+            }
+        }
+        let path_q = if pairs.is_empty() {
+            "/v1/tasks"
+        } else {
+            "/v1/tasks?{url.format_query(pairs)}"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["tasks", "items"]))
+    }
+
+    /// `POST /v1/tasks`
+    pub fn create_task(
+        self,
+        group: str,
+        title: str,
+        description: str? = none,
+        room: str? = none,
+        assignee: str? = none,
+        reviewer: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("group", group.trim())
+        b.set_str("title", title.trim())
+        set_trimmed_opt(b, "description", description)
+        set_trimmed_opt(b, "room", room)
+        set_trimmed_opt(b, "assignee", assignee)
+        set_trimmed_opt(b, "reviewer", reviewer)
+        return self.post_json("/v1/tasks", some(b.build()))
+    }
+
+    /// `PATCH /v1/tasks/:id`
+    pub fn update_task(
+        self,
+        task_id: str,
+        status: str? = none,
+        assignee: str? = none,
+        reviewer: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        set_trimmed_opt(b, "status", status)
+        set_trimmed_opt(b, "assignee", assignee)
+        set_trimmed_opt(b, "reviewer", reviewer)
+        return self.patch_json("/v1/tasks/{url.encode(task_id)}", b.build())
+    }
+
+    /// `POST /v1/tasks/:id/deps`
+    pub fn add_task_dep(self, task_id: str, depends_on: str) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("depends_on", depends_on.trim())
+        return self.post_json("/v1/tasks/{url.encode(task_id)}/deps", some(b.build()))
     }
 }
