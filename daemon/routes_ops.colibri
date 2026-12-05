@@ -125,6 +125,19 @@ fn handle_health(ctx: context.DaemonContext, _req: httpd.Request) -> Result[http
     return ok(ctx.json_ok(b.build()))
 }
 
+fn trigger_shutdown_async(ctx: context.DaemonContext) {
+    wait(0.02)
+    ctx.request_shutdown()
+}
+
+fn handle_shutdown(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let b = json_util.obj()
+    b.set_bool("stopping", true)
+    go trigger_shutdown_async(ctx)
+    return ok(ctx.json_ok(b.build()))
+}
+
 fn handle_stats(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
     ctx.require_auth(req)?
     let mut bot_filter: str? = none
@@ -358,6 +371,7 @@ fn handle_list_audit(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
 /// Registers all operational, catalog, rules, telemetry, audit, and SSE event routes on `router`.
 pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.get("/v1/health", fn(req) => handle_health(ctx, req))
+    router.post("/v1/shutdown", fn(req) => handle_shutdown(ctx, req))
     router.get("/v1/stats", fn(req) => handle_stats(ctx, req))
     router.get("/v1/audit", fn(req) => handle_list_audit(ctx, req))
     router.get("/v1/rules", fn(req) => handle_get_rules(ctx, req))

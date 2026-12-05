@@ -9,6 +9,7 @@ import core.config
 import core.json_util
 import core.memory
 import core.redaction
+import core.skills
 import core.types
 import harness.harness
 import providers.cache_policy
@@ -620,6 +621,108 @@ Reply with a single word on the first line: allow, ask, or deny."""
     }
 }
 
+fn build_turn_distillation_summary(
+    user_text: str,
+    tool_summaries: List[str],
+    final_text: str,
+) -> str {
+    let clean_user = redaction.scrub_text(user_text.trim()).text
+    let clean_final = redaction.scrub_text(final_text.trim()).text
+    let sb = StrBuilder()
+    sb.push("User goal: {summarize_args(clean_user)}\n")
+    sb.push("Executed tools ({tool_summaries.len()}):\n")
+    for s in tool_summaries {
+        sb.push("- {redaction.scrub_text(s).text}\n")
+    }
+    sb.push("Final outcome: {summarize_args(clean_final)}")
+    return sb.to_str()
+}
+
+fn maybe_distill_post_turn(
+    ctx: harness.LoopContext,
+    bot: db.BotRecord,
+    profile_dir: str,
+    thread_id: str,
+    room_id: str?,
+    tool_calls_executed: int,
+    user_text: str,
+    tool_summaries: List[str],
+    final_text: str,
+) {
+    if !bot.learning_enabled || tool_calls_executed < 4 {
+        return
+    }
+    let raw_fm = match bot.fast_model {
+        some(fm) => fm.trim()
+        none     => return
+    }
+    if raw_fm.is_empty() {
+        return
+    }
+
+    let resolved_fm = config.resolve_alias(ctx.config, raw_fm)
+    let (parsed_pid, fm_model_id) = registry.parse_model_ref(resolved_fm)
+    let pid = if parsed_pid.is_empty() { bot.provider_id } else { parsed_pid }
+    let (spec, api_key) = resolve_provider_spec(ctx.config, pid)
+    if api_key.is_none() && is_default_remote_url(spec) {
+        return
+    }
+
+    let turn_summary = build_turn_distillation_summary(user_text, tool_summaries, final_text)
+    let res = skills.maybe_distill_skill(
+        profile_dir,
+        bot.id,
+        bot.name,
+        ctx.bus,
+        turn_summary,
+        fn(prompt) {
+            let req = provider.TurnRequest {
+                provider_id: spec.id,
+                model_id: fm_model_id,
+                thread_id: "{thread_id}:skill_distill",
+                system_frozen: "You are a skill distillation analyzer. Output either NO_SKILL or a single JSON object.",
+                tools: [],
+                history: [provider.ChatMsg.user(prompt)],
+                max_tokens: some(1024),
+                temperature: some(0.0),
+            }
+            let turn_r = registry.execute_turn(spec, api_key, req, 20.0, fn(_ev) {})?
+            return ok(turn_r.text)
+        },
+    )
+
+    match res {
+        ok(some(saved_path)) => {
+            let d = json_util.obj()
+            d.set_str("fast_model", resolved_fm)
+            d.set_str("skill_path", saved_path)
+            d.set_int("tool_calls_executed", tool_calls_executed)
+            let _ = ctx.gatekeeper.log_audit(
+                some(bot.id),
+                some(thread_id),
+                room_id,
+                "skill_learned",
+                "fast_model:{resolved_fm}",
+                d.to_stable_json(),
+            )
+        }
+        ok(none) => {}
+        err(e) => {
+            let d = json_util.obj()
+            d.set_str("fast_model", resolved_fm)
+            d.set_str("error", e.message())
+            let _ = ctx.gatekeeper.log_audit(
+                some(bot.id),
+                some(thread_id),
+                room_id,
+                "skill_distill_skipped",
+                "fast_model:{resolved_fm}",
+                d.to_stable_json(),
+            )
+        }
+    }
+}
+
 fn emit_done_event(
     ctx: harness.LoopContext,
     bot_id: str,
@@ -830,6 +933,8 @@ pub fn run_native_turn(
     let mut last_reasoning = ""
     let mut last_finish = "stop"
     let mut steps_run = 0
+    let mut tool_calls_executed = 0
+    let tool_summaries: List[str] = []
     let mut prev_hash_for_turn: str? = some(curr_prefix_hash)
 
     let total_steps = if max_steps < 1 { 1 } else { max_steps }
@@ -967,6 +1072,17 @@ pub fn run_native_turn(
 
         if turn_res.tool_calls.is_empty() {
             let _ = ctx.db.update_thread_status(thread_id, "idle", none)?
+            maybe_distill_post_turn(
+                ctx,
+                bot,
+                profile_dir,
+                thread_id,
+                cur_thread.room_id,
+                tool_calls_executed,
+                user_text,
+                tool_summaries,
+                last_text,
+            )
             emit_done_event(
                 ctx,
                 bot.id,
@@ -1258,6 +1374,12 @@ pub fn run_native_turn(
                 tc.name,
                 safe_content,
                 out.is_error,
+            )
+
+            tool_calls_executed += 1
+            let status_tag = if out.is_error { "err" } else { "ok" }
+            tool_summaries.push(
+                "{tool_calls_executed}. {tc.name}({summarize_args(tc.arguments_json)}) -> {status_tag}",
             )
 
             if out.marks_tainted {

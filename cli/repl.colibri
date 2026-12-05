@@ -272,6 +272,7 @@ class StreamRenderState {
     in_reasoning: bool = false
     saw_error: bool = false
     thread_id: str
+    handoff_note: str? = none
 }
 
 fn flush_stream_line(st: StreamRenderState) {
@@ -293,38 +294,78 @@ fn extract_delta_text(data: json.Value) -> str {
         )
 }
 
-fn handle_inline_approval(c: client.FloraClient, aid: str) {
-    io.write(format.yellow("Approve '{aid}'? [y=once / t=thread / b=bot / n=deny / Enter=skip]: "))
+fn prompt_inline_approval(aid: str, tool: str, summary: str) -> (bool, str)? {
+    let tool_lbl = if tool.is_empty() { "action" } else { tool }
+    let sum_lbl = if summary.is_empty() { "" } else { " ({summary})" }
+    io.write(
+        format.yellow(
+            "Approve {tool_lbl}{sum_lbl} [{aid}]? [y]es once / [t]hread / [b]ot / [n]o / [Enter=skip]: ",
+        ),
+    )
     match io.read_line() {
         ok(some(ans)) => {
             let ch = ans.trim().to_lower()
             if ch == "y" || ch == "yes" || ch == "once" {
-                match c.resolve_approval(aid, true, "once", none) {
-                    ok(_)  => print(format.green("Approved {aid} (once)."))
-                    err(e) => print(format.red("error resolving approval: {e.message()}"))
-                }
+                return some((true, "once"))
             } else if ch == "t" || ch == "thread" {
-                match c.resolve_approval(aid, true, "thread", none) {
-                    ok(_)  => print(format.green("Approved {aid} (thread)."))
-                    err(e) => print(format.red("error resolving approval: {e.message()}"))
-                }
+                return some((true, "thread"))
             } else if ch == "b" || ch == "bot" {
-                match c.resolve_approval(aid, true, "bot", none) {
-                    ok(_)  => print(format.green("Approved {aid} (bot)."))
-                    err(e) => print(format.red("error resolving approval: {e.message()}"))
-                }
+                return some((true, "bot"))
             } else if ch == "n" || ch == "no" || ch == "deny" {
-                match c.resolve_approval(aid, false, "once", none) {
-                    ok(_)  => print(format.yellow("Denied {aid}."))
-                    err(e) => print(format.red("error resolving approval: {e.message()}"))
-                }
-            } else {
-                print(format.dim("Left pending. Use '/approve {aid}' or 'flora approve {aid}'."))
+                return some((false, "once"))
             }
+            print(format.dim("Left pending. Use '/approve {aid}' or 'flora approve {aid}'."))
+            return none
         }
         _ => {
             print(format.dim("Pending approval {aid}. Run: flora approve {aid}"))
+            return none
         }
+    }
+}
+
+fn prompt_inline_handoff(note: str) -> str? {
+    io.write(
+        format.yellow(
+            "Handoff required ({note}). Resume now? [y/note to resume, Enter/n=skip]: ",
+        ),
+    )
+    match io.read_line() {
+        ok(some(ans)) => {
+            let trimmed = ans.trim()
+            let low = trimmed.to_lower()
+            if low.is_empty()
+                || low == "n"
+                || low == "no"
+                || low == "skip"
+                || low == "q"
+                || low == "quit" {
+                return none
+            }
+            if low == "y" || low == "yes" {
+                return some("")
+            }
+            return some(trimmed)
+        }
+        _ => return none
+    }
+}
+
+fn resolve_approval_async(
+    c: client.FloraClient,
+    aid: str,
+    approved: bool,
+    scope: str,
+) {
+    match c.resolve_approval(aid, approved, scope, none) {
+        ok(_) => {
+            if approved {
+                print(format.green("Approved {aid} ({scope})."))
+            } else {
+                print(format.yellow("Denied {aid}."))
+            }
+        }
+        err(e) => print(format.red("error resolving approval: {e.message()}"))
     }
 }
 
@@ -335,6 +376,8 @@ fn render_sse_event(
     ev_name: str,
     data: json.Value,
     interactive: bool,
+    approval_group: CoGroup,
+    on_approval: (fn(str, str, str) -> (bool, str)?)?,
 ) {
     match ev_name {
         "ready" => {}
@@ -404,8 +447,18 @@ fn render_sse_event(
             let summary = json_util.get_str(data, "summary")
                 or (json_util.get_str(data, "action_summary") or "")
             print(format.yellow("[APPROVAL REQUIRED] id={aid} tool={tool}: {summary}"))
-            if interactive && aid != "unknown" {
-                handle_inline_approval(c, aid)
+            if aid != "unknown" {
+                let decision: (bool, str)? = match on_approval {
+                    some(cb) => cb(aid, tool, summary)
+                    none => if interactive {
+                        prompt_inline_approval(aid, tool, summary)
+                    } else {
+                        none
+                    }
+                }
+                if let some((approved, scope)) = decision {
+                    approval_group.go(resolve_approval_async(c, aid, approved, scope))
+                }
             }
         }
         "handoff_required" => {
@@ -416,8 +469,9 @@ fn render_sse_event(
                         or (json_util.get_str(data, "reason") or "Manual intervention required.")
                 )
             let tid = json_util.get_str(data, "thread_id") or st.thread_id
+            st.thread_id = tid
+            st.handoff_note = some(note)
             print(format.yellow("[HANDOFF REQUIRED] {note}"))
-            print(format.dim("Resume when ready: flora resume {tid}"))
         }
         "done" => {
             flush_stream_line(st)
@@ -442,6 +496,8 @@ fn render_sse_event(
 }
 
 /// Sends `content` on `thread_id` and renders the streaming SSE turn output.
+/// When `on_approval` / `on_handoff` are provided (or `interactive` is true),
+/// resolves approvals inline in a coroutine and optionally resumes handoffs.
 /// Returns `ok(true)` if an SSE `error` event was received, `ok(false)` otherwise.
 pub fn stream_turn_and_render(
     c: client.FloraClient,
@@ -449,17 +505,79 @@ pub fn stream_turn_and_render(
     content: str,
     model_override: str?,
     interactive: bool,
+    on_approval: (fn(str, str, str) -> (bool, str)?)? = none,
+    on_handoff: (fn(str) -> str?)? = none,
 ) -> Result[bool] {
     let st = StreamRenderState { thread_id: thread_id }
+    let approval_group = CoGroup()
+    defer approval_group.join_all()
+
     c.send_and_stream(
         thread_id,
         content,
         model_override,
         fn(ev_name, data) {
-            render_sse_event(c, st, ev_name, data, interactive)
+            render_sse_event(
+                c,
+                st,
+                ev_name,
+                data,
+                interactive,
+                approval_group,
+                on_approval,
+            )
         },
     )?
+    approval_group.join_all()
     flush_stream_line(st)
+
+    while true {
+        let note = match st.handoff_note {
+            some(n) => n
+            none    => break
+        }
+        st.handoff_note = none
+        let resume_decision: str? = match on_handoff {
+            some(cb) => cb(note)
+            none => if interactive {
+                prompt_inline_handoff(note)
+            } else {
+                none
+            }
+        }
+        match resume_decision {
+            some(resume_note) => {
+                let trimmed_note = resume_note.trim()
+                let note_opt: str? = if trimmed_note.is_empty() {
+                    none
+                } else {
+                    some(trimmed_note)
+                }
+                c.resume_and_stream(
+                    st.thread_id,
+                    note_opt,
+                    fn(ev_name, data) {
+                        render_sse_event(
+                            c,
+                            st,
+                            ev_name,
+                            data,
+                            interactive,
+                            approval_group,
+                            on_approval,
+                        )
+                    },
+                )?
+                approval_group.join_all()
+                flush_stream_line(st)
+            }
+            none => {
+                print(format.dim("Resume when ready: flora resume {st.thread_id}"))
+                break
+            }
+        }
+    }
+
     return ok(st.saw_error)
 }
 

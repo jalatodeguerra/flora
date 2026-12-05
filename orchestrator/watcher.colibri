@@ -1,0 +1,165 @@
+/// Stale-task watcher for detecting stalled `in_progress` / `in_review` tasks and emitting
+/// deduplicated follow-up nudges on `EventBus`.
+import datetime
+import core.events
+import core.json_util
+import storage.db
+
+/// Alert describing a task whose `updated_at` timestamp has exceeded the staleness threshold.
+pub struct StaleAlert {
+    pub task_id: str
+    pub group_id: str
+    pub room_id: str? = none
+    pub title: str
+    pub status: str
+    pub assignee_bot_id: str? = none
+    pub stale_secs: int
+}
+
+fn is_watchable_status(status: str) -> bool {
+    return status == "in_progress" || status == "in_review"
+}
+
+fn is_older_than_threshold(age_secs: int, stale_threshold_secs: int) -> bool {
+    if stale_threshold_secs <= 0 {
+        return age_secs > 0
+    }
+    return age_secs >= stale_threshold_secs
+}
+
+fn collect_stale_entries(
+    fdb: db.FloraDb,
+    now_unix: int,
+    stale_threshold_secs: int,
+) -> Result[List[(StaleAlert, str)]] {
+    let tasks = fdb.list_tasks(none, none)?
+    let out: List[(StaleAlert, str)] = []
+    for t in tasks {
+        if !is_watchable_status(t.status) {
+            continue
+        }
+        let raw_ts = t.updated_at.trim()
+        if raw_ts.is_empty() {
+            continue
+        }
+        let updated_dt = match datetime.parse_iso(raw_ts) {
+            ok(dt) => dt
+            err(_) => continue
+        }
+        let updated_unix = int(datetime.to_unix(updated_dt))
+        let age_secs = now_unix - updated_unix
+        if is_older_than_threshold(age_secs, stale_threshold_secs) {
+            out.push(
+                (
+                    StaleAlert {
+                        task_id: t.id,
+                        group_id: t.group_id,
+                        room_id: t.room_id,
+                        title: t.title,
+                        status: t.status,
+                        assignee_bot_id: t.assignee_bot_id,
+                        stale_secs: age_secs,
+                    },
+                    raw_ts,
+                ),
+            )
+        }
+    }
+    return ok(out)
+}
+
+/// Scans `in_progress` and `in_review` tasks whose `updated_at` is older than `stale_threshold_secs`.
+pub fn find_stale_tasks(
+    fdb: db.FloraDb,
+    now_unix: int,
+    stale_threshold_secs: int = 14400,
+) -> Result[List[StaleAlert]] {
+    let entries = collect_stale_entries(fdb, now_unix, stale_threshold_secs)?
+    let out: List[StaleAlert] = []
+    for (alert, _ts) in entries {
+        out.push(alert)
+    }
+    return ok(out)
+}
+
+/// Deduplicated watcher tracking `(task_id, updated_at)` states so unchanged stale tasks
+/// emit `stale_task_nudge` once until their `updated_at` changes.
+pub class StaleTaskWatcher {
+    nudged_states: Map[str, str]
+}
+
+impl StaleTaskWatcher {
+    /// Creates a new `StaleTaskWatcher`.
+    pub fn new() -> StaleTaskWatcher {
+        return StaleTaskWatcher { nudged_states: Map[str, str]() }
+    }
+
+    /// Returns the number of `(task_id, updated_at)` states currently tracked as nudged.
+    pub fn tracked_count(self) -> int => self.nudged_states.len()
+
+    /// Clears deduplication state for `task_id`.
+    pub fn clear_task(self, task_id: str) {
+        let _ = self.nudged_states.remove(task_id)
+    }
+
+    /// Sweeps tasks at `now_unix`, emitting `stale_task_nudge` on `bus` at most once per
+    /// `(task_id, updated_at)` state, and returns the newly-nudged alerts.
+    pub fn sweep(
+        self,
+        fdb: db.FloraDb,
+        bus: events.EventBus,
+        now_unix: int,
+        stale_threshold_secs: int = 14400,
+    ) -> Result[List[StaleAlert]] {
+        let entries = collect_stale_entries(fdb, now_unix, stale_threshold_secs)?
+        let emitted: List[StaleAlert] = []
+
+        for (alert, updated_at) in entries {
+            if self.nudged_states.get(alert.task_id) == some(updated_at) {
+                continue
+            }
+            self.nudged_states[alert.task_id] = updated_at
+
+            let p = json_util.obj()
+            p.set_str("task_id", alert.task_id)
+            p.set_str("group_id", alert.group_id)
+            p.set_str_opt("room_id", alert.room_id)
+            p.set_str("title", alert.title)
+            p.set_str("status", alert.status)
+            p.set_str_opt("assignee_bot_id", alert.assignee_bot_id)
+            p.set_int("stale_secs", alert.stale_secs)
+            p.set_str("updated_at", updated_at)
+
+            let _ = bus.publish(
+                "stale_task_nudge",
+                alert.assignee_bot_id,
+                none,
+                alert.room_id,
+                p.to_stable_json(),
+            )
+            emitted.push(alert)
+        }
+
+        return ok(emitted)
+    }
+}
+
+/// Cooperative background watcher loop polling every `poll_secs` until `stop_ch` signals/closes.
+pub fn run_watcher_loop(
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    stop_ch: Channel[bool],
+    poll_secs: float = 60.0,
+    stale_threshold_secs: int = 14400,
+) {
+    let interval = if poll_secs <= 0.01 { 0.05 } else { poll_secs }
+    let watcher = StaleTaskWatcher.new()
+    while true {
+        match task.select([stop_ch], timeout: interval) {
+            some(_) => break
+            none    => {}
+        }
+        let now_unix = int(datetime.to_unix(datetime.now()))
+        let _ = watcher.sweep(fdb, bus, now_unix, stale_threshold_secs)
+    }
+}

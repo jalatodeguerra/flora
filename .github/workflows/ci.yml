@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+  pull_request:
+    branches:
+      - dev
+      - main
+
+env:
+  COLIBRI_REV: d60b96ec8bda18940f2191a057b42786d51a1289
+
+jobs:
+  rust-native:
+    name: Rust Native (flora-native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/flora-native
+
+      - name: Clone Colibri at pinned revision
+        run: |
+          git clone https://github.com/jalatodeguerra/Colibri.git "${{ runner.temp }}/colibri"
+          git -C "${{ runner.temp }}/colibri" checkout "${{ env.COLIBRI_REV }}"
+
+      - name: Run cargo test on native/flora-native
+        run: |
+          cargo test \
+            --manifest-path native/flora-native/Cargo.toml \
+            --config "patch.crates-io.colibri-runtime.path=\"${{ runner.temp }}/colibri/crates/colibri-runtime\""
+
+      - name: Run cargo clippy on native/flora-native
+        run: |
+          cargo clippy \
+            --manifest-path native/flora-native/Cargo.toml \
+            --config "patch.crates-io.colibri-runtime.path=\"${{ runner.temp }}/colibri/crates/colibri-runtime\"" \
+            --all-targets -- -D warnings
+
+  colibri-check-and-test:
+    name: Colibri Format, Check & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Colibri CLI binary
+        id: cache-colibri-bin
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/colibri-bin
+          key: ${{ runner.os }}-colibri-cli-${{ env.COLIBRI_REV }}
+
+      - name: Cache Cargo and Colibri package artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cache/colibri
+          key: ${{ runner.os }}-colibri-deps-${{ env.COLIBRI_REV }}-${{ hashFiles('colibri.toml', 'colibri.lock', 'colibri.rust.lock', 'native/flora-native/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-colibri-deps-${{ env.COLIBRI_REV }}-
+
+      - name: Build Colibri CLI from pinned revision
+        if: steps.cache-colibri-bin.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/jalatodeguerra/Colibri.git "${{ runner.temp }}/colibri"
+          git -C "${{ runner.temp }}/colibri" checkout "${{ env.COLIBRI_REV }}"
+          cargo install --path "${{ runner.temp }}/colibri/crates/colibri-cli" --locked --root "${HOME}/.local/colibri-bin"
+
+      - name: Add Colibri CLI to PATH
+        run: echo "${HOME}/.local/colibri-bin/bin" >> "${GITHUB_PATH}"
+
+      - name: Check Colibri formatting
+        run: colibri fmt --check
+
+      - name: Type-check Colibri package
+        run: colibri check
+
+      - name: Run Colibri test suite
+        run: colibri test

@@ -1,0 +1,654 @@
+/// Wave 1A tests: graceful `/v1/shutdown`, `flora daemon stop`, auto-daemon lifecycle,
+/// and inline approval / handoff resolution during `stream_turn_and_render`.
+import fs
+import http
+import httpd
+import json
+import os
+import path
+import str
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import core.scheduler
+import daemon.context
+import daemon.runtime
+import daemon.server
+import storage.db
+import cli.app
+import cli.client
+import cli.repl
+
+fn test_server_guard(
+    srv: httpd.Server,
+    bus: events.EventBus,
+    sched_stop: Channel[bool],
+    seconds: float,
+) {
+    wait(seconds)
+    let _ = sched_stop.try_send(true)
+    sched_stop.close()
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn new_test_context(
+    tmp: str,
+    token: str,
+    cfg: config.FloraConfig,
+) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+fn auth_json_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn json_resp(status: int, val: json.Value) -> httpd.Response {
+    let r = httpd.text(status, json_util.stable_encode(val))
+    r.header("content-type", "application/json; charset=utf-8")
+    return r
+}
+
+fn parse_req_json(req: httpd.Request) -> json.Value {
+    let raw = req.text() or ""
+    if raw.trim().is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return json.parse(raw) or json.Value.map(Map[str, json.Value]())
+}
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+// ---- Test 1: POST /v1/shutdown auth, response, and graceful exit in CoGroup ----
+
+fn shutdown_watcher_for_test(
+    shutdown_ch: Channel[bool],
+    sched_stop: Channel[bool],
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+    events_log: List[str],
+) {
+    if let some(_) = shutdown_ch.recv() {
+        events_log.push("shutdown_ch_recv")
+        let _ = sched_stop.try_send(true)
+        sched_stop.close()
+        ctx.cancel_all_turns()
+        ctx.bus.close_all()
+        srv.stop(5.0)
+        events_log.push("srv_stopped")
+    }
+}
+
+fn client_test_http_shutdown(
+    base: str,
+    token: str,
+    results: List[str],
+) {
+    // 1. Without bearer token -> 401
+    let r_noauth = http.request("POST", "{base}/v1/shutdown", Map[str, str](), "").expect("noauth")
+    assert_eq(r_noauth.status, 401)
+    results.push("401_noauth")
+
+    // 2. With invalid bearer token -> 401
+    let r_bad = http
+        .request(
+            "POST",
+            "{base}/v1/shutdown",
+            {"authorization": "Bearer wrong-token"},
+            "",
+        )
+        .expect("bad auth")
+    assert_eq(r_bad.status, 401)
+    results.push("401_badauth")
+
+    // 3. With valid bearer token -> 200 {"stopping": true} and triggers shutdown
+    let r_ok = http
+        .request("POST", "{base}/v1/shutdown", auth_json_headers(token), "")
+        .expect("valid shutdown")
+    assert_eq(r_ok.status, 200)
+    let doc = json.parse(r_ok.body).expect("parse shutdown json")
+    assert_eq(json_util.get_bool(doc, "stopping"), some(true))
+    results.push("200_ok")
+}
+
+test "M7 UX 1: POST /v1/shutdown enforces Bearer auth, returns 200 stopping=true, and gracefully exits live httpd" {
+    let tmp = fs.make_temp_dir("flora_m7_t1_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let token = "m7-shutdown-secret"
+    let cfg = config.FloraConfig.default()
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    runtime.write_pid_file(tmp, srv.addr(), "local").expect("write pid")
+    assert(fs.is_file(runtime.pid_file_path(tmp)))
+
+    let shutdown_ch = ctx.shutdown_ch.expect("default shutdown_ch")
+    let sched_stop = Channel[bool](capacity: 1)
+    let events_log: List[str] = []
+    let results: List[str] = []
+
+    let group = CoGroup()
+    group.go(test_server_guard(srv, ctx.bus, sched_stop, 10.0))
+    group.go(shutdown_watcher_for_test(shutdown_ch, sched_stop, ctx, srv, events_log))
+    group.go(
+        scheduler.run_scheduler_loop(
+            ctx.db,
+            ctx.bus,
+            sched_stop,
+            fn(_r) {},
+            15.0,
+        ),
+    )
+    group.go(client_test_http_shutdown("http://{srv.addr()}", token, results))
+
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    let _ = sched_stop.try_send(true)
+    sched_stop.close()
+    shutdown_ch.close()
+    group.join_all()
+    runtime.remove_pid_file(tmp)
+
+    assert_eq(results, ["401_noauth", "401_badauth", "200_ok"])
+    assert(events_log.contains("shutdown_ch_recv"))
+    assert(events_log.contains("srv_stopped"))
+    assert(!fs.is_file(runtime.pid_file_path(tmp)))
+}
+
+// ---- Test 2: flora daemon stop CLI command & --help ----
+
+fn client_test_cli_daemon_stop(
+    tmp: str,
+    stop_out: List[str],
+) {
+    app
+        .run_with_output(["daemon", "stop", "--home", tmp], fn(s) { stop_out.push(s) })
+        .expect("flora daemon stop")
+}
+
+test "M7 UX 2: flora daemon stop CLI calls POST /v1/shutdown, reports clean shutdown, and updates --help" {
+    let tmp = fs.make_temp_dir("flora_m7_t2_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    // Check --help & daemon --help output
+    let help_out: List[str] = []
+    app.run_with_output(["--help"], fn(s) { help_out.push(s) }).expect("--help")
+    let help_txt = help_out.join("\n")
+    assert(help_txt.contains("daemon stop [--home D]"))
+    assert(help_txt.contains("--no-auto-daemon"))
+
+    let dhelp_out: List[str] = []
+    app.run_with_output(["daemon", "--help"], fn(s) { dhelp_out.push(s) }).expect("daemon --help")
+    assert(dhelp_out.join("\n").contains("flora daemon stop [--home <dir>]"))
+
+    let token = "m7-cli-stop-token"
+    fs.write(path.join(tmp, "daemon.token"), "{token}\n").expect("write token")
+
+    let mut cfg = config.FloraConfig.default()
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("port")
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = str.parse_int(port_str).expect("parse port")
+    config.save_config(tmp, cfg).expect("save config")
+
+    let shutdown_ch = ctx.shutdown_ch.expect("shutdown_ch")
+    let sched_stop = Channel[bool](capacity: 1)
+    let events_log: List[str] = []
+    let stop_out: List[str] = []
+
+    let group = CoGroup()
+    group.go(test_server_guard(srv, ctx.bus, sched_stop, 10.0))
+    group.go(shutdown_watcher_for_test(shutdown_ch, sched_stop, ctx, srv, events_log))
+    group.go(client_test_cli_daemon_stop(tmp, stop_out))
+
+    srv.serve(server.build_handler(ctx)).expect("serve")
+    shutdown_ch.close()
+    group.join_all()
+
+    let joined = stop_out.join("\n")
+    assert(joined.contains("Stopping florad"), "unexpected output: {joined}")
+    assert(events_log.contains("shutdown_ch_recv"))
+}
+
+// ---- Test 3: Inline approval resolution in stream_turn_and_render against real florad ----
+
+class MockApprovalLlmState {
+    step: int = 0
+}
+
+fn run_inline_approval_client(
+    base: str,
+    token: str,
+    tmp: str,
+    ws: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+    mock_srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+
+    let c = client.FloraClient.new(base, token, "local", 15.0)
+
+    // Create a strict-policy bot so write_file triggers approval_required
+    let bot_req = json_util.obj()
+    bot_req.set_str("name", "strict-dev")
+    bot_req.set_str("model", "deepseek/deepseek-chat")
+    bot_req.set_str("approval_policy", "strict")
+    bot_req.set_str("workspace_path", ws)
+    let _ = c.create_bot(bot_req.build()).expect("create strict bot")
+
+    let thr = c.create_thread("strict-dev", "Inline approval turn", none).expect("create thread")
+    let tid = json_util.get_str(thr, "id") or ""
+    assert(!tid.is_empty())
+
+    let seen_approvals: List[(str, str, str)] = []
+    let saw_err = repl
+        .stream_turn_and_render(
+            c,
+            tid,
+            "Write approval_ok.txt",
+            none,
+            false,
+            some(
+                fn(aid, tool, summary) {
+                    seen_approvals.push((aid, tool, summary))
+                    return some((true, "once"))
+                },
+            ),
+            none,
+        )
+        .expect("stream_turn_and_render inline approval")
+
+    assert(!saw_err)
+    assert_eq(seen_approvals.len(), 1)
+    let (resolved_aid, resolved_tool, _) = seen_approvals[0]
+    assert(!resolved_aid.is_empty())
+    assert_eq(resolved_tool, "write_file")
+
+    // Verify tool actually executed after inline approval and wrote file
+    let out_file = path.join(ws, "approval_ok.txt")
+    assert(fs.is_file(out_file), "expected write_file output at {out_file}")
+    assert_eq(fs.read(out_file).expect("read file"), "inline approved!")
+
+    // Verify approval row was persisted as approved/once
+    let apr = ctx.db.get_approval(resolved_aid).expect("db get_approval").expect("approval row")
+    assert_eq(apr.status, "approved")
+    assert_eq(apr.decision_scope, some("once"))
+
+    // Verify assistant message was stored after tool completion
+    let msgs = c.list_messages(tid, 50).expect("list messages")
+    assert(msgs.len() >= 3)
+    let last_msg = msgs[msgs.len() - 1]
+    assert_eq(json_util.get_str(last_msg, "role"), some("assistant"))
+    assert_eq(json_util.get_str(last_msg, "content"), some("File written cleanly!"))
+}
+
+test "M7 UX 3: stream_turn_and_render resolves approval_required inline via coroutine and finishes turn seamlessly" {
+    let tmp = fs.make_temp_dir("flora_m7_t3_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    let ws = path.join(tmp, "workspace")
+    fs.create_dir(ws).expect("mkdir ws")
+
+    let llm_state = MockApprovalLlmState {}
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            let idx = llm_state.step
+            llm_state.step += 1
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 0 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-a1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_w1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"approval_ok.txt\",\"content\":\"inline approved!\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-a1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":15,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":50}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-a2","choices":[{"index":0,"delta":{"role":"assistant","content":"File written cleanly!"},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"id":"cmpl-a2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":8,"prompt_cache_hit_tokens":70,"prompt_cache_miss_tokens":20}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{mock_srv.addr()}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-deepseek-key"),
+        enabled: true,
+    }
+
+    let token = "m7-inline-apr-tok"
+    let ctx = new_test_context(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon")
+    let sched_stop = Channel[bool](capacity: 1)
+
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(test_server_guard(daemon_srv, ctx.bus, sched_stop, 15.0))
+    group.go(
+        run_inline_approval_client(
+            "http://{daemon_srv.addr()}",
+            token,
+            tmp,
+            ws,
+            ctx,
+            daemon_srv,
+            mock_srv,
+        ),
+    )
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+// ---- Test 4: Inline handoff callback + ensure_local_daemon fast-path, opt-out & live auto-spawn ----
+
+class MockHandoffState {
+    turn: int = 0
+    resume_notes: List[str] = []
+}
+
+fn run_handoff_and_fastpath_client(
+    base: str,
+    token: str,
+    tmp: str,
+    srv: httpd.Server,
+    state: MockHandoffState,
+) {
+    defer srv.stop(0.0)
+    let c = client.FloraClient.new(base, token, "local", 10.0)
+
+    // 1. Handoff -> on_handoff returns note -> automatically resumes & completes
+    let handoff_notes: List[str] = []
+    let saw_err_1 = repl
+        .stream_turn_and_render(
+            c,
+            "thr_handoff_1",
+            "Log into portal",
+            none,
+            false,
+            none,
+            some(
+                fn(note) {
+                    handoff_notes.push(note)
+                    return some("2FA completed")
+                },
+            ),
+        )
+        .expect("stream handoff resume")
+    assert(!saw_err_1)
+    assert_eq(handoff_notes, ["Complete 2FA challenge"])
+    assert_eq(state.resume_notes, ["2FA completed"])
+
+    // 2. Handoff -> on_handoff returns none -> skips resume cleanly
+    let saw_err_2 = repl
+        .stream_turn_and_render(
+            c,
+            "thr_handoff_2",
+            "Wait for user",
+            none,
+            false,
+            none,
+            some(fn(_note) => none),
+        )
+        .expect("stream handoff skip")
+    assert(!saw_err_2)
+    assert_eq(state.resume_notes.len(), 1)
+
+    // 3. ensure_local_daemon fast-path when daemon is already healthy
+    client.ensure_local_daemon(tmp, some(["/nonexistent-should-not-spawn"])).expect(
+        "fast-path healthy daemon",
+    )
+}
+
+test "M7 UX 4: inline handoff resume callback and ensure_local_daemon fast-path, opt-out, and auto-spawn" {
+    let tmp = fs.make_temp_dir("flora_m7_t4_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_no_auto = os.env("FLORA_NO_AUTO_DAEMON") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_NO_AUTO_DAEMON", prev_no_auto)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_NO_AUTO_DAEMON", "")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "m7-handoff-tok"
+    fs.write(path.join(tmp, "daemon.token"), "{token}\n").expect("write token")
+
+    let post_sig = Channel[str](capacity: 8)
+    let state = MockHandoffState {}
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/health",
+        fn(_req) => ok(json_resp(200, json.parse(r#"{"status":"ok"}"#).expect("h"))),
+    )
+    router.get(
+        "/v1/threads/:id/stream",
+        fn(req) {
+            let tid = req.param("id") or "thr_handoff_1"
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    w.write_str("event: ready\ndata: " + r#"{"status":"connected"}"# + "\n\n")?
+                    let kind = post_sig.recv() or ""
+                    if kind == "msg" {
+                        let hp = json_util.obj()
+                        hp.set_str("thread_id", tid)
+                        hp.set_str("note", "Complete 2FA challenge")
+                        w.write_str("event: handoff_required\ndata: {hp.to_stable_json()}\n\n")?
+                    } else if kind == "resume" {
+                        w.write_str(
+                            "event: text_delta\ndata: " +
+                                r#"{"text":"Portal verified and done."}"# +
+                                "\n\n",
+                        )?
+                        w.write_str(
+                            "event: done\ndata: " + r#"{"finish_reason":"stop"}"# + "\n\n",
+                        )?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    router.post(
+        "/v1/threads/:id/messages",
+        fn(_req) {
+            state.turn += 1
+            post_sig.send("msg")
+            return ok(json_resp(202, json.parse(r#"{"status":"running"}"#).expect("202")))
+        },
+    )
+    router.post(
+        "/v1/threads/:id/resume",
+        fn(req) {
+            let body = parse_req_json(req)
+            state.resume_notes.push(json_util.get_str(body, "note") or "")
+            post_sig.send("resume")
+            return ok(json_resp(202, json.parse(r#"{"status":"running"}"#).expect("202")))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(run_handoff_and_fastpath_client("http://{srv.addr()}", token, tmp, srv, state))
+    srv.serve(router.handler()).expect("serve mock")
+    group.cancel()
+
+    // 4. Opt-out via FLORA_NO_AUTO_DAEMON=1 on an unreachable local port
+    let tmp_off = fs.make_temp_dir("flora_m7_t4_off_").expect("temp dir off")
+    defer {
+        let _ = fs.remove_tree(tmp_off)
+    }
+    let free_probe = httpd.listen("127.0.0.1:0").expect("probe free port")
+    let (_, free_port_str) = free_probe.addr().rsplit_once(":").expect("free port")
+    let free_port = str.parse_int(free_port_str).expect("parse free port")
+    free_probe.stop(0.0)
+
+    let mut off_cfg = config.FloraConfig.default()
+    off_cfg.daemon_host = "127.0.0.1"
+    off_cfg.daemon_port = free_port
+    config.save_config(tmp_off, off_cfg).expect("save off_cfg")
+
+    os.set_env("FLORA_NO_AUTO_DAEMON", "1")
+    client.ensure_local_daemon(tmp_off, some(["/nonexistent-should-not-spawn"])).expect(
+        "FLORA_NO_AUTO_DAEMON=1 skips spawn",
+    )
+    os.set_env("FLORA_NO_AUTO_DAEMON", "")
+
+    // 4b. --no-auto-daemon flag skips auto-spawn and immediately fails on unreachable daemon
+    let no_auto_res = app.run_with_output(
+        ["send", "chief", "hello", "--no-auto-daemon", "--home", tmp_off],
+        fn(_s) {},
+    )
+    assert(no_auto_res.is_err())
+    assert(!fs.is_file(runtime.pid_file_path(tmp_off)))
+
+    // 5. Remote mode opt-out (active_remote != "local")
+    off_cfg.remotes["cloud"] = config.RemoteProfile {
+        name: "cloud",
+        url: "http://127.0.0.1:{free_port}",
+        token: some("tok"),
+        token_env: none,
+    }
+    off_cfg.active_remote = "cloud"
+    config.save_config(tmp_off, off_cfg).expect("save remote cfg")
+    client.ensure_local_daemon(tmp_off, some(["/nonexistent-should-not-spawn"])).expect(
+        "remote profile skips local auto-daemon",
+    )
+
+    // 6. Live detached auto-daemon spawn + flora daemon stop lifecycle
+    let tmp_live = fs.make_temp_dir("flora_m7_t4_live_").expect("temp dir live")
+    defer {
+        let _ = fs.remove_tree(tmp_live)
+    }
+    let live_probe = httpd.listen("127.0.0.1:0").expect("probe live port")
+    let (_, live_port_str) = live_probe.addr().rsplit_once(":").expect("live port")
+    let live_port = str.parse_int(live_port_str).expect("parse live port")
+    live_probe.stop(0.0)
+
+    let mut live_cfg = config.FloraConfig.default()
+    live_cfg.daemon_host = "127.0.0.1"
+    live_cfg.daemon_port = live_port
+    config.save_config(tmp_live, live_cfg).expect("save live_cfg")
+
+    defer {
+        if let ok(c) = client.FloraClient.from_home(tmp_live, 1.0) {
+            let _ = c.stop_daemon()
+        }
+    }
+
+    client.ensure_local_daemon(tmp_live, some(["colibri", "run", ".", "--"])).expect(
+        "ensure_local_daemon auto-spawns detached florad",
+    )
+    assert(fs.is_file(runtime.pid_file_path(tmp_live)), "daemon.pid must exist after auto-spawn")
+    let live_c = client.FloraClient.from_home(tmp_live, 3.0).expect("client from live home")
+    let health = live_c.health().expect("health after auto-spawn")
+    assert_eq(json_util.get_str(health, "status"), some("ok"))
+
+    let stop_lines: List[str] = []
+    app
+        .run_with_output(["daemon", "stop", "--home", tmp_live], fn(s) { stop_lines.push(s) })
+        .expect("stop auto-spawned daemon")
+    assert(stop_lines.join("\n").contains("Stopping florad"))
+
+    // Wait briefly for detached daemon to exit and remove daemon.pid
+    let mut cleaned = false
+    for _ in 0..30 {
+        if !fs.is_file(runtime.pid_file_path(tmp_live)) {
+            cleaned = true
+            break
+        }
+        wait(0.05)
+    }
+    assert(cleaned, "daemon.pid should be removed after flora daemon stop")
+}

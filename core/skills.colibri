@@ -1,0 +1,366 @@
+/// Hermes-style self-improving skill distillation, security validation, and restorable archiving.
+import fs
+import json
+import path
+import core.events
+import core.json_util
+import core.memory
+import core.redaction
+
+/// Structured skill extracted from a multi-step agent turn for persistence as `SKILL.md`.
+pub struct DistilledSkill {
+    pub slug: str
+    pub name: str
+    pub description: str
+    pub body: str
+}
+
+/// Sanitizes a proposed skill slug into lowercase `[a-z0-9-]` kebab-case,
+/// preventing path traversal (`/`, `\`, `..`) and hidden dot-directories.
+pub fn sanitize_slug(raw: str) -> str {
+    let sb = StrBuilder()
+    let mut prev_dash = false
+    for c in raw.trim().to_lower().chars() {
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            sb.push_char(c)
+            prev_dash = false
+        } else if !prev_dash {
+            sb.push_char('-')
+            prev_dash = true
+        }
+    }
+    let mut slug = sb.to_str()
+    while slug.starts_with("-") {
+        slug = slug[1..slug.len()]
+    }
+    while slug.ends_with("-") {
+        slug = slug[0..(slug.len() - 1)]
+    }
+    if slug == "archived" && raw.trim().starts_with(".") {
+        return ""
+    }
+    return slug
+}
+
+fn contains_traversal_tokens(raw: str) -> bool {
+    let t = raw.trim()
+    return t.contains("..") || t.contains("\\") || t.contains("\0") || t.starts_with("/")
+}
+
+fn strip_code_fences(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("```") {
+        return t
+    }
+    let lines = t.lines()
+    if lines.len() < 2 {
+        return t
+    }
+    let mut end_idx = lines.len()
+    if lines[end_idx - 1].trim() == "```" {
+        end_idx -= 1
+    }
+    let out: List[str] = []
+    for i in 1..end_idx {
+        out.push(lines[i])
+    }
+    return out.join("\n").trim()
+}
+
+fn extract_json_object_slice(raw: str) -> str? {
+    let t = raw.trim()
+    if t.starts_with(r"{") && t.ends_with(r"}") {
+        return some(t)
+    }
+    let first = match t.find(r"{") {
+        some(i) => i
+        none    => return none
+    }
+    let chars = t.chars().to_list()
+    let mut last_byte = -1
+    let mut byte_idx = 0
+    for c in chars {
+        let clen = c.to_str().len()
+        if c == '}' {
+            last_byte = byte_idx + clen
+        }
+        byte_idx += clen
+    }
+    if last_byte > first {
+        return some(t[first..last_byte])
+    }
+    return none
+}
+
+fn strip_yaml_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return t[1..(t.len() - 1)]
+        }
+    }
+    return t
+}
+
+fn parse_markdown_skill_block(raw: str) -> DistilledSkill? {
+    let lines = raw.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return none
+    }
+    let mut slug = ""
+    let mut name = ""
+    let mut description = ""
+    let mut idx = 1
+    let mut closed = false
+    while idx < lines.len() {
+        let line = lines[idx].trim()
+        idx += 1
+        if line == "---" {
+            closed = true
+            break
+        }
+        if let some((k, v)) = line.split_once(":") {
+            let key = k.trim().to_lower()
+            let val = strip_yaml_quotes(v)
+            if key == "slug" && slug.is_empty() {
+                slug = val
+            } else if key == "name" && name.is_empty() {
+                name = val
+            } else if key == "description" && description.is_empty() {
+                description = val
+            }
+        }
+    }
+    if !closed {
+        return none
+    }
+    let body_lines: List[str] = []
+    for i in idx..lines.len() {
+        body_lines.push(lines[i])
+    }
+    let body = body_lines.join("\n").trim()
+    let eff_slug = sanitize_slug(if slug.trim().is_empty() { name } else { slug })
+    if eff_slug.is_empty() || (body.is_empty() && description.trim().is_empty()) {
+        return none
+    }
+    let eff_name = if name.trim().is_empty() { eff_slug } else { name.trim() }
+    return some(
+        DistilledSkill {
+            slug: eff_slug,
+            name: eff_name,
+            description: description.trim(),
+            body: body,
+        },
+    )
+}
+
+/// Parses `fast_model` distillation output: returns `none` for `NO_SKILL`,
+/// or `some(DistilledSkill)` for a valid JSON or YAML-frontmatter markdown skill block.
+pub fn parse_distilled_skill(raw_text: str) -> DistilledSkill? {
+    let trimmed = strip_code_fences(raw_text)
+    if trimmed.is_empty() {
+        return none
+    }
+    let upper = trimmed.to_upper()
+    if upper == "NO_SKILL" || upper == "NO_SKILL." || upper.starts_with("NO_SKILL\n") {
+        return none
+    }
+
+    if let some(json_slice) = extract_json_object_slice(trimmed) {
+        if let ok(parsed) = json.parse(json_slice) {
+            if parsed.as_map().is_some() {
+                let raw_slug = (json_util.get_str(parsed, "slug") or "").trim()
+                let raw_name = (json_util.get_str(parsed, "name") or "").trim()
+                let raw_desc = (json_util.get_str(parsed, "description") or "").trim()
+                let raw_body = (
+                    json_util.get_str(parsed, "body") or json_util.get_str(parsed, "content") or ""
+                ).trim()
+
+                let eff_slug = sanitize_slug(if raw_slug.is_empty() { raw_name } else { raw_slug })
+                if eff_slug.is_empty() {
+                    return none
+                }
+                if raw_body.is_empty() && raw_desc.is_empty() {
+                    return none
+                }
+                let eff_name = if raw_name.is_empty() { eff_slug } else { raw_name }
+                return some(
+                    DistilledSkill {
+                        slug: eff_slug,
+                        name: eff_name,
+                        description: raw_desc,
+                        body: raw_body,
+                    },
+                )
+            }
+        }
+    }
+
+    return parse_markdown_skill_block(trimmed)
+}
+
+fn yaml_quote(s: str) -> str => json.Value.str(s).to_json() or "\"\""
+
+/// Validates a distilled skill against prompt-injection/exfiltration rules, scrubs secrets,
+/// sanitizes the slug against path traversal, and writes `<profile_dir>/skills/<slug>/SKILL.md`.
+pub fn save_or_update_skill(profile_dir: str, skill: DistilledSkill) -> Result[str] {
+    if contains_traversal_tokens(skill.slug) {
+        return err("invalid skill slug '{skill.slug}': path traversal tokens are not allowed")
+    }
+    let slug_source = if skill.slug.trim().is_empty() { skill.name } else { skill.slug }
+    let safe_slug = sanitize_slug(slug_source)
+    if safe_slug.is_empty() {
+        return err("invalid skill slug '{slug_source}': cannot form safe directory name")
+    }
+
+    let raw_name = if skill.name.trim().is_empty() { safe_slug } else { skill.name.trim() }
+    let raw_desc = skill.description.trim()
+    let raw_body = skill.body.trim()
+    if raw_body.is_empty() && raw_desc.is_empty() {
+        return err("distilled skill '{safe_slug}' must have a non-empty description or body")
+    }
+
+    let combined = "{safe_slug}\n{raw_name}\n{raw_desc}\n{raw_body}"
+    let scan = redaction.scan_memory_write(combined)
+    if !scan.safe {
+        let reason = scan.reason or "suspicious content detected"
+        return err("Skill write rejected by security scan: {reason}")
+    }
+
+    let clean_name = redaction.scrub_text(raw_name).text
+    let clean_desc = redaction.scrub_text(raw_desc).text
+    let clean_body = redaction.scrub_text(raw_body).text
+
+    let skills_root = path.normalize(path.join(profile_dir, "skills"))
+    let skill_dir = path.normalize(path.join(skills_root, safe_slug))
+    if path.parent(skill_dir) != some(skills_root) {
+        return err("access denied: skill path escapes '{skills_root}'")
+    }
+
+    fs.create_dir(skill_dir)?
+    let skill_path = path.join(skill_dir, "SKILL.md")
+    let md = """---
+name: {yaml_quote(clean_name)}
+description: {yaml_quote(clean_desc)}
+---
+
+{clean_body}
+"""
+    fs.write(skill_path, md)?
+    return ok(skill_path)
+}
+
+/// Moves `<profile_dir>/skills/<slug>` to `<profile_dir>/skills/.archived/<slug>`.
+/// Returns `true` if the skill existed and was archived, or `false` if not found.
+pub fn archive_skill(profile_dir: str, slug: str) -> Result[bool] {
+    if contains_traversal_tokens(slug) {
+        return err("invalid skill slug '{slug}': path traversal tokens are not allowed")
+    }
+    let safe_slug = sanitize_slug(slug)
+    if safe_slug.is_empty() {
+        return err("invalid skill slug '{slug}'")
+    }
+
+    let skills_root = path.normalize(path.join(profile_dir, "skills"))
+    let src_dir = path.normalize(path.join(skills_root, safe_slug))
+    if path.parent(src_dir) != some(skills_root) {
+        return err("access denied: skill path escapes '{skills_root}'")
+    }
+    if !fs.is_dir(src_dir) {
+        return ok(false)
+    }
+
+    let archived_root = path.join(skills_root, ".archived")
+    fs.create_dir(archived_root)?
+    let dst_dir = path.join(archived_root, safe_slug)
+    if fs.exists(dst_dir) {
+        fs.remove_tree(dst_dir)?
+    }
+    fs.rename(src_dir, dst_dir)?
+    return ok(true)
+}
+
+/// Builds a compact out-of-band distillation prompt for `fast_model`.
+pub fn build_distillation_prompt(
+    bot_name: str,
+    existing_skills: List[memory.SkillSummary],
+    turn_summary: str,
+) -> str {
+    let existing_sb = StrBuilder()
+    if existing_skills.is_empty() {
+        existing_sb.push("(none)")
+    } else {
+        for s in existing_skills {
+            if s.description.trim().is_empty() {
+                existing_sb.push("- {s.name}\n")
+            } else {
+                existing_sb.push("- {s.name}: {s.description}\n")
+            }
+        }
+    }
+
+    return """Analyze this completed multi-step turn for bot `{bot_name}`.
+Determine whether a genuinely reusable multi-step procedure, debugging recipe, or project convention was discovered that should be saved (or updated) as a skill.
+
+Existing skills:
+{existing_sb.to_str().trim_end()}
+
+Completed turn summary:
+{turn_summary.trim()}
+
+If nothing reusable was discovered (routine Q&A, one-off edit, or already covered), reply with exactly:
+NO_SKILL
+
+Otherwise reply with ONLY a valid JSON object:
+{{"slug":"kebab-case-slug","name":"Short Skill Name","description":"When to apply this skill","body":"Step-by-step Markdown instructions"}}"""
+}
+
+/// Parses `raw_model_output`, validates & saves `SKILL.md`, and emits `skill_learned` on `bus`.
+/// Returns `ok(some(skill_path))` when a skill was saved, or `ok(none)` for `NO_SKILL`.
+pub fn apply_distillation_output(
+    profile_dir: str,
+    bot_id: str,
+    bus: events.EventBus,
+    raw_model_output: str,
+) -> Result[str?] {
+    let skill = match parse_distilled_skill(raw_model_output) {
+        some(s) => s
+        none    => return ok(none)
+    }
+    let skill_path = save_or_update_skill(profile_dir, skill)?
+    let slug_source = if skill.slug.trim().is_empty() { skill.name } else { skill.slug }
+    let safe_slug = sanitize_slug(slug_source)
+    let clean_name = redaction.scrub_text(skill.name.trim()).text
+    let clean_desc = redaction.scrub_text(skill.description.trim()).text
+
+    let payload = json_util.obj()
+    payload.set_str("slug", safe_slug)
+    payload.set_str("name", clean_name)
+    payload.set_str("description", clean_desc)
+    payload.set_str("path", skill_path)
+    let _ = bus.publish(
+        "skill_learned",
+        some(bot_id),
+        none,
+        none,
+        payload.to_stable_json(),
+    )
+    return ok(some(skill_path))
+}
+
+/// High-level helper that loads existing bot skills, builds the distillation prompt,
+/// invokes `call_fast_model(prompt)`, and applies the distilled skill output.
+pub fn maybe_distill_skill(
+    profile_dir: str,
+    bot_id: str,
+    bot_name: str,
+    bus: events.EventBus,
+    turn_summary: str,
+    call_fast_model: fn(str) -> Result[str],
+) -> Result[str?] {
+    let existing = memory.list_bot_skill_summaries(profile_dir)?
+    let prompt = build_distillation_prompt(bot_name, existing, turn_summary)
+    let raw_output = call_fast_model(prompt)?
+    return apply_distillation_output(profile_dir, bot_id, bus, raw_output)
+}

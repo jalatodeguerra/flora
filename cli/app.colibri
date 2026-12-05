@@ -31,7 +31,18 @@ impl ParsedArgs {
 
 fn known_bool_flags() -> Set[str] {
     let s = Set[str]()
-    for k in ["help", "h", "version", "V", "remote", "all", "diff", "remove", "quiet"] {
+    for k in [
+        "help",
+        "h",
+        "version",
+        "V",
+        "remote",
+        "all",
+        "diff",
+        "remove",
+        "quiet",
+        "no-auto-daemon",
+    ] {
         s.add(k)
     }
     return s
@@ -174,6 +185,7 @@ fn validate_options(
     let af = Set[str]()
     af.add("help")
     af.add("h")
+    af.add("no-auto-daemon")
     for f in allowed_flags {
         af.add(f)
     }
@@ -237,6 +249,7 @@ Usage:
 Workspace & Daemon:
   init [--home <dir>]                                  Initialize ~/.flora workspace & chief bot
   daemon start [--host H] [--port P] [--token T] [--remote] [--home D]
+  daemon stop [--home D]                               Gracefully stop running florad
   daemon status [--home D]                             Check florad health and PID
 
 Authentication & Catalog:
@@ -304,14 +317,16 @@ Remotes:
   remote list                                          List configured remote profiles
 
 Global Options:
-  --home <dir>    Override Flora home directory (default: FLORA_HOME or ~/.flora)
-  --version, -V   Show version information
-  --help, -h      Show this help message"""
+  --home <dir>       Override Flora home directory (default: FLORA_HOME or ~/.flora)
+  --no-auto-daemon   Do not auto-start local florad when unreachable (or FLORA_NO_AUTO_DAEMON=1)
+  --version, -V      Show version information
+  --help, -h         Show this help message"""
 }
 
 fn daemon_help_text() -> str {
     return """Usage:
   flora daemon start [--host <addr>] [--port <port>] [--token <token>] [--remote] [--home <dir>]
+  flora daemon stop [--home <dir>]
   flora daemon status [--home <dir>]
 
 Options:
@@ -741,12 +756,20 @@ fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn maybe_ensure_local_daemon(parsed: ParsedArgs, home: str) -> Result[()] {
+    if parsed.has_flag("no-auto-daemon") {
+        return ok(())
+    }
+    return client.ensure_local_daemon(home, none)
+}
+
 fn cmd_chat(parsed: ParsedArgs) -> Result[()] {
     validate_options(parsed, [], ["thread", "model"])?
     if parsed.positionals.len() > 2 {
         return err(error("usage: flora chat [bot] [--thread T] [--model M]"))
     }
     let home = resolve_home(parsed)
+    maybe_ensure_local_daemon(parsed, home)?
     let cfg = config.load_config(home)?
     let default_bot = if cfg.coordinator_bot.trim().is_empty() {
         "chief"
@@ -770,6 +793,7 @@ fn cmd_send(parsed: ParsedArgs) -> Result[()] {
         return err(error("usage: flora send <bot> [-m|--model M] [--thread T] <prompt...>"))
     }
     let home = resolve_home(parsed)
+    maybe_ensure_local_daemon(parsed, home)?
     let bot = parsed.positionals[1].trim()
     let prompt_parts: List[str] = []
     for idx in 2..parsed.positionals.len() {
@@ -798,7 +822,11 @@ fn cmd_send(parsed: ParsedArgs) -> Result[()] {
         return err(error("daemon returned an empty thread id"))
     }
 
-    let saw_error = repl.stream_turn_and_render(c, tid, prompt, model_opt, false)?
+    let interactive = match os.env("FLORA_NON_INTERACTIVE") {
+        some(v) => v.trim() != "1"
+        none    => true
+    }
+    let saw_error = repl.stream_turn_and_render(c, tid, prompt, model_opt, interactive)?
     if saw_error {
         return err(error("turn failed"))
     }
@@ -1078,6 +1106,21 @@ fn cmd_daemon(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             let is_remote = parsed.has_flag("remote")
             return runtime.run_daemon_blocking(home, host, port, token, is_remote)
         }
+        "stop" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora daemon stop [--home <dir>]"))
+            }
+            let ep = client.resolve_endpoint(home)?
+            let c = client.FloraClient.from_endpoint(ep, 5.0)
+            let stopping = c.stop_daemon()?
+            if stopping {
+                emit(format.green("Stopping florad ({ep.remote_name}: {ep.url})."))
+            } else {
+                emit(format.yellow("florad ({ep.remote_name}: {ep.url}) acknowledged shutdown."))
+            }
+            return ok(())
+        }
         "status" => {
             validate_options(parsed, [], [])?
             if parsed.positionals.len() != 2 {
@@ -1110,7 +1153,7 @@ fn cmd_daemon(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             }
             return ok(())
         }
-        _ => return err(error("unknown daemon subcommand '{sub}' (expected start | status)"))
+        _ => return err(error("unknown daemon subcommand '{sub}' (expected start | stop | status)"))
     }
 }
 
@@ -1543,6 +1586,7 @@ fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
                 return err(error("usage: flora room join <room-ref>"))
             }
             let room_ref = parsed.positionals[2].trim()
+            maybe_ensure_local_daemon(parsed, home)?
             let c = client.FloraClient.from_home(home)?
             let rid = c.resolve_room_ref(room_ref)?
             return repl.run_room_repl(c, rid, room_ref)

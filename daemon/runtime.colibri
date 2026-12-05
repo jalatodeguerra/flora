@@ -14,6 +14,7 @@ import core.scheduler
 import daemon.context
 import daemon.routes_hooks
 import daemon.server
+import orchestrator.watcher
 import providers.registry
 import storage.db
 
@@ -144,19 +145,44 @@ pub fn init_daemon_context(
     return ok(context.DaemonContext.new(home, cfg, fdb, bus, token, mode, version))
 }
 
-fn shutdown_watcher(
+fn perform_shutdown(
+    reason: str,
+    sched_stop: Channel[bool],
+    watcher_stop: Channel[bool],
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    log.info_with("florad received shutdown signal", {"signal": reason})
+    let _ = sched_stop.try_send(true)
+    sched_stop.close()
+    let _ = watcher_stop.try_send(true)
+    watcher_stop.close()
+    ctx.cancel_all_turns()
+    ctx.bus.close_all()
+    srv.stop(5.0)
+}
+
+fn sig_shutdown_watcher(
     sig_ch: Channel[str],
     sched_stop: Channel[bool],
+    watcher_stop: Channel[bool],
     ctx: context.DaemonContext,
     srv: httpd.Server,
 ) {
     if let some(sig) = sig_ch.recv() {
-        log.info_with("florad received shutdown signal", {"signal": sig})
-        let _ = sched_stop.try_send(true)
-        sched_stop.close()
-        ctx.cancel_all_turns()
-        ctx.bus.close_all()
-        srv.stop(5.0)
+        perform_shutdown(sig, sched_stop, watcher_stop, ctx, srv)
+    }
+}
+
+fn rpc_shutdown_watcher(
+    shutdown_ch: Channel[bool],
+    sched_stop: Channel[bool],
+    watcher_stop: Channel[bool],
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    if let some(_) = shutdown_ch.recv() {
+        perform_shutdown("http_shutdown", sched_stop, watcher_stop, ctx, srv)
     }
 }
 
@@ -193,9 +219,19 @@ pub fn run_daemon_blocking(
     )
 
     let sig_ch = os.interrupted()
+    let shutdown_ch = match ctx.shutdown_ch {
+        some(ch) => ch
+        none => {
+            let ch = Channel[bool](capacity: 1)
+            ctx.shutdown_ch = some(ch)
+            ch
+        }
+    }
     let sched_stop = Channel[bool](capacity: 1)
+    let watcher_stop = Channel[bool](capacity: 1)
     let group = CoGroup()
-    group.go(shutdown_watcher(sig_ch, sched_stop, ctx, srv))
+    group.go(sig_shutdown_watcher(sig_ch, sched_stop, watcher_stop, ctx, srv))
+    group.go(rpc_shutdown_watcher(shutdown_ch, sched_stop, watcher_stop, ctx, srv))
     group.go(
         scheduler.run_scheduler_loop(
             ctx.db,
@@ -205,11 +241,15 @@ pub fn run_daemon_blocking(
             15.0,
         ),
     )
+    group.go(watcher.run_watcher_loop(ctx.db, ctx.bus, watcher_stop, 60.0, 14400))
 
     let serve_res = srv.serve(server.build_handler(ctx))
     let _ = sched_stop.try_send(true)
     sched_stop.close()
+    let _ = watcher_stop.try_send(true)
+    watcher_stop.close()
     sig_ch.close()
+    shutdown_ch.close()
     group.cancel()
     serve_res?
     return ok(())

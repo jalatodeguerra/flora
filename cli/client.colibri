@@ -5,6 +5,8 @@ import http
 import json
 import os
 import path
+import process
+import time
 import url
 import core.config
 import core.json_util
@@ -392,6 +394,17 @@ impl FloraClient {
 
     /// `GET /v1/health`
     pub fn health(self) -> Result[json.Value] => self.get_json("/v1/health")
+
+    /// `POST /v1/shutdown`
+    pub fn stop_daemon(self) -> Result[bool] {
+        let doc = self.post_json("/v1/shutdown", none)?
+        return ok(
+            match json_util.get_bool(doc, "stopping") {
+                some(b) => b
+                none    => true
+            },
+        )
+    }
 
     /// `GET /v1/stats` (optionally filtered by `bot_id`)
     pub fn stats(self, bot_id: str? = none) -> Result[json.Value] {
@@ -786,14 +799,10 @@ impl FloraClient {
         return ok(())
     }
 
-    /// Opens `/v1/threads/:id/stream` FIRST in a coroutine, waits for `ready`,
-    /// then sends `POST /v1/threads/:id/messages` and streams events until
-    /// `done`, `handoff_required`, or `error`.
-    pub fn send_and_stream(
+    fn trigger_and_stream(
         self,
         thread_id: str,
-        content: str,
-        model_override: str?,
+        trigger: fn() -> Result[json.Value],
         on_event: fn(str, json.Value),
     ) -> Result[()] {
         let stream_url = self.full_url("/v1/threads/{url.encode(thread_id)}/stream")
@@ -810,7 +819,7 @@ impl FloraClient {
             return err(error(ready_status[4..ready_status.len()]))
         }
 
-        if let err(e) = self.send_message(thread_id, content, model_override) {
+        if let err(e) = trigger() {
             group.cancel()
             return err(e)
         }
@@ -828,6 +837,39 @@ impl FloraClient {
 
         group.cancel()
         return ok(())
+    }
+
+    /// Opens `/v1/threads/:id/stream` FIRST in a coroutine, waits for `ready`,
+    /// then sends `POST /v1/threads/:id/messages` and streams events until
+    /// `done`, `handoff_required`, or `error`.
+    pub fn send_and_stream(
+        self,
+        thread_id: str,
+        content: str,
+        model_override: str?,
+        on_event: fn(str, json.Value),
+    ) -> Result[()] {
+        return self.trigger_and_stream(
+            thread_id,
+            fn() => self.send_message(thread_id, content, model_override),
+            on_event,
+        )
+    }
+
+    /// Opens `/v1/threads/:id/stream` FIRST in a coroutine, waits for `ready`,
+    /// then sends `POST /v1/threads/:id/resume` and streams events until
+    /// `done`, `handoff_required`, or `error`.
+    pub fn resume_and_stream(
+        self,
+        thread_id: str,
+        note: str?,
+        on_event: fn(str, json.Value),
+    ) -> Result[()] {
+        return self.trigger_and_stream(
+            thread_id,
+            fn() => self.resume_thread(thread_id, note),
+            on_event,
+        )
     }
 
     // ---- Groups, Blackboard, Rooms & Tasks (/v1) ----
@@ -1384,4 +1426,194 @@ impl FloraClient {
         }
         return json.parse(trimmed)
     }
+}
+
+fn read_linux_cmdline() -> List[str] {
+    if !fs.is_file("/proc/self/cmdline") {
+        return []
+    }
+    let bs = match fs.read_bytes("/proc/self/cmdline") {
+        ok(b)  => b
+        err(_) => return []
+    }
+    let parts: List[str] = []
+    let mut start = 0
+    for i in 0..bs.len() {
+        if bs[i] == u8(0) {
+            if i > start {
+                if let ok(s) = bs[start..i].to_str() {
+                    parts.push(s)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < bs.len() {
+        if let ok(s) = bs[start..bs.len()].to_str() {
+            parts.push(s)
+        }
+    }
+    return parts
+}
+
+fn resolve_self_daemon_cmd() -> List[str] {
+    if let some(env_cmd) = os.env("FLORA_DAEMON_CMD") {
+        let trimmed = env_cmd.trim()
+        if !trimmed.is_empty() {
+            let parts: List[str] = []
+            for p in trimmed.split(" ") {
+                let pt = p.trim()
+                if !pt.is_empty() {
+                    parts.push(pt)
+                }
+            }
+            if !parts.is_empty() {
+                return parts
+            }
+        }
+    }
+
+    let cmdline = read_linux_cmdline()
+    if !cmdline.is_empty() {
+        let prog = cmdline[0]
+        let base_name = path.file_name(path.from_native(prog)) or prog
+        if base_name == "colibri" || base_name == "colibri.exe" {
+            if cmdline.len() >= 2 && cmdline[1] == "run" {
+                let prefix: List[str] = []
+                let mut found_dd = false
+                for p in cmdline {
+                    prefix.push(p)
+                    if p == "--" {
+                        found_dd = true
+                        break
+                    }
+                }
+                if found_dd {
+                    return prefix
+                }
+                let arg_n = os.args().len()
+                let cut = if cmdline.len() > arg_n {
+                    cmdline.len() - arg_n
+                } else {
+                    cmdline.len()
+                }
+                let out: List[str] = []
+                for idx in 0..cut {
+                    out.push(cmdline[idx])
+                }
+                if out.len() == 2 {
+                    out.push(".")
+                }
+                out.push("--")
+                return out
+            }
+            if fs.is_file("colibri.toml") {
+                return [prog, "run", ".", "--"]
+            }
+        } else {
+            return [prog]
+        }
+    }
+
+    if fs.is_file("colibri.toml") {
+        return ["colibri", "run", ".", "--"]
+    }
+    return ["flora"]
+}
+
+fn build_daemon_start_cmd(prefix: List[str], home: str) -> List[str] {
+    let full: List[str] = []
+    let mut has_daemon = false
+    let mut has_start = false
+    let mut has_home = false
+    for p in prefix {
+        full.push(p)
+        if p == "daemon" {
+            has_daemon = true
+        } else if p == "start" {
+            has_start = true
+        } else if p == "--home" {
+            has_home = true
+        }
+    }
+    if !(has_daemon && has_start) {
+        full.push("daemon")
+        full.push("start")
+    }
+    if !has_home {
+        full.push("--home")
+        full.push(home)
+    }
+    return full
+}
+
+/// Ensures local `florad` is running when `active_remote == "local"` and auto-daemon is enabled.
+/// Checks `GET /v1/health` first; if unreachable, spawns `florad` detached in the background
+/// and polls `/v1/health` with backoff up to 5 seconds.
+pub fn ensure_local_daemon(home: str, self_cmd: List[str]? = none) -> Result[()] {
+    if let some(no_auto) = os.env("FLORA_NO_AUTO_DAEMON") {
+        let v = no_auto.trim().to_lower()
+        if v == "1" || v == "true" || v == "yes" {
+            return ok(())
+        }
+    }
+
+    let cfg = config.load_config(home)?
+    let active_raw = cfg.active_remote.trim()
+    let active = if active_raw.is_empty() { "local" } else { active_raw }
+    if active != "local" {
+        return ok(())
+    }
+
+    let ep = resolve_endpoint(home)?
+    let c = FloraClient.from_endpoint(ep, 2.0)
+    match c.health() {
+        ok(_) => return ok(())
+        err(e) => {
+            if e.message().starts_with("HTTP ") {
+                return ok(())
+            }
+        }
+    }
+
+    let prefix = match self_cmd {
+        some(parts) => if parts.is_empty() { resolve_self_daemon_cmd() } else { parts }
+        none        => resolve_self_daemon_cmd()
+    }
+    let full_cmd = build_daemon_start_cmd(prefix, home)
+
+    fs.create_dir(home)?
+    let log_path = path.join(home, "florad.log")
+    let script = if os.platform() == "windows" {
+        "log=\"$1\"; shift; nohup \"$@\" </dev/null >>\"$log\" 2>&1 &"
+    } else {
+        "log=\"$1\"; shift; if command -v setsid >/dev/null 2>&1; then setsid \"$@\" </dev/null >>\"$log\" 2>&1 & else nohup \"$@\" </dev/null >>\"$log\" 2>&1 & fi"
+    }
+    let sh_args: List[str] = ["-c", script, "flora_spawn", log_path]
+    for part in full_cmd {
+        sh_args.push(part)
+    }
+    let spawn_out = process.run("sh", sh_args)?
+    if spawn_out.status != 0 {
+        return err(
+            error("failed to auto-start local florad: {spawn_out.stderr.trim()}"),
+        )
+    }
+
+    let deadline = time.now() + 5.0
+    let mut delay = 0.05
+    while time.now() < deadline {
+        wait(delay)
+        if c.health().is_ok() {
+            return ok(())
+        }
+        let next = delay * 1.5
+        delay = if next > 0.4 { 0.4 } else { next }
+    }
+    if c.health().is_ok() {
+        return ok(())
+    }
+    return err(
+        error("timed out waiting for local florad at {ep.url} (check {log_path})"),
+    )
 }
