@@ -1,0 +1,130 @@
+/// Pure Colibri HMAC-SHA256 implementation (RFC 2104) and constant-time signature verification.
+import hash
+import hex
+
+const BLOCK_SIZE: int = 64
+
+fn pad_key_64(key: Bytes) -> Bytes {
+    let k0 = if key.len() > BLOCK_SIZE { hash.sha256(key) } else { key }
+    let bb = BytesBuilder()
+    bb.push_bytes(k0)
+    let mut i = k0.len()
+    while i < BLOCK_SIZE {
+        bb.push(u8(0))
+        i += 1
+    }
+    return bb.to_bytes()
+}
+
+fn xor_pad(padded_key: Bytes, pad_byte: int) -> Bytes {
+    let bb = BytesBuilder()
+    for b in padded_key {
+        bb.push(u8(int(b) ^ pad_byte))
+    }
+    return bb.to_bytes()
+}
+
+/// Computes raw 32-byte HMAC-SHA256 digest of `message` using `key` (RFC 2104).
+pub fn hmac_sha256_bytes(key: Bytes, message: Bytes) -> Bytes {
+    let k_pad = pad_key_64(key)
+    let i_pad = xor_pad(k_pad, 0x36)
+    let o_pad = xor_pad(k_pad, 0x5c)
+
+    let inner_bb = BytesBuilder()
+    inner_bb.push_bytes(i_pad)
+    inner_bb.push_bytes(message)
+    let inner_hash = hash.sha256(inner_bb.to_bytes())
+
+    let outer_bb = BytesBuilder()
+    outer_bb.push_bytes(o_pad)
+    outer_bb.push_bytes(inner_hash)
+    return hash.sha256(outer_bb.to_bytes())
+}
+
+/// Computes lowercase hexadecimal HMAC-SHA256 digest of `message` using `secret`.
+pub fn hmac_sha256_hex(secret: str, message: str) -> str {
+    return hex.encode(hmac_sha256_bytes(secret.to_bytes(), message.to_bytes()))
+}
+
+/// Compares two strings in constant time across their UTF-8 byte lengths.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab = a.to_bytes()
+    let bb = b.to_bytes()
+    let len_a = ab.len()
+    let len_b = bb.len()
+    let max_len = if len_a > len_b { len_a } else { len_b }
+
+    let mut diff = len_a ^ len_b
+    for i in 0..max_len {
+        let xa = if i < len_a { int(ab[i]) } else { 0 }
+        let xb = if i < len_b { int(bb[i]) } else { 0 }
+        diff = diff | (xa ^ xb)
+    }
+    return diff == 0
+}
+
+/// Verifies an HMAC-SHA256 signature header (`"sha256=<hex>"` or raw `"<hex>"`, case-insensitive)
+/// against `payload` and `secret` in constant time.
+pub fn verify_signature(secret: str, payload: str, header_val: str) -> bool {
+    let trimmed = header_val.trim().to_lower()
+    if trimmed.is_empty() {
+        return false
+    }
+    let sig_hex = if trimmed.starts_with("sha256=") {
+        trimmed[7..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if sig_hex.len() != 64 {
+        return false
+    }
+    let expected = hmac_sha256_hex(secret, payload)
+    return constant_time_eq(expected, sig_hex)
+}
+
+test "RFC 4231 Test Case 1: 20-byte 0x0b key" {
+    let key_bb = BytesBuilder()
+    for _ in 0..20 {
+        key_bb.push(u8(0x0b))
+    }
+    let digest = hex.encode(hmac_sha256_bytes(key_bb.to_bytes(), "Hi There".to_bytes()))
+    assert_eq(digest, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+}
+
+test "RFC 4231 Test Case 2: Jefe key" {
+    let digest = hmac_sha256_hex("Jefe", "what do ya want for nothing?")
+    assert_eq(digest, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+}
+
+test "RFC 4231 Test Case 6: key larger than block size (131 bytes of 0xaa)" {
+    let key_bb = BytesBuilder()
+    for _ in 0..131 {
+        key_bb.push(u8(0xaa))
+    }
+    let msg = "Test Using Larger Than Block-Size Key - Hash Key First"
+    let digest = hex.encode(hmac_sha256_bytes(key_bb.to_bytes(), msg.to_bytes()))
+    assert_eq(digest, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+}
+
+test "constant_time_eq and verify_signature handle prefix, case, tamper, and wrong secret" {
+    assert(constant_time_eq("abc", "abc"))
+    assert(!constant_time_eq("abc", "abd"))
+    assert(!constant_time_eq("abc", "abcd"))
+    assert(constant_time_eq("", ""))
+
+    let secret = "whsec_test_secret_123"
+    let payload = r#"{"event":"ci_failed","branch":"main"}"#
+    let hex_sig = hmac_sha256_hex(secret, payload)
+
+    assert(verify_signature(secret, payload, "sha256={hex_sig}"))
+    assert(verify_signature(secret, payload, "SHA256={hex_sig.to_upper()}"))
+    assert(verify_signature(secret, payload, hex_sig))
+
+    // Wrong secret
+    assert(!verify_signature("wrong_secret", payload, "sha256={hex_sig}"))
+    // Tampered payload
+    assert(!verify_signature(secret, r#"{"event":"ci_failed","branch":"dev"}"#, "sha256={hex_sig}"))
+    // Malformed / empty
+    assert(!verify_signature(secret, payload, ""))
+    assert(!verify_signature(secret, payload, "sha256=deadbeef"))
+}

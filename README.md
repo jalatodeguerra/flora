@@ -4,7 +4,7 @@ An open-source, self-hostable **Grok Bot / AI Team Workspace alternative** writt
 
 Talk to a single **Main Coordinator** bot (your Chief of Staff) that manages **Rooms**, **Room Groups** (e.g., `#backend`, `#frontend`, `#qa`), **specialized bots** with roles and models, a **shared Task Board (DAG)**, a **Group Blackboard**, and **cross-room collaboration** — running locally or remotely on one daemon built to power **CLI**, **Desktop**, and **Android** clients.
 
-> **Status:** Early active development (Milestone 0 — foundation & toolchain). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture and phased roadmap.
+> **Status:** v1 CLI + `florad` Daemon complete (Milestones 0–6 implemented and tested). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture & roadmap and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local/remote cloud deployment.
 
 ---
 

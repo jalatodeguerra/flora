@@ -1,0 +1,492 @@
+/// Cron & interval schedule parser, prompt builder, quiet NO_REPLY filter, and background scheduler loop.
+import datetime
+import str
+import core.events
+import core.json_util
+import storage.db
+
+fn split_whitespace_fields(raw: str) -> List[str] {
+    let out: List[str] = []
+    let cur = StrBuilder()
+    for c in raw.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !cur.is_empty() {
+                out.push(cur.to_str())
+                cur.clear()
+            }
+        } else {
+            cur.push_char(c)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str())
+    }
+    return out
+}
+
+fn parse_cron_int(token: str, min_val: int, max_val: int, field_name: str) -> Result[int] {
+    let t = token.trim()
+    if t.is_empty() {
+        return err(error("empty value in cron {field_name} field"))
+    }
+    let n = match str.parse_int(t) {
+        ok(v)  => v
+        err(_) => return err(error("invalid integer '{t}' in cron {field_name} field"))
+    }
+    if n < min_val || n > max_val {
+        return err(
+            error("cron {field_name} value {n} out of range [{min_val}..{max_val}]"),
+        )
+    }
+    return ok(n)
+}
+
+fn parse_cron_field(
+    field: str,
+    min_val: int,
+    max_val: int,
+    field_name: str,
+) -> Result[Set[int]] {
+    let trimmed = field.trim()
+    if trimmed.is_empty() {
+        return err(error("empty cron {field_name} field"))
+    }
+
+    let allowed = Set[int]()
+    let parts = trimmed.split(",")
+    for raw_part in parts {
+        let part = raw_part.trim()
+        if part.is_empty() {
+            return err(error("empty list element in cron {field_name} field '{field}'"))
+        }
+
+        let (range_part, step) = match part.split_once("/") {
+            some((lhs, rhs)) => {
+                let s_val = match str.parse_int(rhs.trim()) {
+                    ok(v) => v
+                    err(_) => return err(
+                        error("invalid step '{rhs}' in cron {field_name} field"),
+                    )
+                }
+                if s_val <= 0 {
+                    return err(error("cron {field_name} step must be > 0, got {s_val}"))
+                }
+                (lhs.trim(), s_val)
+            }
+            none => (part, 1)
+        }
+
+        if range_part == "*" {
+            let mut v = min_val
+            while v <= max_val {
+                allowed.add(v)
+                v += step
+            }
+            continue
+        }
+
+        if let some((start_s, end_s)) = range_part.split_once("-") {
+            let start_v = parse_cron_int(start_s, min_val, max_val, field_name)?
+            let end_v = parse_cron_int(end_s, min_val, max_val, field_name)?
+            if start_v > end_v {
+                return err(
+                    error(
+                        "cron {field_name} range {start_v}-{end_v} has start > end",
+                    ),
+                )
+            }
+            let mut v = start_v
+            while v <= end_v {
+                allowed.add(v)
+                v += step
+            }
+            continue
+        }
+
+        if part.contains("/") {
+            // e.g. `5/2` -> from 5 to max_val every 2
+            let start_v = parse_cron_int(range_part, min_val, max_val, field_name)?
+            let mut v = start_v
+            while v <= max_val {
+                allowed.add(v)
+                v += step
+            }
+            continue
+        }
+
+        let exact_v = parse_cron_int(range_part, min_val, max_val, field_name)?
+        allowed.add(exact_v)
+    }
+    return ok(allowed)
+}
+
+/// Validates a standard 5-field cron expression (`minute hour dom month dow`).
+pub fn validate_cron(expr: str) -> Result[()] {
+    let fields = split_whitespace_fields(expr.trim())
+    if fields.len() != 5 {
+        return err(
+            error(
+                "cron expression '{expr}' must have exactly 5 fields (minute hour dom month dow)",
+            ),
+        )
+    }
+    let _ = parse_cron_field(fields[0], 0, 59, "minute")?
+    let _ = parse_cron_field(fields[1], 0, 23, "hour")?
+    let _ = parse_cron_field(fields[2], 1, 31, "day-of-month")?
+    let _ = parse_cron_field(fields[3], 1, 12, "month")?
+    let _ = parse_cron_field(fields[4], 0, 7, "day-of-week")?
+    return ok(())
+}
+
+/// Evaluates whether a standard 5-field cron expression (`minute hour dom month dow`) matches `dt`.
+pub fn cron_matches(expr: str, dt: datetime.DateTime) -> Result[bool] {
+    let fields = split_whitespace_fields(expr.trim())
+    if fields.len() != 5 {
+        return err(
+            error(
+                "cron expression '{expr}' must have exactly 5 fields (minute hour dom month dow)",
+            ),
+        )
+    }
+
+    let minutes = parse_cron_field(fields[0], 0, 59, "minute")?
+    let hours = parse_cron_field(fields[1], 0, 23, "hour")?
+    let doms = parse_cron_field(fields[2], 1, 31, "day-of-month")?
+    let months = parse_cron_field(fields[3], 1, 12, "month")?
+    let dows = parse_cron_field(fields[4], 0, 7, "day-of-week")?
+
+    if !minutes.contains(dt.minute) {
+        return ok(false)
+    }
+    if !hours.contains(dt.hour) {
+        return ok(false)
+    }
+    if !months.contains(dt.month) {
+        return ok(false)
+    }
+
+    let dom_restricted = fields[2].trim() != "*"
+    let dow_restricted = fields[4].trim() != "*"
+
+    let dom_ok = doms.contains(dt.day)
+    let wd = datetime.weekday(dt) // 1=Mon .. 7=Sun
+    let dow_ok = if wd == 7 {
+        dows.contains(0) || dows.contains(7)
+    } else {
+        dows.contains(wd)
+    }
+
+    if dom_restricted && dow_restricted {
+        return ok(dom_ok || dow_ok)
+    }
+    return ok(dom_ok && dow_ok)
+}
+
+/// Parses an interval schedule expression such as `"@every 30s"`, `"@every 5m"`, `"@every 2h"`,
+/// or `"@every 1d"` into whole seconds (`none` if invalid or non-positive).
+pub fn parse_interval_secs(expr: str) -> int? {
+    let parts = split_whitespace_fields(expr.trim())
+    if parts.len() != 2 || parts[0].to_lower() != "@every" {
+        return none
+    }
+    let dur = parts[1].trim().to_lower()
+    if dur.len() < 2 {
+        return none
+    }
+    let unit = dur[(dur.len() - 1)..dur.len()]
+    let num_str = dur[0..(dur.len() - 1)]
+    let n = match str.parse_int(num_str) {
+        ok(v)  => v
+        err(_) => return none
+    }
+    if n <= 0 {
+        return none
+    }
+    return match unit {
+        "s" => some(n)
+        "m" => some(n * 60)
+        "h" => some(n * 3600)
+        "d" => some(n * 86400)
+        "w" => some(n * 604800)
+        _   => none
+    }
+}
+
+fn same_utc_minute(a: datetime.DateTime, b: datetime.DateTime) -> bool {
+    let au = datetime.to_utc(a)
+    let bu = datetime.to_utc(b)
+    return au.year == bu.year
+        && au.month == bu.month
+        && au.day == bu.day
+        && au.hour == bu.hour
+        && au.minute == bu.minute
+}
+
+/// Returns `true` when routine `r` is enabled, scheduled (`cron` or `interval`), and due at `(now_dt, now_unix)`.
+pub fn is_routine_due(r: db.RoutineRecord, now_dt: datetime.DateTime, now_unix: int) -> bool {
+    if !r.enabled || r.trigger_type == "webhook" {
+        return false
+    }
+    let expr = match r.schedule_expr {
+        some(s) => s.trim()
+        none    => return false
+    }
+    if expr.is_empty() {
+        return false
+    }
+
+    if let some(interval_secs) = parse_interval_secs(expr) {
+        if let some(last_raw) = r.last_run_at {
+            if !last_raw.trim().is_empty() {
+                if let ok(last_dt) = datetime.parse_iso(last_raw.trim()) {
+                    let last_unix = int(datetime.to_unix(last_dt))
+                    return (now_unix - last_unix) >= interval_secs
+                }
+            }
+        }
+        if let some(next_raw) = r.next_run_at {
+            if !next_raw.trim().is_empty() {
+                if let ok(next_dt) = datetime.parse_iso(next_raw.trim()) {
+                    let next_unix = int(datetime.to_unix(next_dt))
+                    return now_unix >= next_unix
+                }
+            }
+        }
+        return true
+    }
+
+    let matched = match cron_matches(expr, now_dt) {
+        ok(b)  => b
+        err(_) => return false
+    }
+    if !matched {
+        return false
+    }
+
+    if let some(last_raw) = r.last_run_at {
+        if !last_raw.trim().is_empty() {
+            if let ok(last_dt) = datetime.parse_iso(last_raw.trim()) {
+                if same_utc_minute(last_dt, now_dt) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+/// Builds the full routine prompt by prepending policy mode instructions, optional quiet `NO_REPLY`
+/// instructions, and any webhook payload.
+pub fn build_routine_prompt(r: db.RoutineRecord, extra_payload: str? = none) -> str {
+    let mode_norm = r.mode.trim().to_lower()
+    let mode_line = match mode_norm {
+        "read_only"   => "[Routine Policy: READ-ONLY] Read and analyze only. Do NOT modify files, run mutating commands, or execute side effects."
+        "draft_first" => "[Routine Policy: DRAFT-FIRST] Do NOT execute side effects directly. Stage proposed changes, patches, PRs, or replies via draft_create."
+        "act"         => "[Routine Policy: ACT] Execute actions as needed within your normal approval and safety guardrails."
+        _             => "[Routine Policy: READ-ONLY] Read and analyze only. Do NOT modify files, run mutating commands, or execute side effects."
+    }
+
+    let sb = StrBuilder()
+    sb.push(mode_line)
+    if r.quiet_no_reply {
+        sb.push("\nIf nothing requires attention, reply with exactly NO_REPLY.")
+    }
+    sb.push("\n\n")
+    sb.push(r.prompt.trim())
+
+    if let some(payload) = extra_payload {
+        let p = payload.trim()
+        if !p.is_empty() {
+            sb.push("\n\n[Webhook Payload]\n")
+            sb.push(p)
+        }
+    }
+    return sb.to_str()
+}
+
+/// Returns `true` when `r.quiet_no_reply` is enabled and `reply_text` is `NO_REPLY` or `ACK_SILENT`.
+pub fn is_suppressed_quiet_reply(r: db.RoutineRecord, reply_text: str) -> bool {
+    if !r.quiet_no_reply {
+        return false
+    }
+    let norm = reply_text.trim().to_upper()
+    return norm == "NO_REPLY" || norm == "ACK_SILENT"
+}
+
+/// Evaluates all enabled scheduled routines once, updating `last_run_at`, recording an audit log
+/// entry, emitting `routine_triggered` on `bus`, and invoking `on_fire`.
+pub fn tick_due_routines(
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    on_fire: fn(db.RoutineRecord),
+) {
+    let now_dt = datetime.now()
+    let now_iso = datetime.to_iso(now_dt)
+    let now_unix = int(datetime.to_unix(now_dt))
+
+    let routines = match fdb.list_routines(none, true) {
+        ok(xs) => xs
+        err(_) => return
+    }
+
+    for r in routines {
+        if !is_routine_due(r, now_dt, now_unix) {
+            continue
+        }
+        let next_run: str? = match r.schedule_expr {
+            some(expr) => match parse_interval_secs(expr) {
+                some(secs) => some(datetime.to_iso(datetime.add(now_dt, float(secs))))
+                none       => none
+            }
+            none => none
+        }
+        let _ = fdb.mark_routine_run(r.id, now_iso, next_run)
+
+        let detail = json_util.obj()
+        detail.set_str("routine_id", r.id)
+        detail.set_str("name", r.name)
+        detail.set_str("trigger_type", r.trigger_type)
+        detail.set_str("mode", r.mode)
+        let _ = fdb.insert_audit_log(
+            r.bot_id,
+            none,
+            r.room_id,
+            "routine_triggered",
+            "scheduler",
+            detail.to_stable_json(),
+        )
+
+        let ev_payload = json_util.obj()
+        ev_payload.set_str("routine_id", r.id)
+        ev_payload.set_str("name", r.name)
+        ev_payload.set_str("trigger_type", r.trigger_type)
+        ev_payload.set_str("mode", r.mode)
+        ev_payload.set_str_opt("schedule_expr", r.schedule_expr)
+        ev_payload.set_bool("quiet_no_reply", r.quiet_no_reply)
+        ev_payload.set_str("prompt", build_routine_prompt(r, none))
+        let _ = bus.publish(
+            "routine_triggered",
+            r.bot_id,
+            none,
+            r.room_id,
+            ev_payload.to_stable_json(),
+        )
+
+        on_fire(r)
+    }
+}
+
+/// Cooperative scheduler coroutine polling every `poll_secs` until `stop_ch` receives or closes.
+pub fn run_scheduler_loop(
+    fdb: db.FloraDb,
+    bus: events.EventBus,
+    stop_ch: Channel[bool],
+    on_fire: fn(db.RoutineRecord),
+    poll_secs: float = 15.0,
+) {
+    let interval = if poll_secs <= 0.01 { 0.05 } else { poll_secs }
+    while true {
+        match task.select([stop_ch], timeout: interval) {
+            some(_) => break
+            none    => {}
+        }
+        tick_due_routines(fdb, bus, on_fire)
+    }
+}
+
+test "cron_matches supports wildcards, steps, ranges, lists, and weekday mapping" {
+    // 2026-12-07 is a Monday (weekday=1), 09:00 UTC
+    let mon_9am = datetime.new(2026, 12, 7, 9, 0, 0).expect("mon 9am")
+    assert_eq(datetime.weekday(mon_9am), 1)
+    assert_eq(cron_matches("0 9 * * 1-5", mon_9am).expect("weekday match"), true)
+    assert_eq(cron_matches("0 9 * * 6,7", mon_9am).expect("weekend mismatch"), false)
+
+    // 2026-12-06 is a Sunday (weekday=7 -> cron 0 or 7)
+    let sun_930 = datetime.new(2026, 12, 6, 9, 30, 0).expect("sun 9:30")
+    assert_eq(datetime.weekday(sun_930), 7)
+    assert_eq(cron_matches("*/30 9 * * 0", sun_930).expect("sun 0"), true)
+    assert_eq(cron_matches("0,30 9 * * 7", sun_930).expect("sun 7"), true)
+    assert_eq(cron_matches("0 9 * * 1-5", sun_930).expect("sun not weekday"), false)
+
+    // Invalid cron expressions return err
+    assert(cron_matches("0 9 * *", mon_9am).is_err())
+    assert(cron_matches("60 9 * * *", mon_9am).is_err())
+    assert(cron_matches("*/0 * * * *", mon_9am).is_err())
+    assert(cron_matches("0 10-5 * * *", mon_9am).is_err())
+}
+
+test "parse_interval_secs and is_routine_due handle @every intervals and cron dedup" {
+    assert_eq(parse_interval_secs("@every 30s"), some(30))
+    assert_eq(parse_interval_secs("@every 5m"), some(300))
+    assert_eq(parse_interval_secs("@every 2h"), some(7200))
+    assert_eq(parse_interval_secs("@every 1d"), some(86400))
+    assert_eq(parse_interval_secs("@every 0s"), none)
+    assert_eq(parse_interval_secs("5m"), none)
+
+    let now_dt = datetime.new(2026, 12, 7, 9, 0, 0).expect("now")
+    let now_unix = int(datetime.to_unix(now_dt))
+
+    let int_r = db.RoutineRecord {
+        id: "rtn_1",
+        name: "healthcheck",
+        trigger_type: "interval",
+        schedule_expr: some("@every 5m"),
+        prompt: "Check health",
+        enabled: true,
+    }
+    assert(is_routine_due(int_r, now_dt, now_unix))
+
+    let ran_2m_ago = datetime.to_iso(datetime.add(now_dt, -120.0))
+    let not_due = db.RoutineRecord {
+        id: "rtn_1",
+        name: "healthcheck",
+        trigger_type: "interval",
+        schedule_expr: some("@every 5m"),
+        prompt: "Check health",
+        enabled: true,
+        last_run_at: some(ran_2m_ago),
+    }
+    assert(!is_routine_due(not_due, now_dt, now_unix))
+
+    let ran_5m_ago = datetime.to_iso(datetime.add(now_dt, -300.0))
+    let due_again = db.RoutineRecord {
+        id: "rtn_1",
+        name: "healthcheck",
+        trigger_type: "interval",
+        schedule_expr: some("@every 5m"),
+        prompt: "Check health",
+        enabled: true,
+        last_run_at: some(ran_5m_ago),
+    }
+    assert(is_routine_due(due_again, now_dt, now_unix))
+}
+
+test "build_routine_prompt and is_suppressed_quiet_reply enforce modes and quiet acks" {
+    let ro = db.RoutineRecord {
+        name: "standup",
+        prompt: "Summarize groups.",
+        mode: "read_only",
+        quiet_no_reply: true,
+    }
+    let p_ro = build_routine_prompt(ro, none)
+    assert(p_ro.contains("READ-ONLY"))
+    assert(p_ro.contains("NO_REPLY"))
+    assert(p_ro.contains("Summarize groups."))
+
+    let df = db.RoutineRecord {
+        name: "ci",
+        prompt: "Triage CI.",
+        mode: "draft_first",
+        quiet_no_reply: false,
+    }
+    let p_df = build_routine_prompt(df, some(r#"{"build":"red"}"#))
+    assert(p_df.contains("DRAFT-FIRST"))
+    assert(!p_df.contains("NO_REPLY"))
+    assert(p_df.contains("[Webhook Payload]"))
+    assert(p_df.contains(r#"{"build":"red"}"#))
+
+    assert(is_suppressed_quiet_reply(ro, "  no_reply \n"))
+    assert(is_suppressed_quiet_reply(ro, "ACK_SILENT"))
+    assert(!is_suppressed_quiet_reply(ro, "Found 1 failing build."))
+    assert(!is_suppressed_quiet_reply(df, "NO_REPLY"))
+}

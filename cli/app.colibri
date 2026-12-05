@@ -31,7 +31,7 @@ impl ParsedArgs {
 
 fn known_bool_flags() -> Set[str] {
     let s = Set[str]()
-    for k in ["help", "h", "version", "V", "remote", "all", "diff", "remove"] {
+    for k in ["help", "h", "version", "V", "remote", "all", "diff", "remove", "quiet"] {
         s.add(k)
     }
     return s
@@ -74,6 +74,10 @@ fn known_value_opts() -> Set[str] {
         "room",
         "assignee",
         "reviewer",
+        "every",
+        "mode",
+        "prompt",
+        "secret",
     ] {
         s.add(k)
     }
@@ -285,6 +289,14 @@ Guardrails, Drafts & Telemetry:
   rules list                                           Show rules.toml policy
   audit tail [--limit N]                               Show recent audit log entries
   stats [--bot B]                                      Show token usage & prompt-cache hit rate
+
+Routines & Webhooks:
+  routine list                                         List scheduled & webhook routines
+  routine add <bot> [--every <expr>] [--room R] [--mode read_only|draft_first|act] [--quiet] [--model M] --prompt <p>
+  routine enable <id> | disable <id> | delete <id>     Manage routines
+  hook list                                            List configured event webhooks
+  hook add <name> [--bot B|--room R] [--secret S] [--mode M] --prompt <p>
+  hook delete <name>                                   Delete a webhook trigger
 
 Remotes:
   remote add <name> <url> [--token T] [--token-env E]  Save a remote florad profile
@@ -1821,6 +1833,323 @@ fn cmd_blackboard(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn resolve_cli_room_opt(c: client.FloraClient, room_opt: str?) -> Result[str?] {
+    let raw = match room_opt {
+        some(r) => r.trim()
+        none    => return ok(none)
+    }
+    if raw.is_empty() {
+        return ok(none)
+    }
+    if raw.contains("/") || raw.starts_with("#") {
+        return ok(some(c.resolve_room_ref(raw)?))
+    }
+    return ok(some(raw))
+}
+
+fn validate_cli_routine_mode(mode_opt: str?) -> Result[str?] {
+    let raw = match mode_opt {
+        some(m) => m.trim().to_lower()
+        none    => return ok(none)
+    }
+    if raw.is_empty() {
+        return ok(none)
+    }
+    if raw != "read_only" && raw != "draft_first" && raw != "act" {
+        return err(error("invalid --mode '{raw}' (expected read_only|draft_first|act)"))
+    }
+    return ok(some(raw))
+}
+
+fn cmd_routine(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(
+            error(
+                "usage: flora routine <list | add <bot> [options] --prompt <p> | enable <id> | disable <id> | delete <id>>",
+            ),
+        )
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora routine list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let items = c.list_routines(none)?
+            if items.is_empty() {
+                emit("No routines configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for r in items {
+                let rid = json_util.get_str(r, "id") or ""
+                let name = format.truncate(json_util.get_str(r, "name") or "", 28)
+                let ttype = json_util.get_str(r, "trigger_type") or ""
+                let sched = json_util.get_str(r, "schedule_expr")
+                    or (json_util.get_str(r, "hook_name") or "-")
+                let mode = json_util.get_str(r, "mode") or "read_only"
+                let quiet = if json_util.get_bool(r, "quiet_no_reply") or false {
+                    "yes"
+                } else {
+                    "no"
+                }
+                let enabled = if json_util.get_bool(r, "enabled") or false {
+                    "yes"
+                } else {
+                    "no"
+                }
+                rows.push([rid, name, ttype, sched, mode, quiet, enabled])
+            }
+            emit(
+                format.render_table(
+                    ["ID", "NAME", "TYPE", "SCHEDULE/HOOK", "MODE", "QUIET", "ENABLED"],
+                    rows,
+                ),
+            )
+            return ok(())
+        }
+        "add" => {
+            validate_options(parsed, ["quiet"], ["every", "room", "mode", "model", "prompt"])?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora routine add <bot> [--every <expr>] [--room R] [--mode read_only|draft_first|act] [--quiet] [--model M] --prompt <p>",
+                    ),
+                )
+            }
+            let bot = parsed.positionals[2].trim()
+            if bot.is_empty() {
+                return err(error("bot name must not be empty"))
+            }
+            let prompt = match parsed.get_opt("prompt") {
+                some(p) => {
+                    let pt = p.trim()
+                    if pt.is_empty() {
+                        return err(error("--prompt must not be empty"))
+                    }
+                    pt
+                }
+                none => return err(error("--prompt <p> is required"))
+            }
+            let every_expr = match parsed.get_opt("every") {
+                some(e) => {
+                    let et = e.trim()
+                    if et.is_empty() { "@every 30m" } else { et }
+                }
+                none => "@every 30m"
+            }
+            let trigger_type = if every_expr.to_lower().starts_with("@every") {
+                "interval"
+            } else {
+                "cron"
+            }
+            let mode_opt = validate_cli_routine_mode(parsed.get_opt("mode"))?
+            let quiet = parsed.has_flag("quiet")
+
+            let c = client.FloraClient.from_home(home)?
+            let room_opt = resolve_cli_room_opt(c, parsed.get_opt("room"))?
+
+            let rname = "{bot}:{every_expr}"
+            let b = json_util.obj()
+            b.set_str("name", rname)
+            b.set_str("bot", bot)
+            b.set_str("trigger_type", trigger_type)
+            b.set_str("schedule_expr", every_expr)
+            b.set_str("prompt", prompt)
+            b.set_bool("quiet_no_reply", quiet)
+            b.set_str_opt("room", room_opt)
+            b.set_str_opt("mode", mode_opt)
+            if let some(m) = parsed.get_opt("model") {
+                let mt = m.trim()
+                if !mt.is_empty() {
+                    b.set_str("model_override", mt)
+                }
+            }
+
+            let res = c.create_routine(b.build())?
+            let r = res.get("routine") or res
+            let rid = json_util.get_str(r, "id") or ""
+            let rmode = json_util.get_str(r, "mode") or (mode_opt or "read_only")
+            emit(
+                format.green(
+                    "Created routine '{rname}' (id={rid}, type={trigger_type}, schedule={every_expr}, mode={rmode})",
+                ),
+            )
+            return ok(())
+        }
+        "enable" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora routine enable <id>"))
+            }
+            let rid = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let b = json_util.obj()
+            b.set_bool("enabled", true)
+            let _ = c.update_routine(rid, b.build())?
+            emit(format.green("Enabled routine '{rid}'."))
+            return ok(())
+        }
+        "disable" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora routine disable <id>"))
+            }
+            let rid = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let b = json_util.obj()
+            b.set_bool("enabled", false)
+            let _ = c.update_routine(rid, b.build())?
+            emit(format.yellow("Disabled routine '{rid}'."))
+            return ok(())
+        }
+        "delete" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora routine delete <id>"))
+            }
+            let rid = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.delete_routine(rid)?
+            emit(format.green("Deleted routine '{rid}'."))
+            return ok(())
+        }
+        _ => return err(
+            error("unknown routine subcommand '{sub}' (expected list|add|enable|disable|delete)"),
+        )
+    }
+}
+
+fn cmd_hook(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() < 2 {
+        return err(
+            error(
+                "usage: flora hook <list | add <name> [--bot B|--room R] [--secret S] [--mode M] --prompt <p> | delete <name>>",
+            ),
+        )
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+
+    match sub {
+        "list" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 2 {
+                return err(error("usage: flora hook list"))
+            }
+            let c = client.FloraClient.from_home(home)?
+            let hooks = c.list_routines(some("webhook"))?
+            if hooks.is_empty() {
+                emit("No webhooks configured.")
+                return ok(())
+            }
+            let rows: List[List[str]] = []
+            for h in hooks {
+                let rid = json_util.get_str(h, "id") or ""
+                let hname = json_util.get_str(h, "hook_name")
+                    or (json_util.get_str(h, "name") or "")
+                let bot = json_util.get_str(h, "bot_id") or "-"
+                let room = json_util.get_str(h, "room_id") or "-"
+                let mode = json_util.get_str(h, "mode") or "read_only"
+                let sec = if json_util.get_bool(h, "has_secret") or false {
+                    "configured"
+                } else {
+                    "none"
+                }
+                let enabled = if json_util.get_bool(h, "enabled") or false {
+                    "yes"
+                } else {
+                    "no"
+                }
+                rows.push([rid, hname, bot, room, mode, sec, enabled])
+            }
+            emit(
+                format.render_table(
+                    ["ID", "HOOK", "BOT", "ROOM", "MODE", "SECRET", "ENABLED"],
+                    rows,
+                ),
+            )
+            return ok(())
+        }
+        "add" => {
+            validate_options(parsed, [], ["bot", "room", "secret", "mode", "prompt"])?
+            if parsed.positionals.len() != 3 {
+                return err(
+                    error(
+                        "usage: flora hook add <name> [--bot B|--room R] [--secret S] [--mode M] --prompt <p>",
+                    ),
+                )
+            }
+            let hname = parsed.positionals[2].trim()
+            if hname.is_empty() {
+                return err(error("hook name must not be empty"))
+            }
+            let prompt = match parsed.get_opt("prompt") {
+                some(p) => {
+                    let pt = p.trim()
+                    if pt.is_empty() {
+                        return err(error("--prompt must not be empty"))
+                    }
+                    pt
+                }
+                none => return err(error("--prompt <p> is required"))
+            }
+            let mode_opt = validate_cli_routine_mode(parsed.get_opt("mode"))?
+            let c = client.FloraClient.from_home(home)?
+            let room_opt = resolve_cli_room_opt(c, parsed.get_opt("room"))?
+
+            let b = json_util.obj()
+            b.set_str("name", hname)
+            b.set_str("hook_name", hname)
+            b.set_str("trigger_type", "webhook")
+            b.set_str("prompt", prompt)
+            if let some(bot_ref) = parsed.get_opt("bot") {
+                let bt = bot_ref.trim()
+                if !bt.is_empty() {
+                    b.set_str("bot", bt)
+                }
+            }
+            b.set_str_opt("room", room_opt)
+            if let some(sec) = parsed.get_opt("secret") {
+                let st = sec.trim()
+                if !st.is_empty() {
+                    b.set_str("hook_secret", st)
+                }
+            }
+            b.set_str_opt("mode", mode_opt)
+
+            let res = c.create_routine(b.build())?
+            let r = res.get("routine") or res
+            let rid = json_util.get_str(r, "id") or ""
+            emit(format.green("Created webhook '{hname}' (id={rid}, endpoint=/v1/hooks/{hname})"))
+            if let some(gs) = json_util.get_str(res, "generated_hook_secret") {
+                emit("  secret (save once): {gs}")
+            } else if let some(sec) = parsed.get_opt("secret") {
+                if !sec.trim().is_empty() {
+                    emit("  secret: {mask_secret(sec)}")
+                }
+            }
+            return ok(())
+        }
+        "delete" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora hook delete <name>"))
+            }
+            let hname = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let _ = c.delete_routine(hname)?
+            emit(format.green("Deleted webhook '{hname}'."))
+            return ok(())
+        }
+        _ => return err(error("unknown hook subcommand '{sub}' (expected list|add|delete)"))
+    }
+}
+
 /// Runs the Flora CLI for `argv`, emitting lines via `emit`.
 pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
     let parsed = parse_argv(argv)?
@@ -1857,6 +2186,8 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "room"       => cmd_room(parsed, emit)
         "task"       => cmd_task(parsed, emit)
         "blackboard" => cmd_blackboard(parsed, emit)
+        "routine"    => cmd_routine(parsed, emit)
+        "hook"       => cmd_hook(parsed, emit)
         "approvals"  => cmd_approvals(parsed, emit)
         "approve"    => cmd_approve(parsed, emit)
         "deny"       => cmd_deny(parsed, emit)

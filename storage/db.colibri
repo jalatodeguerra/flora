@@ -218,6 +218,26 @@ pub struct SpendSummary {
     pub total_usd: float = 0.0
 }
 
+/// Stored scheduled (`cron`/`interval`) or `webhook` routine record.
+pub struct RoutineRecord {
+    pub id: str = ""
+    pub bot_id: str? = none
+    pub room_id: str? = none
+    pub name: str
+    pub trigger_type: str = "cron"
+    pub schedule_expr: str? = none
+    pub hook_name: str? = none
+    pub hook_secret_hash: str? = none
+    pub prompt: str
+    pub model_override: str? = none
+    pub mode: str = "read_only"
+    pub quiet_no_reply: bool = true
+    pub thread_mode: str = "reuse"
+    pub enabled: bool = true
+    pub next_run_at: str? = none
+    pub last_run_at: str? = none
+}
+
 fn gen_id(prefix: str) -> str {
     let bb = BytesBuilder()
     for _ in 0..8 {
@@ -484,6 +504,29 @@ fn row_to_blackboard_doc(row: sqlite.Row) -> Result[BlackboardDocRecord] {
             version: row.get_int("version")?,
             updated_by: row.get_opt_str("updated_by")?,
             updated_at: row.get_str("updated_at")?,
+        },
+    )
+}
+
+fn row_to_routine(row: sqlite.Row) -> Result[RoutineRecord] {
+    return ok(
+        RoutineRecord {
+            id: row.get_str("id")?,
+            bot_id: row.get_opt_str("bot_id")?,
+            room_id: row.get_opt_str("room_id")?,
+            name: row.get_str("name")?,
+            trigger_type: row.get_str("trigger_type")?,
+            schedule_expr: row.get_opt_str("schedule_expr")?,
+            hook_name: row.get_opt_str("hook_name")?,
+            hook_secret_hash: row.get_opt_str("hook_secret_hash")?,
+            prompt: row.get_str("prompt")?,
+            model_override: row.get_opt_str("model_override")?,
+            mode: row.get_str("mode")?,
+            quiet_no_reply: row.get_int("quiet_no_reply")? != 0,
+            thread_mode: row.get_str("thread_mode")?,
+            enabled: row.get_int("enabled")? != 0,
+            next_run_at: row.get_opt_str("next_run_at")?,
+            last_run_at: row.get_opt_str("last_run_at")?,
         },
     )
 }
@@ -1986,5 +2029,180 @@ impl FloraDb {
             [.Str("{trimmed}%")],
         )?
         return sum_usage_rows(rows)
+    }
+
+    // ---- Routines & Webhooks ----
+
+    /// Inserts a new routine record and returns the persisted record.
+    pub fn create_routine(self, routine: RoutineRecord) -> Result[RoutineRecord] {
+        let id = if routine.id.is_empty() { gen_id("rtn") } else { routine.id }
+        let trigger_type = if routine.trigger_type.trim().is_empty() {
+            "cron"
+        } else {
+            routine.trigger_type.trim()
+        }
+        let mode = if routine.mode.trim().is_empty() { "read_only" } else { routine.mode.trim() }
+        let thread_mode = if routine.thread_mode.trim().is_empty() {
+            "reuse"
+        } else {
+            routine.thread_mode.trim()
+        }
+
+        let stored = RoutineRecord {
+            id: id,
+            bot_id: routine.bot_id,
+            room_id: routine.room_id,
+            name: routine.name,
+            trigger_type: trigger_type,
+            schedule_expr: routine.schedule_expr,
+            hook_name: routine.hook_name,
+            hook_secret_hash: routine.hook_secret_hash,
+            prompt: routine.prompt,
+            model_override: routine.model_override,
+            mode: mode,
+            quiet_no_reply: routine.quiet_no_reply,
+            thread_mode: thread_mode,
+            enabled: routine.enabled,
+            next_run_at: routine.next_run_at,
+            last_run_at: routine.last_run_at,
+        }
+
+        self.db.execute(
+            """
+                INSERT INTO routines (
+                    id, bot_id, room_id, name, trigger_type, schedule_expr,
+                    hook_name, hook_secret_hash, prompt, model_override,
+                    mode, quiet_no_reply, thread_mode, enabled,
+                    next_run_at, last_run_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                opt_str_val(stored.bot_id),
+                opt_str_val(stored.room_id),
+                .Str(stored.name),
+                .Str(stored.trigger_type),
+                opt_str_val(stored.schedule_expr),
+                opt_str_val(stored.hook_name),
+                opt_str_val(stored.hook_secret_hash),
+                .Str(stored.prompt),
+                opt_str_val(stored.model_override),
+                .Str(stored.mode),
+                bool_val(stored.quiet_no_reply),
+                .Str(stored.thread_mode),
+                bool_val(stored.enabled),
+                opt_str_val(stored.next_run_at),
+                opt_str_val(stored.last_run_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a routine by its unique ID.
+    pub fn get_routine(self, routine_id: str) -> Result[RoutineRecord?] {
+        let row = self.db.query_one("SELECT * FROM routines WHERE id = ?", [.Str(routine_id)])?
+        return match row {
+            some(r) => ok(some(row_to_routine(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Fetches a webhook routine by its `hook_name`.
+    pub fn get_routine_by_hook(self, hook_name: str) -> Result[RoutineRecord?] {
+        let row = self.db.query_one(
+            "SELECT * FROM routines WHERE trigger_type = 'webhook' AND hook_name = ? ORDER BY rowid ASC LIMIT 1",
+            [.Str(hook_name)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_routine(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists routines, optionally filtered by `trigger_type` and/or `enabled_only`.
+    pub fn list_routines(
+        self,
+        trigger_type: str? = none,
+        enabled_only: bool = false,
+    ) -> Result[List[RoutineRecord]] {
+        let clauses: List[str] = []
+        let params: List[sqlite.Value] = []
+
+        if let some(tt) = trigger_type {
+            let trimmed = tt.trim()
+            if !trimmed.is_empty() {
+                clauses.push("trigger_type = ?")
+                params.push(.Str(trimmed))
+            }
+        }
+        if enabled_only {
+            clauses.push("enabled = 1")
+        }
+
+        let sql = if clauses.is_empty() {
+            "SELECT * FROM routines ORDER BY rowid ASC"
+        } else {
+            "SELECT * FROM routines WHERE {clauses.join(" AND ")} ORDER BY rowid ASC"
+        }
+
+        let rows = self.db.query(sql, params)?
+        let out: List[RoutineRecord] = []
+        for r in rows {
+            out.push(row_to_routine(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Updates all mutable fields of an existing routine record. Returns `true` if the row existed.
+    pub fn update_routine(self, routine: RoutineRecord) -> Result[bool] {
+        let changed = self.db.execute(
+            """
+                UPDATE routines
+                SET bot_id = ?, room_id = ?, name = ?, trigger_type = ?,
+                    schedule_expr = ?, hook_name = ?, hook_secret_hash = ?,
+                    prompt = ?, model_override = ?, mode = ?, quiet_no_reply = ?,
+                    thread_mode = ?, enabled = ?, next_run_at = ?, last_run_at = ?
+                WHERE id = ?
+                """,
+            [
+                opt_str_val(routine.bot_id),
+                opt_str_val(routine.room_id),
+                .Str(routine.name),
+                .Str(routine.trigger_type),
+                opt_str_val(routine.schedule_expr),
+                opt_str_val(routine.hook_name),
+                opt_str_val(routine.hook_secret_hash),
+                .Str(routine.prompt),
+                opt_str_val(routine.model_override),
+                .Str(routine.mode),
+                bool_val(routine.quiet_no_reply),
+                .Str(routine.thread_mode),
+                bool_val(routine.enabled),
+                opt_str_val(routine.next_run_at),
+                opt_str_val(routine.last_run_at),
+                .Str(routine.id),
+            ],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Deletes a routine by ID. Returns `true` if a row was removed.
+    pub fn delete_routine(self, routine_id: str) -> Result[bool] {
+        let changed = self.db.execute("DELETE FROM routines WHERE id = ?", [.Str(routine_id)])?
+        return ok(changed > 0)
+    }
+
+    /// Updates `last_run_at` (and optionally `next_run_at`) when a routine fires.
+    pub fn mark_routine_run(
+        self,
+        routine_id: str,
+        last_run_at: str,
+        next_run_at: str? = none,
+    ) -> Result[bool] {
+        let changed = self.db.execute(
+            "UPDATE routines SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+            [.Str(last_run_at), opt_str_val(next_run_at), .Str(routine_id)],
+        )?
+        return ok(changed > 0)
     }
 }

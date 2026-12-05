@@ -1,0 +1,64 @@
+services:
+  florad:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: florad
+    restart: unless-stopped
+    ports:
+      # Bind to localhost when fronting with Caddy/Nginx/Tailscale; change to "7420:7420" for direct exposure.
+      - "127.0.0.1:7420:7420"
+    environment:
+      FLORA_HOME: /var/lib/flora
+      # Required in --remote mode. Set in .env or shell before `docker compose up -d`.
+      FLORA_API_TOKEN: ${FLORA_API_TOKEN:?Set FLORA_API_TOKEN in .env or environment}
+      # Optional provider API keys (configure one or more via .env):
+      COMMANDCODE_API_KEY: ${COMMANDCODE_API_KEY:-}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    env_file:
+      - path: ../.env
+        required: false
+    volumes:
+      - flora_data:/var/lib/flora
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7420/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # ---------------------------------------------------------------------------
+  # Optional Caddy TLS Reverse Proxy (uncomment for public HTTPS VPS deployment)
+  # ---------------------------------------------------------------------------
+  # Create ./docker/Caddyfile:
+  #
+  #   flora.example.com {
+  #       reverse_proxy florad:7420 {
+  #           flush_interval -1
+  #       }
+  #   }
+  #
+  # Note: `flush_interval -1` disables response buffering so SSE streams
+  # (`/v1/events`, `/v1/threads/:id/stream`, `/v1/rooms/:id/stream`) flow in real time.
+  #
+  # caddy:
+  #   image: caddy:2-alpine
+  #   container_name: flora-caddy
+  #   restart: unless-stopped
+  #   depends_on:
+  #     florad:
+  #       condition: service_healthy
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #     - caddy_data:/data
+  #     - caddy_config:/config
+
+volumes:
+  flora_data:
+  # caddy_data:
+  # caddy_config:

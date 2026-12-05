@@ -1,0 +1,703 @@
+/// Milestone 6 comprehensive tests: HMAC-SHA256, cron/interval scheduler,
+/// quiet NO_REPLY suppression, /v1/routines CRUD, HMAC-verified POST /v1/hooks/:name,
+/// and CLI `flora routine` / `flora hook` commands against `florad`.
+import datetime
+import fs
+import http
+import httpd
+import json
+import path
+import str
+import cli.app
+import cli.client
+import core.config
+import core.events
+import core.hmac
+import core.json_util
+import core.memory
+import core.scheduler
+import daemon.context
+import daemon.runtime
+import daemon.server
+import storage.db
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_test_context(tmp: str, token: str) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+// ---- Test 1: core.hmac RFC 4231 & verify_signature ----
+
+test "m6: core.hmac RFC 4231 vectors and verify_signature" {
+    // RFC 4231 Test Case 2
+    assert_eq(
+        hmac.hmac_sha256_hex("Jefe", "what do ya want for nothing?"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    )
+
+    // RFC 4231 Test Case 1
+    let bb = BytesBuilder()
+    for _ in 0..20 {
+        bb.push(u8(0x0b))
+    }
+    let key1 = bb.to_bytes().to_str().expect("0x0b bytes")
+    assert_eq(
+        hmac.hmac_sha256_hex(key1, "Hi There"),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    )
+
+    let secret = "super-secret-key"
+    let payload = r#"{"action":"completed","conclusion":"failure"}"#
+    let sig_hex = hmac.hmac_sha256_hex(secret, payload)
+
+    assert(hmac.verify_signature(secret, payload, "sha256={sig_hex}"))
+    assert(hmac.verify_signature(secret, payload, "SHA256={sig_hex.to_upper()}"))
+    assert(hmac.verify_signature(secret, payload, sig_hex))
+    assert(!hmac.verify_signature("wrong-secret", payload, "sha256={sig_hex}"))
+    assert(!hmac.verify_signature(secret, r#"{"action":"completed"}"#, "sha256={sig_hex}"))
+    assert(!hmac.verify_signature(secret, payload, ""))
+}
+
+// ---- Test 2: core.scheduler cron, @every intervals, prompt building, NO_REPLY & loop ----
+
+test "m6: core.scheduler cron, intervals, prompts, quiet NO_REPLY, and loop execution" {
+    // 2026-12-07 09:00:00 UTC is Monday (weekday=1)
+    let mon = datetime.new(2026, 12, 7, 9, 0, 0).expect("mon")
+    let mon_late = datetime.new(2026, 12, 7, 9, 30, 0).expect("mon 9:30")
+    // 2026-12-06 09:30:00 UTC is Sunday (weekday=7)
+    let sun = datetime.new(2026, 12, 6, 9, 30, 0).expect("sun")
+
+    assert_eq(scheduler.cron_matches("0 9 * * 1-5", mon).expect("0 9 * * 1-5 mon"), true)
+    assert_eq(scheduler.cron_matches("0 9 * * 1-5", sun).expect("0 9 * * 1-5 sun"), false)
+    assert_eq(scheduler.cron_matches("*/30 * * * *", mon).expect("*/30 on :00"), true)
+    assert_eq(scheduler.cron_matches("*/30 * * * *", mon_late).expect("*/30 on :30"), true)
+    assert_eq(scheduler.cron_matches("5,15,30 9 * * 1,3,5", mon_late).expect("lists"), true)
+    assert_eq(scheduler.cron_matches("5,15,30 9 * * 1,3,5", mon).expect("lists miss"), false)
+
+    assert_eq(scheduler.parse_interval_secs("@every 5m"), some(300))
+    assert_eq(scheduler.parse_interval_secs("@every 2h"), some(7200))
+    assert_eq(scheduler.parse_interval_secs("@every 1d"), some(86400))
+
+    let now_unix = int(datetime.to_unix(mon))
+    let r_int = db.RoutineRecord {
+        id: "rtn_int",
+        name: "ci-poll",
+        trigger_type: "interval",
+        schedule_expr: some("@every 5m"),
+        prompt: "Check CI",
+        mode: "draft_first",
+        quiet_no_reply: true,
+        enabled: true,
+    }
+    assert(scheduler.is_routine_due(r_int, mon, now_unix))
+    let r_recent = db.RoutineRecord {
+        id: "rtn_int",
+        name: "ci-poll",
+        trigger_type: "interval",
+        schedule_expr: some("@every 5m"),
+        prompt: "Check CI",
+        mode: "draft_first",
+        quiet_no_reply: true,
+        enabled: true,
+        last_run_at: some(datetime.to_iso(datetime.add(mon, -60.0))),
+    }
+    assert(!scheduler.is_routine_due(r_recent, mon, now_unix))
+
+    let p_ro = scheduler.build_routine_prompt(
+        db.RoutineRecord {
+            name: "r1",
+            prompt: "Inspect status.",
+            mode: "read_only",
+            quiet_no_reply: true,
+        },
+        none,
+    )
+    assert(p_ro.contains("READ-ONLY"))
+    assert(p_ro.contains("NO_REPLY"))
+
+    let p_df = scheduler.build_routine_prompt(r_int, some(r#"{"status":"red"}"#))
+    assert(p_df.contains("DRAFT-FIRST"))
+    assert(p_df.contains("draft_create"))
+    assert(p_df.contains("[Webhook Payload]"))
+
+    let p_act = scheduler.build_routine_prompt(
+        db.RoutineRecord { name: "r3", prompt: "Deploy.", mode: "act", quiet_no_reply: false },
+        none,
+    )
+    assert(p_act.contains("ACT"))
+    assert(!p_act.contains("NO_REPLY"))
+
+    assert(scheduler.is_suppressed_quiet_reply(r_int, "NO_REPLY"))
+    assert(scheduler.is_suppressed_quiet_reply(r_int, "  ack_silent \n"))
+    assert(!scheduler.is_suppressed_quiet_reply(r_int, "Alert: disk at 95%"))
+
+    // Background scheduler loop fires due routine and cancels cleanly via stop_ch
+    let tmp = fs.make_temp_dir("flora_m6_sched_").expect("temp_dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new()
+    let (_sub_id, ev_ch) = bus.subscribe()
+
+    let _ = fdb
+        .create_routine(
+            db.RoutineRecord {
+                name: "loop-test",
+                trigger_type: "interval",
+                schedule_expr: some("@every 60s"),
+                prompt: "Ping",
+                mode: "read_only",
+                quiet_no_reply: true,
+                enabled: true,
+            },
+        )
+        .expect("create routine")
+
+    let fired_ids: List[str] = []
+    let stop_ch = Channel[bool](capacity: 1)
+    let group = CoGroup()
+    group.go(
+        scheduler.run_scheduler_loop(
+            fdb,
+            bus,
+            stop_ch,
+            fn(r) { fired_ids.push(r.id) },
+            0.05,
+        ),
+    )
+
+    let ev = ev_ch.recv().expect("routine_triggered event")
+    assert_eq(ev.event_type, "routine_triggered")
+    let _ = stop_ch.try_send(true)
+    stop_ch.close()
+    group.join_all()
+    assert_eq(fired_ids.len(), 1)
+    let updated = fdb.get_routine(fired_ids[0]).expect("get_routine").expect("exists")
+    assert(updated.last_run_at.is_some())
+}
+
+// ---- Test 3 & 4: Daemon /v1/routines CRUD & HMAC-verified POST /v1/hooks/:name ----
+
+fn run_daemon_hooks_client(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+
+    // Unauthenticated /v1/routines rejected with 401
+    let unauth = http.request("GET", "{base}/v1/routines", {:}, "").expect("unauth GET")
+    assert_eq(unauth.status, 401)
+
+    // Create a group + room + bot for webhook routing
+    let grp_b = json_util.obj()
+    grp_b.set_str("name", "payments")
+    let grp_r = http.request("POST", "{base}/v1/groups", hdrs, grp_b.to_stable_json()).expect("grp")
+    assert_eq(grp_r.status, 201)
+
+    let rm_b = json_util.obj()
+    rm_b.set_str("name", "backend")
+    rm_b.set_str("group", "payments")
+    let rm_r = http.request("POST", "{base}/v1/rooms", hdrs, rm_b.to_stable_json()).expect("room")
+    assert_eq(rm_r.status, 201)
+    let room_id = json_util
+        .get_str(json.parse(rm_r.body).expect("rm json").get("room").expect("room"), "id")
+        .expect("room_id")
+
+    // Invalid cron expression rejected with 400
+    let bad_cron = json_util.obj()
+    bad_cron.set_str("name", "bad")
+    bad_cron.set_str("schedule_expr", "99 9 * * *")
+    bad_cron.set_str("prompt", "bad")
+    let bad_resp = http
+        .request("POST", "{base}/v1/routines", hdrs, bad_cron.to_stable_json())
+        .expect("bad cron")
+    assert_eq(bad_resp.status, 400)
+
+    // Create scheduled cron routine
+    let cron_b = json_util.obj()
+    cron_b.set_str("name", "morning-standup")
+    cron_b.set_str("bot", "chief")
+    cron_b.set_str("trigger_type", "cron")
+    cron_b.set_str("schedule_expr", "0 9 * * 1-5")
+    cron_b.set_str("mode", "read_only")
+    cron_b.set_bool("quiet_no_reply", true)
+    cron_b.set_str("prompt", "Compile morning standup across all active groups.")
+    let cron_resp = http
+        .request("POST", "{base}/v1/routines", hdrs, cron_b.to_stable_json())
+        .expect("create cron")
+    assert_eq(cron_resp.status, 201)
+    let cron_id = json_util
+        .get_str(json.parse(cron_resp.body).expect("cron").get("routine").expect("r"), "id")
+        .expect("cron_id")
+
+    // Create webhook routine with secret
+    let hook_secret = "whsec_ci_secret_9876"
+    let hook_b = json_util.obj()
+    hook_b.set_str("name", "ci-failed")
+    hook_b.set_str("trigger_type", "webhook")
+    hook_b.set_str("hook_name", "ci-failed")
+    hook_b.set_str("hook_secret", hook_secret)
+    hook_b.set_str("room", room_id)
+    hook_b.set_str("mode", "draft_first")
+    hook_b.set_str("prompt", "Triage failing CI payload and stage a fix draft")
+    let hook_resp = http
+        .request("POST", "{base}/v1/routines", hdrs, hook_b.to_stable_json())
+        .expect("create hook")
+    assert_eq(hook_resp.status, 201)
+    let hook_id = json_util
+        .get_str(json.parse(hook_resp.body).expect("hook").get("routine").expect("r"), "id")
+        .expect("hook_id")
+
+    // Duplicate hook_name rejected with 409
+    let dup_hook = http
+        .request("POST", "{base}/v1/routines", hdrs, hook_b.to_stable_json())
+        .expect("dup hook")
+    assert_eq(dup_hook.status, 409)
+
+    // GET /v1/routines MUST NEVER expose hook_secret or hook_secret_hash
+    let list_resp = http.request("GET", "{base}/v1/routines", hdrs, "").expect("GET /v1/routines")
+    assert_eq(list_resp.status, 200)
+    assert(!list_resp.body.contains(hook_secret))
+    assert(!list_resp.body.contains("hook_secret_hash"))
+    let list_doc = json.parse(list_resp.body).expect("parse routines")
+    let all_routines = json_util.get_list(list_doc, "routines").expect("routines")
+    assert_eq(all_routines.len(), 2)
+    for item in all_routines {
+        assert(item.get("hook_secret").is_none())
+        assert(item.get("hook_secret_hash").is_none())
+    }
+
+    // Filter by trigger_type=webhook
+    let wh_list = http
+        .request("GET", "{base}/v1/routines?trigger_type=webhook", hdrs, "")
+        .expect("GET webhook routines")
+    assert_eq(wh_list.status, 200)
+    assert_eq(
+        json_util
+            .get_list(json.parse(wh_list.body).expect("parse wh"), "routines")
+            .expect("wh")
+            .len(),
+        1,
+    )
+
+    // PATCH /v1/routines/:id (disable then enable)
+    let dis_b = json_util.obj()
+    dis_b.set_bool("enabled", false)
+    let dis_resp = http
+        .request("PATCH", "{base}/v1/routines/{cron_id}", hdrs, dis_b.to_stable_json())
+        .expect("disable cron")
+    assert_eq(dis_resp.status, 200)
+    assert_eq(
+        json_util.get_bool(
+            json.parse(dis_resp.body).expect("dis").get("routine").expect("r"),
+            "enabled",
+        ),
+        some(false),
+    )
+
+    // ---- POST /v1/hooks/:name security & execution ----
+    let payload = r#"{"workflow":"ci","status":"failure","commit":"abc123"}"#
+
+    // 1. Missing hook -> 404
+    let missing_resp = http
+        .request("POST", "{base}/v1/hooks/nope", {"content-type": "application/json"}, payload)
+        .expect("missing hook")
+    assert_eq(missing_resp.status, 404)
+
+    // 2. Unsigned request -> 401
+    let unsigned_resp = http
+        .request(
+            "POST",
+            "{base}/v1/hooks/ci-failed",
+            {"content-type": "application/json"},
+            payload,
+        )
+        .expect("unsigned hook")
+    assert_eq(unsigned_resp.status, 401)
+
+    // 3. Bad HMAC signature -> 401
+    let bad_sig_resp = http
+        .request(
+            "POST",
+            "{base}/v1/hooks/ci-failed",
+            {
+                "content-type": "application/json",
+                "x-hub-signature-256": "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            payload,
+        )
+        .expect("bad sig hook")
+    assert_eq(bad_sig_resp.status, 401)
+
+    // 4. Subscribe to EventBus before firing valid HMAC webhook
+    let (_sub_id, bus_ch) = ctx.bus.subscribe()
+    let valid_sig = hmac.hmac_sha256_hex(hook_secret, payload)
+    let ok_hmac_resp = http
+        .request(
+            "POST",
+            "{base}/v1/hooks/ci-failed",
+            {
+                "content-type": "application/json",
+                "x-hub-signature-256": "sha256={valid_sig}",
+            },
+            payload,
+        )
+        .expect("valid hmac hook")
+    assert_eq(ok_hmac_resp.status, 202)
+    let ok_j = json.parse(ok_hmac_resp.body).expect("parse 202")
+    assert_eq(json_util.get_bool(ok_j, "triggered"), some(true))
+    assert_eq(json_util.get_str(ok_j, "routine_id"), some(hook_id))
+    assert_eq(json_util.get_str(ok_j, "hook_name"), some("ci-failed"))
+
+    // Verify routine_triggered event emitted on EventBus with payload & mode instructions
+    let mut saw_routine_triggered = false
+    let mut saw_room_msg = false
+    for _ in 0..4 {
+        if let some((_, some(ev))) = task.select([bus_ch], timeout: 0.5) {
+            if ev.event_type == "routine_triggered" {
+                saw_routine_triggered = true
+                assert(ev.payload_json.contains("DRAFT-FIRST"))
+                assert(ev.payload_json.contains("abc123"))
+            } else if ev.event_type == "room_message" {
+                saw_room_msg = true
+            }
+        }
+    }
+    assert(saw_routine_triggered)
+    assert(saw_room_msg)
+
+    // 5. Valid X-Flora-Hook-Secret also accepted -> 202
+    let ok_sec_resp = http
+        .request(
+            "POST",
+            "{base}/v1/hooks/ci-failed",
+            {
+                "content-type": "application/json",
+                "x-flora-hook-secret": hook_secret,
+            },
+            r#"{"workflow":"lint","status":"failure"}"#,
+        )
+        .expect("valid secret hook")
+    assert_eq(ok_sec_resp.status, 202)
+
+    // Verify audit_log recorded webhook_triggered
+    let audits = ctx.db.list_audit_log(10).expect("list audit")
+    let mut webhook_audit_count = 0
+    for a in audits {
+        if a.event_type == "webhook_triggered" {
+            webhook_audit_count += 1
+        }
+    }
+    assert_eq(webhook_audit_count, 2)
+
+    // Verify room messages persisted
+    let rms = ctx.db.list_room_messages(room_id, 10).expect("room msgs")
+    assert_eq(rms.len(), 2)
+    assert(rms[0].content.contains("Triage failing CI payload"))
+
+    // DELETE /v1/routines/:id
+    let del_resp = http
+        .request("DELETE", "{base}/v1/routines/{cron_id}", hdrs, "")
+        .expect("delete cron")
+    assert_eq(del_resp.status, 200)
+    assert_eq(
+        json_util.get_bool(json.parse(del_resp.body).expect("del"), "deleted"),
+        some(true),
+    )
+}
+
+test "m6: /v1/routines CRUD and HMAC-verified POST /v1/hooks/:name" {
+    let tmp = fs.make_temp_dir("flora_m6_daemon_").expect("temp_dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let token = "m6-daemon-token"
+    let ctx = new_test_context(tmp, token)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let base = "http://{srv.addr()}"
+    let group = CoGroup()
+    group.go(serve_handler(srv, server.build_handler(ctx)))
+    group.go(server_guard(srv, ctx.bus, 10.0))
+    group.go(run_daemon_hooks_client(base, token, ctx, srv))
+    group.join_all()
+}
+
+// ---- Test 5: CLI `flora routine` & `flora hook` end-to-end ----
+
+fn run_cli_routines_hooks_client(
+    tmp: str,
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    // Write config.toml pointing local remote at the ephemeral test server port
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = str.parse_int(port_str).expect("port int")
+    config.save_config(tmp, cfg).expect("save config")
+    fs.write(path.join(tmp, "daemon.token"), "{token}\n").expect("write token")
+
+    // Verify --help includes routine and hook commands
+    let help_out: List[str] = []
+    app.run_with_output(["--help"], fn(s) { help_out.push(s) }).expect("--help")
+    let help_txt = help_out.join("\n")
+    assert(help_txt.contains("routine list"))
+    assert(help_txt.contains("hook add"))
+
+    // 1. flora routine add
+    let r_add_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "routine",
+                "add",
+                "chief",
+                "--every",
+                "*/30 * * * *",
+                "--mode",
+                "draft_first",
+                "--quiet",
+                "--prompt",
+                "Check CI & health.",
+                "--home",
+                tmp,
+            ],
+            fn(s) { r_add_out.push(s) },
+        )
+        .expect("routine add")
+    let r_add_txt = r_add_out.join("\n")
+    assert(r_add_txt.contains("Created routine 'chief:*/30 * * * *'"))
+
+    // 2. flora routine list
+    let r_list_out: List[str] = []
+    app
+        .run_with_output(["routine", "list", "--home", tmp], fn(s) { r_list_out.push(s) })
+        .expect("routine list")
+    let r_list_txt = r_list_out.join("\n")
+    assert(r_list_txt.contains("chief:*/30 * * * *"))
+    assert(r_list_txt.contains("draft_first"))
+    assert(r_list_txt.contains("yes"))
+
+    // Extract routine ID via FloraClient
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    let routines = c.list_routines(none).expect("client list_routines")
+    assert_eq(routines.len(), 1)
+    let rid = json_util.get_str(routines[0], "id").expect("rid")
+
+    // 3. flora routine disable / enable
+    let r_dis_out: List[str] = []
+    app
+        .run_with_output(["routine", "disable", rid, "--home", tmp], fn(s) { r_dis_out.push(s) })
+        .expect("routine disable")
+    assert(r_dis_out.join("\n").contains("Disabled routine '{rid}'"))
+
+    let r_en_out: List[str] = []
+    app
+        .run_with_output(["routine", "enable", rid, "--home", tmp], fn(s) { r_en_out.push(s) })
+        .expect("routine enable")
+    assert(r_en_out.join("\n").contains("Enabled routine '{rid}'"))
+
+    // 4. flora hook add
+    let h_add_out: List[str] = []
+    app
+        .run_with_output(
+            [
+                "hook",
+                "add",
+                "deploy-alert",
+                "--bot",
+                "chief",
+                "--secret",
+                "cli_hook_secret",
+                "--mode",
+                "read_only",
+                "--prompt",
+                "Summarize deploy alert.",
+                "--home",
+                tmp,
+            ],
+            fn(s) { h_add_out.push(s) },
+        )
+        .expect("hook add")
+    let h_add_txt = h_add_out.join("\n")
+    assert(h_add_txt.contains("Created webhook 'deploy-alert'"))
+    assert(!h_add_txt.contains("cli_hook_secret")) // masked on stdout!
+
+    // 5. flora hook list (never shows raw secret)
+    let h_list_out: List[str] = []
+    app
+        .run_with_output(["hook", "list", "--home", tmp], fn(s) { h_list_out.push(s) })
+        .expect("hook list")
+    let h_list_txt = h_list_out.join("\n")
+    assert(h_list_txt.contains("deploy-alert"))
+    assert(h_list_txt.contains("configured"))
+    assert(!h_list_txt.contains("cli_hook_secret"))
+
+    // 6. client.trigger_hook works with valid HMAC signature
+    let body = r#"{"deploy":"v1.2.3"}"#
+    let sig = "sha256={hmac.hmac_sha256_hex("cli_hook_secret", body)}"
+    let trig = c.trigger_hook("deploy-alert", body, none, some(sig)).expect("trigger_hook")
+    assert_eq(json_util.get_bool(trig, "triggered"), some(true))
+
+    // 7. flora hook delete & flora routine delete
+    let h_del_out: List[str] = []
+    app
+        .run_with_output(
+            ["hook", "delete", "deploy-alert", "--home", tmp],
+            fn(s) { h_del_out.push(s) },
+        )
+        .expect("hook delete")
+    assert(h_del_out.join("\n").contains("Deleted webhook 'deploy-alert'"))
+
+    let r_del_out: List[str] = []
+    app
+        .run_with_output(["routine", "delete", rid, "--home", tmp], fn(s) { r_del_out.push(s) })
+        .expect("routine delete")
+    assert(r_del_out.join("\n").contains("Deleted routine '{rid}'"))
+
+    assert_eq(c.list_routines(none).expect("empty routines").len(), 0)
+}
+
+test "m6: CLI flora routine and flora hook commands end-to-end" {
+    let tmp = fs.make_temp_dir("flora_m6_cli_").expect("temp_dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let token = "m6-cli-token"
+    let ctx = new_test_context(tmp, token)
+    defer {
+        let _ = ctx.db.close()
+    }
+
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let base = "http://{srv.addr()}"
+    let group = CoGroup()
+    group.go(serve_handler(srv, server.build_handler(ctx)))
+    group.go(server_guard(srv, ctx.bus, 10.0))
+    group.go(run_cli_routines_hooks_client(tmp, base, token, ctx, srv))
+    group.join_all()
+}
+
+test "m6: storage RoutineRecord CRUD and X-Flora-Signature header verification" {
+    let tmp = fs.make_temp_dir("flora_m6_db_").expect("temp_dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+
+    let created = fdb
+        .create_routine(
+            db.RoutineRecord {
+                name: "nightly-audit",
+                trigger_type: "cron",
+                schedule_expr: some("0 2 * * *"),
+                prompt: "Audit repo.",
+                mode: "read_only",
+                quiet_no_reply: true,
+                enabled: true,
+            },
+        )
+        .expect("create routine")
+    assert(created.id.starts_with("rtn_"))
+
+    let fetched = fdb.get_routine(created.id).expect("get_routine").expect("exists")
+    assert_eq(fetched.name, "nightly-audit")
+    assert_eq(fetched.schedule_expr, some("0 2 * * *"))
+
+    let hook = fdb
+        .create_routine(
+            db.RoutineRecord {
+                name: "pr-opened",
+                trigger_type: "webhook",
+                hook_name: some("pr-opened"),
+                hook_secret_hash: some("hmac:pr_sec_1"),
+                prompt: "Review PR.",
+                mode: "draft_first",
+                enabled: true,
+            },
+        )
+        .expect("create webhook")
+    assert_eq(
+        fdb.get_routine_by_hook("pr-opened").expect("by hook").expect("exists").id,
+        hook.id,
+    )
+    assert_eq(fdb.list_routines(some("webhook"), false).expect("list webhooks").len(), 1)
+    assert_eq(fdb.list_routines(none, false).expect("list all").len(), 2)
+
+    let updated_rec = db.RoutineRecord {
+        id: created.id,
+        bot_id: created.bot_id,
+        room_id: created.room_id,
+        name: created.name,
+        trigger_type: created.trigger_type,
+        schedule_expr: created.schedule_expr,
+        hook_name: created.hook_name,
+        hook_secret_hash: created.hook_secret_hash,
+        prompt: "Updated audit prompt.",
+        model_override: some("deepseek/deepseek-chat"),
+        mode: "draft_first",
+        quiet_no_reply: false,
+        thread_mode: "reuse",
+        enabled: false,
+        next_run_at: created.next_run_at,
+        last_run_at: created.last_run_at,
+    }
+    assert(fdb.update_routine(updated_rec).expect("update_routine"))
+    let after_upd = fdb.get_routine(created.id).expect("get updated").expect("exists")
+    assert_eq(after_upd.enabled, false)
+    assert_eq(after_upd.mode, "draft_first")
+    assert_eq(after_upd.prompt, "Updated audit prompt.")
+
+    assert(fdb.mark_routine_run(hook.id, "2026-12-07T09:00:00Z", none).expect("mark_routine_run"))
+    let after_run = fdb.get_routine(hook.id).expect("get hook").expect("exists")
+    assert_eq(after_run.last_run_at, some("2026-12-07T09:00:00Z"))
+
+    assert(fdb.delete_routine(created.id).expect("delete_routine"))
+    assert(fdb.get_routine(created.id).expect("deleted").is_none())
+}

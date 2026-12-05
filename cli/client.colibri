@@ -1304,4 +1304,84 @@ impl FloraClient {
     pub fn remove_task_worktree(self, task_id: str) -> Result[json.Value] => self.delete_json(
         "/v1/tasks/{url.encode(task_id)}/worktree",
     )
+
+    // ---- Routines & Webhooks (/v1) ----
+
+    /// `GET /v1/routines` with optional `trigger_type` filter.
+    pub fn list_routines(self, trigger_type: str? = none) -> Result[List[json.Value]] {
+        let path_q = match trigger_type {
+            some(tt) => {
+                let t = tt.trim()
+                if t.is_empty() {
+                    "/v1/routines"
+                } else {
+                    "/v1/routines?{url.format_query([("trigger_type", t)])}"
+                }
+            }
+            none => "/v1/routines"
+        }
+        let doc = self.get_json(path_q)?
+        return ok(extract_list(doc, ["routines", "items"]))
+    }
+
+    /// `POST /v1/routines`
+    pub fn create_routine(self, payload: json.Value) -> Result[json.Value] => self.post_json(
+        "/v1/routines",
+        some(payload),
+    )
+
+    /// `PATCH /v1/routines/:id`
+    pub fn update_routine(
+        self,
+        routine_id: str,
+        payload: json.Value,
+    ) -> Result[json.Value] => self.patch_json(
+        "/v1/routines/{url.encode(routine_id)}",
+        payload,
+    )
+
+    /// `DELETE /v1/routines/:id`
+    pub fn delete_routine(self, routine_id: str) -> Result[json.Value] => self.delete_json(
+        "/v1/routines/{url.encode(routine_id)}",
+    )
+
+    /// `POST /v1/hooks/:name` using either `secret` (`X-Flora-Hook-Secret`) or `signature` (`X-Flora-Signature`).
+    pub fn trigger_hook(
+        self,
+        hook_name: str,
+        payload: str = "",
+        secret: str? = none,
+        signature: str? = none,
+    ) -> Result[json.Value] {
+        let hdrs = Map[str, str]()
+        hdrs["accept"] = "application/json"
+        hdrs["content-type"] = "application/json"
+        if let some(s) = secret {
+            let st = s.trim()
+            if !st.is_empty() {
+                hdrs["x-flora-hook-secret"] = st
+            }
+        }
+        if let some(sig) = signature {
+            let sig_t = sig.trim()
+            if !sig_t.is_empty() {
+                hdrs["x-flora-signature"] = sig_t
+            }
+        }
+
+        let resp = http.request(
+            "POST",
+            self.full_url("/v1/hooks/{url.encode(hook_name)}"),
+            hdrs,
+            payload,
+        )?
+        if resp.status < 200 || resp.status >= 300 {
+            return err(error(extract_http_error(resp.status, resp.body)))
+        }
+        let trimmed = resp.body.trim()
+        if trimmed.is_empty() {
+            return ok(json.Value.map(Map[str, json.Value]()))
+        }
+        return json.parse(trimmed)
+    }
 }

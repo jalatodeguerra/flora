@@ -1,0 +1,852 @@
+/// Daemon routes for scheduled/webhook routines (`/v1/routines`) and HMAC-verified
+/// webhook triggers (`POST /v1/hooks/:name`), plus routine execution dispatch.
+import datetime
+import hash
+import hex
+import httpd
+import json
+import rand
+import str
+import core.config
+import core.hmac
+import core.json_util
+import core.scheduler
+import core.types
+import daemon.context
+import harness.harness
+import harness.native_loop
+import storage.db
+
+/// Serializes a `RoutineRecord` to JSON while NEVER exposing `hook_secret_hash` or raw secrets.
+pub fn routine_to_json(r: db.RoutineRecord) -> json.Value {
+    let b = json_util.obj()
+    b.set_str("id", r.id)
+    b.set_str_opt("bot_id", r.bot_id)
+    b.set_str_opt("room_id", r.room_id)
+    b.set_str("name", r.name)
+    b.set_str("trigger_type", r.trigger_type)
+    b.set_str_opt("schedule_expr", r.schedule_expr)
+    b.set_str_opt("hook_name", r.hook_name)
+    b.set_bool("has_secret", r.hook_secret_hash.is_some())
+    b.set_str("prompt", r.prompt)
+    b.set_str_opt("model_override", r.model_override)
+    b.set_str("mode", r.mode)
+    b.set_bool("quiet_no_reply", r.quiet_no_reply)
+    b.set_str("thread_mode", r.thread_mode)
+    b.set_bool("enabled", r.enabled)
+    b.set_str_opt("next_run_at", r.next_run_at)
+    b.set_str_opt("last_run_at", r.last_run_at)
+    return b.build()
+}
+
+fn gen_hook_secret() -> str {
+    let bb = BytesBuilder()
+    for _ in 0..24 {
+        bb.push(u8(rand.int(0, 256)))
+    }
+    return "whsec_{hex.encode(bb.to_bytes())}"
+}
+
+fn opt_str_param(body: json.Value, key: str) -> Result[str?] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(none)
+        }
+        if let some(s) = val.as_str() {
+            let t = s.trim()
+            if t.is_empty() {
+                return ok(none)
+            }
+            return ok(some(t))
+        }
+        return err(httpd.fail(400, "field '{key}' must be a string or null"))
+    }
+    return ok(none)
+}
+
+fn opt_bool_param(body: json.Value, key: str, default_val: bool) -> Result[bool] {
+    if let some(val) = body.get(key) {
+        if val.kind() == "null" {
+            return ok(default_val)
+        }
+        if let some(b) = val.as_bool() {
+            return ok(b)
+        }
+        return err(httpd.fail(400, "field '{key}' must be a boolean"))
+    }
+    return ok(default_val)
+}
+
+fn resolve_bot_id(ctx: context.DaemonContext, raw_ref: str) -> Result[str] {
+    let trimmed = raw_ref.trim()
+    let clean = if trimmed.starts_with("@") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if clean.is_empty() {
+        return err(httpd.fail(400, "bot identifier must not be empty"))
+    }
+    return ok(ctx.resolve_bot(clean)?.id)
+}
+
+fn resolve_room_id(ctx: context.DaemonContext, raw_ref: str) -> Result[str] {
+    let trimmed = raw_ref.trim()
+    if trimmed.is_empty() {
+        return err(httpd.fail(400, "room identifier must not be empty"))
+    }
+    if let some(r) = ctx.db.get_room(trimmed)? {
+        return ok(r.id)
+    }
+
+    let split_pair: (str, str)? = match trimmed.split_once(":") {
+        some(p) => some(p)
+        none    => trimmed.split_once("/")
+    }
+    if let some((g_part, r_part)) = split_pair {
+        let g_key = g_part.trim()
+        let r_raw = r_part.trim()
+        let r_name = if r_raw.starts_with("#") {
+            r_raw[1..r_raw.len()].trim()
+        } else {
+            r_raw
+        }
+        if !g_key.is_empty() && !r_name.is_empty() {
+            let grp = match ctx.db.get_room_group(g_key)? {
+                some(g) => g
+                none => match ctx.db.get_room_group_by_name(g_key)? {
+                    some(g) => g
+                    none    => return err(httpd.fail(404, "room group not found: {g_key}"))
+                }
+            }
+            if let some(r) = ctx.db.get_room_by_name(some(grp.id), r_name)? {
+                return ok(r.id)
+            }
+            return err(httpd.fail(404, "room not found: {trimmed}"))
+        }
+    }
+
+    let clean = if trimmed.starts_with("#") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if let some(r) = ctx.db.get_room_by_name(none, clean)? {
+        return ok(r.id)
+    }
+
+    let all_rooms = ctx.db.list_rooms(none)?
+    let matches: List[db.RoomRecord] = []
+    for r in all_rooms {
+        if r.name == clean {
+            matches.push(r)
+        }
+    }
+    if matches.len() == 1 {
+        return ok(matches[0].id)
+    }
+    if matches.len() > 1 {
+        return err(
+            httpd.fail(409, "ambiguous room name '{clean}'; specify room ID or group/#name"),
+        )
+    }
+    return err(httpd.fail(404, "room not found: {trimmed}"))
+}
+
+fn validate_schedule(trigger_type: str, expr: str) -> Result[()] {
+    if trigger_type == "interval" {
+        if scheduler.parse_interval_secs(expr).is_none() {
+            return err(
+                httpd.fail(
+                    400,
+                    "invalid interval expression '{expr}' (expected e.g. '@every 5m')",
+                ),
+            )
+        }
+        return ok(())
+    }
+    if scheduler.parse_interval_secs(expr).is_some() {
+        return ok(())
+    }
+    match scheduler.validate_cron(expr) {
+        ok(_)  => return ok(())
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+}
+
+fn find_or_create_routine_thread(
+    ctx: context.DaemonContext,
+    bot: db.BotRecord,
+    routine: db.RoutineRecord,
+    room_id: str?,
+) -> Result[db.ThreadRecord] {
+    if routine.thread_mode == "reuse" {
+        let threads = ctx.db.list_bot_threads(bot.id)?
+        let expected_title = "routine:{routine.name}"
+        for t in threads {
+            if room_id.is_some() {
+                if t.room_id == room_id {
+                    return ok(t)
+                }
+            } else if t.room_id.is_none() && t.title == expected_title {
+                return ok(t)
+            }
+        }
+    }
+    return ctx.db.create_thread(
+        db.ThreadRecord {
+            bot_id: some(bot.id),
+            room_id: room_id,
+            title: "routine:{routine.name}",
+            model_override: routine.model_override,
+        },
+    )
+}
+
+fn run_routine_turn(
+    ctx: context.DaemonContext,
+    bot: db.BotRecord,
+    thread_id: str,
+    routine: db.RoutineRecord,
+    prompt: str,
+    post_to_room_id: str?,
+) {
+    let mut waited = 0
+    while ctx.active_cancels.contains_key(thread_id) && waited < 200 {
+        wait(0.05)
+        waited += 1
+    }
+    let cancel = harness.CancelFlag.new()
+    ctx.active_cancels[thread_id] = cancel
+    defer {
+        let _ = ctx.active_cancels.remove(thread_id)
+    }
+
+    let outcome = match native_loop.run_native_turn(
+        ctx.loop_context(),
+        bot,
+        thread_id,
+        prompt,
+        routine.model_override,
+        cancel,
+    ) {
+        ok(o) => o
+        err(e) => {
+            let _ = ctx.db.update_thread_status(thread_id, "idle", none)
+            let ep = json_util.obj()
+            ep.set_str("routine_id", routine.id)
+            ep.set_str("message", e.message())
+            let _ = ctx.bus.publish(
+                "error",
+                some(bot.id),
+                some(thread_id),
+                post_to_room_id,
+                ep.to_stable_json(),
+            )
+            return
+        }
+    }
+
+    if scheduler.is_suppressed_quiet_reply(routine, outcome.text) {
+        let qp = json_util.obj()
+        qp.set_str("routine_id", routine.id)
+        qp.set_str("name", routine.name)
+        let _ = ctx.db.insert_audit_log(
+            some(bot.id),
+            some(thread_id),
+            post_to_room_id,
+            "routine_quiet_ack",
+            bot.name,
+            qp.to_stable_json(),
+        )
+        return
+    }
+
+    if let some(rid) = post_to_room_id {
+        if !outcome.text.trim().is_empty() {
+            let _ = ctx.orchestrator.rooms.post_message(
+                rid,
+                "bot",
+                some(bot.id),
+                none,
+                outcome.text,
+                1,
+                outcome.steps > 1,
+            )
+        }
+    }
+
+    let cp = json_util.obj()
+    cp.set_str("routine_id", routine.id)
+    cp.set_str("name", routine.name)
+    cp.set_str("text", outcome.text)
+    let _ = ctx.bus.publish(
+        "routine_completed",
+        some(bot.id),
+        some(thread_id),
+        post_to_room_id,
+        cp.to_stable_json(),
+    )
+}
+
+fn dispatch_routine_execution(
+    ctx: context.DaemonContext,
+    routine: db.RoutineRecord,
+    full_prompt: str,
+) {
+    if let some(rid) = routine.room_id {
+        if let ok(post_res) = ctx.orchestrator.rooms.post_message(
+            rid,
+            "system",
+            none,
+            none,
+            full_prompt,
+            0,
+            true,
+        ) {
+            if post_res.paused_reason.is_none() {
+                if !post_res.wakeups.is_empty() {
+                    for w in post_res.wakeups {
+                        if let ok(some(bot)) = ctx.db.get_bot_by_id(w.bot_id) {
+                            if let ok(thread) = find_or_create_routine_thread(
+                                ctx,
+                                bot,
+                                routine,
+                                some(rid),
+                            ) {
+                                go run_routine_turn(
+                                    ctx,
+                                    bot,
+                                    thread.id,
+                                    routine,
+                                    w.trigger_message,
+                                    some(rid),
+                                )
+                            }
+                        }
+                    }
+                } else if let some(bid) = routine.bot_id {
+                    if let ok(some(bot)) = ctx.db.get_bot_by_id(bid) {
+                        if let ok(thread) = find_or_create_routine_thread(
+                            ctx,
+                            bot,
+                            routine,
+                            some(rid),
+                        ) {
+                            go run_routine_turn(
+                                ctx,
+                                bot,
+                                thread.id,
+                                routine,
+                                full_prompt,
+                                some(rid),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if let some(bid) = routine.bot_id {
+        if let ok(some(bot)) = ctx.db.get_bot_by_id(bid) {
+            if let ok(thread) = find_or_create_routine_thread(ctx, bot, routine, none) {
+                go run_routine_turn(ctx, bot, thread.id, routine, full_prompt, none)
+            }
+        }
+    }
+}
+
+/// Callback invoked by `core.scheduler.run_scheduler_loop` whenever a scheduled routine fires.
+pub fn dispatch_scheduled_routine(ctx: context.DaemonContext, routine: db.RoutineRecord) {
+    let full_prompt = scheduler.build_routine_prompt(routine, none)
+    dispatch_routine_execution(ctx, routine, full_prompt)
+}
+
+fn verify_hook_request(routine: db.RoutineRecord, req: httpd.Request, raw_body: str) -> bool {
+    let stored = match routine.hook_secret_hash {
+        some(s) => s.trim()
+        none    => return false
+    }
+    if stored.is_empty() {
+        return false
+    }
+
+    if stored.starts_with("sha256:") {
+        let expected_hash = stored[7..stored.len()].trim().to_lower()
+        if expected_hash.is_empty() {
+            return false
+        }
+        if let some(hdr_sec) = req.header("x-flora-hook-secret") {
+            let actual_hash = hash.sha256_hex(hdr_sec.trim().to_bytes())
+            return hmac.constant_time_eq(expected_hash, actual_hash)
+        }
+        return false
+    }
+
+    let secret = if stored.starts_with("hmac:") {
+        stored[5..stored.len()]
+    } else {
+        stored
+    }
+    if secret.is_empty() {
+        return false
+    }
+
+    if let some(sig) = req.header("x-flora-signature") {
+        if hmac.verify_signature(secret, raw_body, sig) {
+            return true
+        }
+    }
+    if let some(sig) = req.header("x-hub-signature-256") {
+        if hmac.verify_signature(secret, raw_body, sig) {
+            return true
+        }
+    }
+    if let some(hdr_sec) = req.header("x-flora-hook-secret") {
+        if hmac.constant_time_eq(secret, hdr_sec.trim()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn handle_list_routines(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let tt_filter: str? = match req.query_value("trigger_type") {
+        some(s) => {
+            let t = s.trim().to_lower()
+            if t.is_empty() {
+                none
+            } else if t != "cron" && t != "interval" && t != "webhook" {
+                return err(
+                    httpd.fail(400, "invalid trigger_type '{t}' (expected cron|interval|webhook)"),
+                )
+            } else {
+                some(t)
+            }
+        }
+        none => none
+    }
+
+    let rows = ctx.db.list_routines(tt_filter, false)?
+    let items: List[json.Value] = []
+    for r in rows {
+        items.push(routine_to_json(r))
+    }
+    let out = json_util.obj()
+    out.set_list("routines", items)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_get_routine(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_hook = req.param("id").expect("route param id")
+    let r = match (ctx.db.get_routine(id_or_hook)?) or (ctx.db.get_routine_by_hook(id_or_hook)?) {
+        some(rec) => rec
+        none      => return err(httpd.fail(404, "routine not found: {id_or_hook}"))
+    }
+    let out = json_util.obj()
+    out.set_val("routine", routine_to_json(r))
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_create_routine(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+
+    let name = match opt_str_param(body, "name")? {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'name'"))
+    }
+    let prompt = match opt_str_param(body, "prompt")? {
+        some(s) => s
+        none    => return err(httpd.fail(400, "missing required string field 'prompt'"))
+    }
+
+    let bot_ref = (opt_str_param(body, "bot_id")?) or (opt_str_param(body, "bot")?)
+    let bot_id: str? = match bot_ref {
+        some(bref) => some(resolve_bot_id(ctx, bref)?)
+        none       => none
+    }
+    let room_ref = (opt_str_param(body, "room_id")?) or (opt_str_param(body, "room")?)
+    let room_id: str? = match room_ref {
+        some(rref) => some(resolve_room_id(ctx, rref)?)
+        none       => none
+    }
+
+    let hook_name_opt = opt_str_param(body, "hook_name")?
+    let schedule_expr_opt = opt_str_param(body, "schedule_expr")?
+
+    let raw_tt = opt_str_param(body, "trigger_type")?
+    let trigger_type = match raw_tt {
+        some(t) => {
+            let tl = t.to_lower()
+            if tl != "cron" && tl != "interval" && tl != "webhook" {
+                return err(
+                    httpd.fail(400, "invalid trigger_type '{t}' (expected cron|interval|webhook)"),
+                )
+            }
+            if tl == "cron" {
+                if let some(expr) = schedule_expr_opt {
+                    if scheduler.parse_interval_secs(expr).is_some() {
+                        "interval"
+                    } else {
+                        "cron"
+                    }
+                } else {
+                    "cron"
+                }
+            } else {
+                tl
+            }
+        }
+        none => if hook_name_opt.is_some() {
+            "webhook"
+        } else if let some(expr) = schedule_expr_opt {
+            if scheduler.parse_interval_secs(expr).is_some() { "interval" } else { "cron" }
+        } else {
+            "cron"
+        }
+    }
+
+    let mode = match opt_str_param(body, "mode")? {
+        some(m) => {
+            let ml = m.to_lower()
+            if types.RoutineMode.from_str(ml).is_none() {
+                return err(
+                    httpd.fail(400, "invalid mode '{m}' (expected read_only|draft_first|act)"),
+                )
+            }
+            ml
+        }
+        none => "read_only"
+    }
+
+    let model_override: str? = match opt_str_param(body, "model_override")? {
+        some(m) => some(config.resolve_alias(ctx.config, m))
+        none    => none
+    }
+    let quiet_no_reply = opt_bool_param(body, "quiet_no_reply", true)?
+    let thread_mode = (opt_str_param(body, "thread_mode")?) or "reuse"
+    let enabled = opt_bool_param(body, "enabled", true)?
+
+    let mut eff_hook_name: str? = none
+    let mut eff_secret_hash: str? = none
+    let mut generated_secret: str? = none
+    let mut eff_schedule: str? = none
+
+    if trigger_type == "webhook" {
+        let hname = hook_name_opt or name
+        if hname.is_empty() || hname.contains("/") {
+            return err(httpd.fail(400, "invalid hook_name '{hname}'"))
+        }
+        if ctx.db.get_routine_by_hook(hname)?.is_some() {
+            return err(httpd.fail(409, "webhook '{hname}' already exists"))
+        }
+        eff_hook_name = some(hname)
+        let raw_sec = opt_str_param(body, "hook_secret")?
+        match raw_sec {
+            some(s) => eff_secret_hash = some("hmac:{s}")
+            none => {
+                let gen = gen_hook_secret()
+                eff_secret_hash = some("hmac:{gen}")
+                generated_secret = some(gen)
+            }
+        }
+    } else {
+        let expr = match schedule_expr_opt {
+            some(e) => e
+            none    => return err(httpd.fail(400, "missing required string field 'schedule_expr'"))
+        }
+        validate_schedule(trigger_type, expr)?
+        eff_schedule = some(expr)
+    }
+
+    let created = ctx.db.create_routine(
+        db.RoutineRecord {
+            bot_id: bot_id,
+            room_id: room_id,
+            name: name,
+            trigger_type: trigger_type,
+            schedule_expr: eff_schedule,
+            hook_name: eff_hook_name,
+            hook_secret_hash: eff_secret_hash,
+            prompt: prompt,
+            model_override: model_override,
+            mode: mode,
+            quiet_no_reply: quiet_no_reply,
+            thread_mode: thread_mode,
+            enabled: enabled,
+        },
+    )?
+
+    let r_val = routine_to_json(created)
+    let _ = ctx.bus.publish(
+        "routine_created",
+        created.bot_id,
+        none,
+        created.room_id,
+        json_util.stable_encode(r_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("routine", r_val)
+    if let some(gs) = generated_secret {
+        out.set_str("generated_hook_secret", gs)
+    }
+    return ok(ctx.json_created(out.build()))
+}
+
+fn handle_update_routine(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_hook = req.param("id").expect("route param id")
+    let cur = match (ctx.db.get_routine(id_or_hook)?) or (ctx.db.get_routine_by_hook(id_or_hook)?) {
+        some(rec) => rec
+        none      => return err(httpd.fail(404, "routine not found: {id_or_hook}"))
+    }
+
+    let body = ctx.parse_json_body(req)?
+
+    let mut name = cur.name
+    if body.get("name").is_some() {
+        match opt_str_param(body, "name")? {
+            some(s) => name = s
+            none    => return err(httpd.fail(400, "field 'name' must not be empty"))
+        }
+    }
+
+    let mut prompt = cur.prompt
+    if body.get("prompt").is_some() {
+        match opt_str_param(body, "prompt")? {
+            some(s) => prompt = s
+            none    => return err(httpd.fail(400, "field 'prompt' must not be empty"))
+        }
+    }
+
+    let mut mode = cur.mode
+    if body.get("mode").is_some() {
+        match opt_str_param(body, "mode")? {
+            some(m) => {
+                let ml = m.to_lower()
+                if types.RoutineMode.from_str(ml).is_none() {
+                    return err(
+                        httpd.fail(400, "invalid mode '{m}' (expected read_only|draft_first|act)"),
+                    )
+                }
+                mode = ml
+            }
+            none => return err(httpd.fail(400, "field 'mode' must not be empty"))
+        }
+    }
+
+    let mut model_override = cur.model_override
+    if body.get("model_override").is_some() {
+        model_override = match opt_str_param(body, "model_override")? {
+            some(m) => some(config.resolve_alias(ctx.config, m))
+            none    => none
+        }
+    }
+
+    let mut bot_id = cur.bot_id
+    if body.get("bot_id").is_some() || body.get("bot").is_some() {
+        let bref = (opt_str_param(body, "bot_id")?) or (opt_str_param(body, "bot")?)
+        bot_id = match bref {
+            some(b) => some(resolve_bot_id(ctx, b)?)
+            none    => none
+        }
+    }
+
+    let mut room_id = cur.room_id
+    if body.get("room_id").is_some() || body.get("room").is_some() {
+        let rref = (opt_str_param(body, "room_id")?) or (opt_str_param(body, "room")?)
+        room_id = match rref {
+            some(rm) => some(resolve_room_id(ctx, rm)?)
+            none     => none
+        }
+    }
+
+    let mut trigger_type = cur.trigger_type
+    let mut schedule_expr = cur.schedule_expr
+    if body.get("schedule_expr").is_some() {
+        match opt_str_param(body, "schedule_expr")? {
+            some(expr) => {
+                if trigger_type == "webhook" {
+                    return err(httpd.fail(400, "cannot set schedule_expr on a webhook routine"))
+                }
+                if scheduler.parse_interval_secs(expr).is_some() {
+                    trigger_type = "interval"
+                } else {
+                    trigger_type = "cron"
+                }
+                validate_schedule(trigger_type, expr)?
+                schedule_expr = some(expr)
+            }
+            none => {
+                if trigger_type != "webhook" {
+                    return err(httpd.fail(400, "field 'schedule_expr' must not be empty"))
+                }
+                schedule_expr = none
+            }
+        }
+    }
+
+    let mut hook_secret_hash = cur.hook_secret_hash
+    if body.get("hook_secret").is_some() {
+        hook_secret_hash = match opt_str_param(body, "hook_secret")? {
+            some(s) => some("hmac:{s}")
+            none    => none
+        }
+    }
+
+    let quiet_no_reply = opt_bool_param(body, "quiet_no_reply", cur.quiet_no_reply)?
+    let enabled = opt_bool_param(body, "enabled", cur.enabled)?
+    let thread_mode = if body.get("thread_mode").is_some() {
+        (opt_str_param(body, "thread_mode")?) or "reuse"
+    } else {
+        cur.thread_mode
+    }
+
+    let updated = db.RoutineRecord {
+        id: cur.id,
+        bot_id: bot_id,
+        room_id: room_id,
+        name: name,
+        trigger_type: trigger_type,
+        schedule_expr: schedule_expr,
+        hook_name: cur.hook_name,
+        hook_secret_hash: hook_secret_hash,
+        prompt: prompt,
+        model_override: model_override,
+        mode: mode,
+        quiet_no_reply: quiet_no_reply,
+        thread_mode: thread_mode,
+        enabled: enabled,
+        next_run_at: cur.next_run_at,
+        last_run_at: cur.last_run_at,
+    }
+    let _ = ctx.db.update_routine(updated)?
+
+    let r_val = routine_to_json(updated)
+    let _ = ctx.bus.publish(
+        "routine_updated",
+        updated.bot_id,
+        none,
+        updated.room_id,
+        json_util.stable_encode(r_val),
+    )
+
+    let out = json_util.obj()
+    out.set_val("routine", r_val)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_delete_routine(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let id_or_hook = req.param("id").expect("route param id")
+    let target = match (ctx.db.get_routine(id_or_hook)?)
+        or (ctx.db.get_routine_by_hook(id_or_hook)?) {
+        some(rec) => rec
+        none      => return err(httpd.fail(404, "routine not found: {id_or_hook}"))
+    }
+    let _ = ctx.db.delete_routine(target.id)?
+
+    let dp = json_util.obj()
+    dp.set_str("id", target.id)
+    dp.set_str("name", target.name)
+    let _ = ctx.bus.publish(
+        "routine_deleted",
+        target.bot_id,
+        none,
+        target.room_id,
+        dp.to_stable_json(),
+    )
+
+    let out = json_util.obj()
+    out.set_bool("deleted", true)
+    out.set_str("id", target.id)
+    return ok(ctx.json_ok(out.build()))
+}
+
+fn handle_post_hook(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    let hook_name = req.param("name").expect("route param name")
+    let routine = match ctx.db.get_routine_by_hook(hook_name)? {
+        some(r) => r
+        none    => return err(httpd.fail(404, "webhook not found: {hook_name}"))
+    }
+    if !routine.enabled {
+        return err(httpd.fail(404, "webhook '{hook_name}' is disabled"))
+    }
+
+    let raw_body = req.text()?
+    if !verify_hook_request(routine, req, raw_body) {
+        return err(httpd.fail(401, "unauthorized: invalid or missing webhook signature"))
+    }
+
+    let now_iso = datetime.to_iso(datetime.now())
+    let _ = ctx.db.mark_routine_run(routine.id, now_iso, none)?
+
+    let full_prompt = scheduler.build_routine_prompt(routine, some(raw_body))
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("routine_id", routine.id)
+    audit_detail.set_str("routine_name", routine.name)
+    audit_detail.set_str("hook_name", hook_name)
+    audit_detail.set_str("mode", routine.mode)
+    audit_detail.set_int("payload_bytes", raw_body.len())
+    ctx.db.insert_audit_log(
+        routine.bot_id,
+        none,
+        routine.room_id,
+        "webhook_triggered",
+        "webhook:{hook_name}",
+        audit_detail.to_stable_json(),
+    )?
+
+    let ev_payload = json_util.obj()
+    ev_payload.set_str("routine_id", routine.id)
+    ev_payload.set_str("name", routine.name)
+    ev_payload.set_str("trigger_type", "webhook")
+    ev_payload.set_str("hook_name", hook_name)
+    ev_payload.set_str("mode", routine.mode)
+    ev_payload.set_bool("quiet_no_reply", routine.quiet_no_reply)
+    ev_payload.set_str("prompt", full_prompt)
+    let _ = ctx.bus.publish(
+        "routine_triggered",
+        routine.bot_id,
+        none,
+        routine.room_id,
+        ev_payload.to_stable_json(),
+    )
+
+    dispatch_routine_execution(ctx, routine, full_prompt)
+
+    let out = json_util.obj()
+    out.set_bool("triggered", true)
+    out.set_str("routine_id", routine.id)
+    out.set_str("hook_name", hook_name)
+    return ok(context.json_response(202, out.build()))
+}
+
+/// Registers `/v1/routines` CRUD routes and `POST /v1/hooks/:name` on `router`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/v1/routines", fn(req) => handle_list_routines(ctx, req))
+    router.post("/v1/routines", fn(req) => handle_create_routine(ctx, req))
+    router.get("/v1/routines/:id", fn(req) => handle_get_routine(ctx, req))
+    router.patch("/v1/routines/:id", fn(req) => handle_update_routine(ctx, req))
+    router.delete("/v1/routines/:id", fn(req) => handle_delete_routine(ctx, req))
+    router.post("/v1/hooks/:name", fn(req) => handle_post_hook(ctx, req))
+}
