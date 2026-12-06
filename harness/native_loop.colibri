@@ -19,6 +19,7 @@ import providers.registry
 import storage.db
 import tools.connector_tools
 import tools.mcp_client
+import tools.role_tool
 import tools.tool
 import tools.toolsets
 
@@ -319,6 +320,7 @@ pub fn build_frozen_system_prompt(
     home: str,
     bot: db.BotRecord,
     rules: approvals.PolicyRules,
+    room_role_override: str? = none,
 ) -> str {
     let sections: List[str] = []
 
@@ -364,6 +366,15 @@ pub fn build_frozen_system_prompt(
     let memory_md = (memory.read_bot_memory(bot.profile_dir) or "").trim()
     if !memory_md.is_empty() {
         sections.push("## Curated Memory (MEMORY.md)\n{memory_md}")
+    }
+
+    if let some(rr) = room_role_override {
+        let trimmed_rr = rr.trim()
+        if !trimmed_rr.is_empty() {
+            sections.push(
+                "## Active Room Role\nYou are assigned the role `{trimmed_rr}` in this room. Operate according to this role and its active toolset.",
+            )
+        }
     }
 
     return sections.join("\n\n")
@@ -851,10 +862,51 @@ pub fn run_native_turn(
         }
     }
 
+    // Resolve room-scoped role & toolset override if this turn runs inside a room.
+    let mut turn_bot = bot
+    let mut room_role_override: str? = none
+    if let some(rid) = initial_thread.room_id {
+        if let some(member) = ctx.db.get_room_member(rid, bot.id)? {
+            let eff_role = member.role.trim().to_lower()
+            if types.BotRole.from_str(eff_role).is_some()
+                && !bot.is_coordinator
+                && eff_role != bot.role.trim().to_lower()
+                && eff_role != "coordinator" {
+                turn_bot = db.BotRecord {
+                    id: bot.id,
+                    name: bot.name,
+                    display_name: bot.display_name,
+                    role: eff_role,
+                    is_coordinator: bot.is_coordinator,
+                    profile_dir: bot.profile_dir,
+                    engine: bot.engine,
+                    provider_id: bot.provider_id,
+                    model: bot.model,
+                    fast_model: bot.fast_model,
+                    fallback_models_json: bot.fallback_models_json,
+                    acp_harness: bot.acp_harness,
+                    toolset: role_tool.default_toolset_for_role(eff_role),
+                    mcp_allowlist_json: bot.mcp_allowlist_json,
+                    workspace_path: bot.workspace_path,
+                    approval_policy: bot.approval_policy,
+                    learning_enabled: bot.learning_enabled,
+                    mcp_servers_json: bot.mcp_servers_json,
+                    created_at: bot.created_at,
+                    updated_at: bot.updated_at,
+                }
+                room_role_override = some(eff_role)
+            }
+        }
+    }
+
     let rules = approvals.load_policy_rules(ctx.home)?
-    let mcp_allowlist = parse_str_list_json(bot.mcp_allowlist_json)
+    let mcp_allowlist = parse_str_list_json(turn_bot.mcp_allowlist_json)
     let all_specs = toolsets.all_tool_specs(ctx.extra_tool_executor.is_some())
-    let base_allowed_specs = toolsets.filter_tools_for_bot(all_specs, bot.toolset, mcp_allowlist)
+    let base_allowed_specs = toolsets.filter_tools_for_bot(
+        all_specs,
+        turn_bot.toolset,
+        mcp_allowlist,
+    )
     let allowed_specs: List[tool.ToolSpec] = []
     let allowed_map = Map[str, tool.ToolSpec]()
     for s in base_allowed_specs {
@@ -915,7 +967,7 @@ pub fn run_native_turn(
     }
     fs.create_dir(workspace_dir)?
 
-    let system_frozen = build_frozen_system_prompt(ctx.home, bot, rules)
+    let system_frozen = build_frozen_system_prompt(ctx.home, turn_bot, rules, room_role_override)
 
     // 3. Static prefix hash stability check.
     let curr_prefix_hash = cache_policy.compute_static_prefix_hash(tool_defs, system_frozen)
@@ -936,7 +988,7 @@ pub fn run_native_turn(
 
     let effective_model = resolve_effective_model(
         ctx.config,
-        bot,
+        turn_bot,
         initial_thread,
         turn_model_override,
     )
@@ -1171,7 +1223,7 @@ pub fn run_native_turn(
             let spec = match allowed_map.get(tc.name) {
                 some(s) => s
                 none => {
-                    let msg = "Tool '{tc.name}' is not allowed in toolset '{bot.toolset}'"
+                    let msg = "Tool '{tc.name}' is not allowed in toolset '{turn_bot.toolset}'"
                     let _ = ctx.db.append_message(
                         db.MessageRecord {
                             thread_id: some(thread_id),

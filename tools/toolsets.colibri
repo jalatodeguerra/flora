@@ -6,6 +6,7 @@ import tools.connector_tools
 import tools.fs_tools
 import tools.http_tool
 import tools.memory_tools
+import tools.role_tool
 import tools.shell_tool
 import tools.tool
 
@@ -17,6 +18,7 @@ const READONLY_TOOLS = [
     "memory_read",
     "recall_history",
     "blackboard_read",
+    "set_role",
 ]
 
 const COLLABORATION_TOOLS = [
@@ -46,6 +48,7 @@ const CODING_TOOLS = [
     "skill_save",
     "draft_create",
     "request_handoff",
+    "set_role",
 ]
 
 const RESEARCH_TOOLS = [
@@ -65,6 +68,7 @@ const RESEARCH_TOOLS = [
     "skill_save",
     "draft_create",
     "request_handoff",
+    "set_role",
 ]
 
 const COORDINATOR_EXTRA_TOOLS = [
@@ -275,22 +279,33 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
         tool.ToolSpec {
             def: provider.ToolDef {
                 name: "manage_bot",
-                description: "Coordinator-only: create, list, inspect, update model, or delete specialist bots.",
+                description: "Coordinator-only: create, list, inspect, update role/model, or delete specialist bots.",
                 input_schema: tool.object_schema(
                     {
                         "action": tool.str_prop(
-                            "Action: create, list, get, set_model, delete",
+                            "Action: create, list, get, set_model, set_role, update, delete",
                         ),
-                        "bot_id": tool.str_prop("Bot ID (for get, set_model, delete)"),
+                        "bot_id": tool.str_prop(
+                            "Bot ID (for get, set_model, set_role, update, delete)",
+                        ),
                         "name": tool.str_prop("Bot slug name"),
                         "display_name": tool.str_prop("Human-readable display name"),
                         "role": tool.str_prop(
                             "Bot role: lead, implementer, reviewer, tester, researcher, observer",
                         ),
+                        "room_id": tool.str_prop(
+                            "Optional room ID or name (for set_role/update to apply a room-scoped role override)",
+                        ),
                         "model": tool.str_prop("Model reference or @alias"),
                         "provider_id": tool.str_prop("Provider ID"),
                         "toolset": tool.str_prop(
                             "Toolset: readonly, coding, research, ops",
+                        ),
+                        "sync_toolset": tool.bool_prop(
+                            "Sync toolset to role default on set_role/update (default true)",
+                        ),
+                        "sync_model": tool.bool_prop(
+                            "Also update bot model to config role_models[role] on set_role/update (default false)",
                         ),
                         "approval_policy": tool.str_prop(
                             "Approval policy: strict, balanced, auto",
@@ -476,6 +491,9 @@ pub fn all_tool_specs(include_orchestrator: bool = true) -> List[tool.ToolSpec] 
     for s in browser_tool.browser_tool_specs() {
         all.push(s)
     }
+    for s in role_tool.role_tool_specs() {
+        all.push(s)
+    }
     if include_orchestrator {
         for s in orchestrator_tool_specs() {
             all.push(s)
@@ -505,6 +523,7 @@ pub fn execute_builtin_tool(
         "memory_read" | "memory_update" | "recall_history" | "skill_save" | "draft_create" | "request_handoff" => {
             memory_tools.execute_memory_tool(name, args, ctx)
         }
-        _ => err("unknown built-in tool: {name}")
+        "set_role" => role_tool.execute_role_tool(name, args, ctx)
+        _          => err("unknown built-in tool: {name}")
     }
 }

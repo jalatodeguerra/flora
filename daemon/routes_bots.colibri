@@ -12,6 +12,7 @@ import core.types
 import daemon.context
 import providers.registry
 import storage.db
+import tools.role_tool
 
 fn is_valid_bot_slug(name: str) -> bool {
     if name.is_empty() || name == "bulk-model" || name == "." || name == ".." {
@@ -393,13 +394,47 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
 
     let role = match json_util.get_str(body, "role") {
         some(r) => {
-            let rt = r.trim()
+            let rt = r.trim().to_lower()
             if types.BotRole.from_str(rt).is_none() {
                 return err(httpd.fail(400, "invalid bot role '{rt}'"))
             }
             rt
         }
         none => existing.role
+    }
+    let role_changed = role != existing.role
+    if role_changed {
+        if !existing.is_coordinator && role == "coordinator" {
+            return err(
+                httpd.fail(
+                    400,
+                    "cannot promote non-coordinator bot '{existing.name}' to coordinator",
+                ),
+            )
+        }
+        if existing.is_coordinator && role != "coordinator" {
+            return err(
+                httpd.fail(
+                    400,
+                    "cannot change coordinator bot '{existing.name}' role away from coordinator",
+                ),
+            )
+        }
+        if json_util.get_bool(body, "sync_model") == some(true) && body.get("model").is_none() {
+            if let some(rm) = ctx.config.role_models.get(role) {
+                let trimmed_rm = rm.trim()
+                if !trimmed_rm.is_empty() {
+                    model = config.resolve_alias(ctx.config, trimmed_rm)
+                    model_changed = true
+                    if body.get("provider_id").is_none() {
+                        let (inferred_pid, _) = registry.parse_model_ref(model)
+                        if !inferred_pid.is_empty() {
+                            provider_id = inferred_pid
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let engine = match json_util.get_str(body, "engine") {
@@ -424,6 +459,10 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
         none => existing.approval_policy
     }
 
+    let sync_toolset = match json_util.get_bool(body, "sync_toolset") {
+        some(v) => v
+        none    => true
+    }
     let toolset = match json_util.get_str(body, "toolset") {
         some(ts) => {
             let tst = ts.trim()
@@ -432,7 +471,11 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
             }
             tst
         }
-        none => existing.toolset
+        none => if role_changed && body.get("toolset").is_none() && sync_toolset {
+            role_tool.default_toolset_for_role(role)
+        } else {
+            existing.toolset
+        }
     }
 
     let learning_enabled = match body.get("learning_enabled") {
@@ -492,6 +535,32 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
         none,
         json_util.stable_encode(bot_val),
     )
+    if role_changed {
+        let role_detail = json_util.obj()
+        role_detail.set_str("bot_id", updated.id)
+        role_detail.set_str("name", updated.name)
+        role_detail.set_str("prev_role", existing.role)
+        role_detail.set_str("role", updated.role)
+        role_detail.set_str("toolset", updated.toolset)
+        role_detail.set_str("model", updated.model)
+        role_detail.set_str("scope", "bot")
+        let role_detail_json = role_detail.to_stable_json()
+        ctx.db.insert_audit_log(
+            some(updated.id),
+            none,
+            none,
+            "bot_role_updated",
+            "api:patch_bot",
+            role_detail_json,
+        )?
+        let _ = ctx.bus.publish(
+            "bot_role_updated",
+            some(updated.id),
+            none,
+            none,
+            role_detail_json,
+        )
+    }
     let _ = model_changed
     return ok(ctx.json_ok(bot_val))
 }

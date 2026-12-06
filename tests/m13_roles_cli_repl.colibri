@@ -1,0 +1,557 @@
+/// Milestone 13 Wave 7B tests for Chat REPL `/role`, Room REPL `/role`,
+/// and CLI `flora bot set-role` / `flora room set-role` commands.
+import fs
+import httpd
+import json
+import os
+import path
+import str
+import core.config
+import core.json_util
+import cli.app
+import cli.client
+import cli.repl
+
+fn server_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn json_resp(status: int, val: json.Value) -> httpd.Response {
+    let r = httpd.text(status, json_util.stable_encode(val))
+    r.header("content-type", "application/json; charset=utf-8")
+    return r
+}
+
+fn parse_req_json(req: httpd.Request) -> json.Value {
+    let raw = req.text() or ""
+    if raw.trim().is_empty() {
+        return json.Value.map(Map[str, json.Value]())
+    }
+    return json.parse(raw) or json.Value.map(Map[str, json.Value]())
+}
+
+// ---- Test 1: Chat REPL /role ----
+
+fn run_chat_repl_role_client(
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    patch_payloads: List[json.Value],
+) {
+    defer srv.stop(0.0)
+
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    let state = repl.ReplState.new("alice", some("thr_1"), none)
+    let outs: List[str] = []
+    let emit = fn(s: str) { outs.push(s) }
+
+    // 1. /help includes /role
+    let help_res = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/help").expect("parse /help"),
+            emit,
+        )
+        .expect("run /help")
+    assert(
+        match help_res {
+            Continue => true
+            Exit     => false
+        },
+    )
+    assert(outs.last().expect("help out").contains("/role"))
+
+    // 2. /role (no args) displays current role, toolset, and model
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/role").expect("parse /role"),
+            emit,
+        )
+        .expect("run /role")
+    let show_out = outs.last().expect("show out")
+    assert(show_out.contains("Active bot 'alice' role: implementer"))
+    assert(show_out.contains("toolset: coding"))
+    assert(show_out.contains("model: deepseek/deepseek-chat"))
+
+    // 3. /role researcher (default sync_toolset=true, sync_model=false)
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/role researcher").expect("parse /role researcher"),
+            emit,
+        )
+        .expect("run /role researcher")
+    let res_out = outs.last().expect("researcher out")
+    assert(res_out.contains("Updated 'alice' role -> researcher"))
+    assert(res_out.contains("toolset: research"))
+    assert(res_out.contains("model: deepseek/deepseek-chat"))
+
+    // 4. /role reviewer --sync-model
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl
+                .parse_slash_command("/role reviewer --sync-model")
+                .expect("parse /role reviewer --sync-model"),
+            emit,
+        )
+        .expect("run /role reviewer --sync-model")
+    let rev_out = outs.last().expect("reviewer out")
+    assert(rev_out.contains("Updated 'alice' role -> reviewer"))
+    assert(rev_out.contains("toolset: readonly"))
+    assert(rev_out.contains("model: openrouter/claude-sonnet-4.6"))
+
+    // 5. Invalid role and coordinator rejection + bad usage
+    assert(
+        repl
+            .handle_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/role wizard").expect("invalid role"),
+                emit,
+            )
+            .is_err(),
+    )
+    assert(
+        repl
+            .handle_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/role coordinator").expect("coordinator role"),
+                emit,
+            )
+            .is_err(),
+    )
+    assert(
+        repl
+            .handle_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/role --sync-model").expect("missing role"),
+                emit,
+            )
+            .is_err(),
+    )
+
+    // Verify exact PATCH payloads sent
+    assert_eq(patch_payloads.len(), 2)
+    assert_eq(json_util.get_str(patch_payloads[0], "role"), some("researcher"))
+    assert_eq(json_util.get_bool(patch_payloads[0], "sync_toolset"), some(true))
+    assert_eq(json_util.get_bool(patch_payloads[0], "sync_model"), some(false))
+
+    assert_eq(json_util.get_str(patch_payloads[1], "role"), some("reviewer"))
+    assert_eq(json_util.get_bool(patch_payloads[1], "sync_toolset"), some(true))
+    assert_eq(json_util.get_bool(patch_payloads[1], "sync_model"), some(true))
+}
+
+test "M13 chat REPL /role shows current role, updates role with optional --sync-model, and validates inputs" {
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    let token = "m13-chat-repl-token"
+    let patch_payloads: List[json.Value] = []
+    let mut cur_role = "implementer"
+    let mut cur_toolset = "coding"
+    let mut cur_model = "deepseek/deepseek-chat"
+
+    let router = httpd.Router()
+    router.get(
+        "/v1/bots/:id",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            let b = json_util.obj()
+            b.set_str("id", "bot_alice")
+            b.set_str("name", "alice")
+            b.set_str("role", cur_role)
+            b.set_str("toolset", cur_toolset)
+            b.set_str("model", cur_model)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.patch(
+        "/v1/bots/:id",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            assert_eq(req.param("id"), some("alice"))
+            let body = parse_req_json(req)
+            patch_payloads.push(body)
+
+            let role = json_util.get_str(body, "role") or cur_role
+            let sync_ts = json_util.get_bool(body, "sync_toolset") or false
+            let sync_mod = json_util.get_bool(body, "sync_model") or false
+            cur_role = role
+            if sync_ts {
+                cur_toolset = match role {
+                    "researcher" => "research"
+                    "reviewer"   => "readonly"
+                    _            => "coding"
+                }
+            }
+            if sync_mod && role == "reviewer" {
+                cur_model = "openrouter/claude-sonnet-4.6"
+            }
+
+            let b = json_util.obj()
+            b.set_str("id", "bot_alice")
+            b.set_str("name", "alice")
+            b.set_str("role", cur_role)
+            b.set_str("toolset", cur_toolset)
+            b.set_str("model", cur_model)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen chat repl mock")
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_chat_repl_role_client("http://{srv.addr()}", token, srv, patch_payloads))
+    srv.serve(router.handler()).expect("serve chat repl mock")
+    group.cancel()
+}
+
+// ---- Test 2: Room REPL /role ----
+
+fn run_room_repl_role_client(
+    base: str,
+    token: str,
+    srv: httpd.Server,
+    member_calls: List[json.Value],
+) {
+    defer srv.stop(0.0)
+
+    let c = client.FloraClient.new(base, token, "local", 5.0)
+    let state = repl.RoomReplState.new("room_be", "payments/#backend", some("grp_pay"), false)
+    let outs: List[str] = []
+    let emit = fn(s: str) { outs.push(s) }
+
+    // 1. /help includes /role
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/help").expect("help"),
+            emit,
+        )
+        .expect("run /help")
+    assert(outs.last().expect("room help").contains("/role <bot> <new_role>"))
+
+    // 2. /role alice researcher assigns room-scoped researcher role
+    let res = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/role alice researcher").expect("parse /role"),
+            emit,
+        )
+        .expect("run /role alice researcher")
+    assert(
+        match res {
+            Continue => true
+            Exit     => false
+        },
+    )
+    assert_eq(
+        outs.last().expect("room role out"),
+        "Updated 'alice' role in room 'payments/#backend' -> researcher",
+    )
+
+    // 3. Usage error on missing or extra args
+    let err_missing = repl.handle_room_slash_command(
+        c,
+        state,
+        repl.parse_slash_command("/role alice").expect("missing role"),
+        emit,
+    )
+    assert(err_missing.is_err())
+    match err_missing {
+        err(e) => assert(e.message().contains("usage: /role <bot> <role>"))
+        ok(_)  => panic("expected usage error")
+    }
+
+    let err_none = repl.handle_room_slash_command(
+        c,
+        state,
+        repl.parse_slash_command("/role").expect("no args"),
+        emit,
+    )
+    assert(err_none.is_err())
+
+    // 4. Invalid role rejection
+    assert(
+        repl
+            .handle_room_slash_command(
+                c,
+                state,
+                repl.parse_slash_command("/role alice bogus").expect("bad role"),
+                emit,
+            )
+            .is_err(),
+    )
+
+    assert_eq(member_calls.len(), 1)
+    assert_eq(json_util.get_str(member_calls[0], "bot"), some("alice"))
+    assert_eq(json_util.get_str(member_calls[0], "role"), some("researcher"))
+}
+
+test "M13 room REPL /role <bot> <role> assigns room-scoped role and validates args" {
+    let prev_nc = os.env("NO_COLOR") or ""
+    defer os.set_env("NO_COLOR", prev_nc)
+    os.set_env("NO_COLOR", "1")
+
+    let token = "m13-room-repl-token"
+    let member_calls: List[json.Value] = []
+
+    let router = httpd.Router()
+    router.post(
+        "/v1/rooms/:id/members",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            assert_eq(req.param("id"), some("room_be"))
+            let body = parse_req_json(req)
+            member_calls.push(body)
+
+            let mb = json_util.obj()
+            mb.set_str("room_id", "room_be")
+            mb.set_str("bot_id", "bot_alice")
+            mb.set_str("bot_name", json_util.get_str(body, "bot") or "alice")
+            mb.set_str("role", json_util.get_str(body, "role") or "member")
+            let out = json_util.obj()
+            out.set_val("member", mb.build())
+            return ok(json_resp(201, out.build()))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen room repl mock")
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_room_repl_role_client("http://{srv.addr()}", token, srv, member_calls))
+    srv.serve(router.handler()).expect("serve room repl mock")
+    group.cancel()
+}
+
+// ---- Test 3: CLI bot set-role, room set-role, and bot/room --help ----
+
+fn run_cli_role_commands_client(
+    tmp: str,
+    srv: httpd.Server,
+    bot_patches: List[json.Value],
+    room_member_posts: List[json.Value],
+) {
+    defer srv.stop(0.0)
+
+    // 1. flora bot --help & flora room --help
+    let bot_help_out: List[str] = []
+    app.run_with_output(["bot", "--help"], fn(s) { bot_help_out.push(s) }).expect("bot --help")
+    let bot_help_txt = bot_help_out.join("\n")
+    assert(bot_help_txt.contains("flora bot set-role"))
+    assert(bot_help_txt.contains("--sync-model"))
+    assert(bot_help_txt.contains("--keep-toolset"))
+
+    let room_help_out: List[str] = []
+    app.run_with_output(["room", "--help"], fn(s) { room_help_out.push(s) }).expect("room --help")
+    let room_help_txt = room_help_out.join("\n")
+    assert(room_help_txt.contains("flora room set-role"))
+
+    // 2. flora bot set-role alice researcher --sync-model
+    let out1: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-role", "alice", "researcher", "--sync-model", "--home", tmp],
+            fn(s) { out1.push(s) },
+        )
+        .expect("bot set-role researcher --sync-model")
+    let txt1 = out1.join("\n")
+    assert(txt1.contains("Updated bot 'alice' role -> researcher"))
+    assert(txt1.contains("toolset: research"))
+    assert(txt1.contains("model: deepseek/deepseek-reasoner"))
+
+    // 3. flora bot set-role alice reviewer --keep-toolset
+    let out2: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-role", "alice", "reviewer", "--keep-toolset", "--home", tmp],
+            fn(s) { out2.push(s) },
+        )
+        .expect("bot set-role reviewer --keep-toolset")
+    let txt2 = out2.join("\n")
+    assert(txt2.contains("Updated bot 'alice' role -> reviewer"))
+    assert(txt2.contains("toolset: research"))
+
+    // 4. flora bot set-role alice implementer --toolset ops
+    let out3: List[str] = []
+    app
+        .run_with_output(
+            ["bot", "set-role", "alice", "implementer", "--toolset", "ops", "--home", tmp],
+            fn(s) { out3.push(s) },
+        )
+        .expect("bot set-role implementer --toolset ops")
+    assert(out3.join("\n").contains("toolset: ops"))
+
+    // 5. flora room set-role payments/#backend alice researcher
+    let out4: List[str] = []
+    app
+        .run_with_output(
+            ["room", "set-role", "payments/#backend", "alice", "researcher", "--home", tmp],
+            fn(s) { out4.push(s) },
+        )
+        .expect("room set-role")
+    assert(
+        out4.join("\n").contains("Updated 'alice' role in room 'payments/#backend' -> researcher"),
+    )
+
+    // 6. Invalid role rejections
+    assert(
+        app
+            .run_with_output(["bot", "set-role", "alice", "coordinator", "--home", tmp], fn(_s) {})
+            .is_err(),
+    )
+    assert(
+        app
+            .run_with_output(["bot", "set-role", "alice", "invalid", "--home", tmp], fn(_s) {})
+            .is_err(),
+    )
+    assert(
+        app
+            .run_with_output(
+                ["room", "set-role", "payments/#backend", "alice", "invalid", "--home", tmp],
+                fn(_s) {},
+            )
+            .is_err(),
+    )
+
+    // Verify captured HTTP payloads
+    assert_eq(bot_patches.len(), 3)
+    assert_eq(json_util.get_str(bot_patches[0], "role"), some("researcher"))
+    assert_eq(json_util.get_bool(bot_patches[0], "sync_model"), some(true))
+    assert_eq(json_util.get_bool(bot_patches[0], "sync_toolset"), some(true))
+    assert(bot_patches[0].get("toolset").is_none())
+
+    assert_eq(json_util.get_str(bot_patches[1], "role"), some("reviewer"))
+    assert_eq(json_util.get_bool(bot_patches[1], "sync_model"), some(false))
+    assert_eq(json_util.get_bool(bot_patches[1], "sync_toolset"), some(false))
+
+    assert_eq(json_util.get_str(bot_patches[2], "role"), some("implementer"))
+    assert_eq(json_util.get_str(bot_patches[2], "toolset"), some("ops"))
+    assert_eq(json_util.get_bool(bot_patches[2], "sync_toolset"), some(true))
+
+    assert_eq(room_member_posts.len(), 1)
+    assert_eq(json_util.get_str(room_member_posts[0], "bot"), some("alice"))
+    assert_eq(json_util.get_str(room_member_posts[0], "role"), some("researcher"))
+}
+
+test "M13 cli.app: bot set-role, room set-role, and bot/room --help work against daemon API" {
+    let tmp = fs.make_temp_dir("flora_m13_cli_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+
+    let prev_nc = os.env("NO_COLOR") or ""
+    let prev_tok = os.env("FLORA_API_TOKEN") or ""
+    defer {
+        os.set_env("NO_COLOR", prev_nc)
+        os.set_env("FLORA_API_TOKEN", prev_tok)
+    }
+    os.set_env("NO_COLOR", "1")
+    os.set_env("FLORA_API_TOKEN", "")
+
+    let token = "m13-cli-token"
+    fs.write(path.join(tmp, "daemon.token"), token).expect("write token")
+
+    let bot_patches: List[json.Value] = []
+    let room_member_posts: List[json.Value] = []
+    let mut cur_toolset = "coding"
+    let mut cur_model = "deepseek/deepseek-chat"
+
+    let router = httpd.Router()
+    router.patch(
+        "/v1/bots/:id",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            assert_eq(req.param("id"), some("alice"))
+            let body = parse_req_json(req)
+            bot_patches.push(body)
+
+            let role = json_util.get_str(body, "role") or "implementer"
+            let sync_ts = json_util.get_bool(body, "sync_toolset") or false
+            let sync_mod = json_util.get_bool(body, "sync_model") or false
+            if let some(explicit_ts) = json_util.get_str(body, "toolset") {
+                cur_toolset = explicit_ts
+            } else if sync_ts {
+                cur_toolset = match role {
+                    "researcher" => "research"
+                    "reviewer"   => "readonly"
+                    _            => "coding"
+                }
+            }
+            if sync_mod && role == "researcher" {
+                cur_model = "deepseek/deepseek-reasoner"
+            }
+
+            let b = json_util.obj()
+            b.set_str("id", "bot_alice")
+            b.set_str("name", "alice")
+            b.set_str("role", role)
+            b.set_str("toolset", cur_toolset)
+            b.set_str("model", cur_model)
+            return ok(json_resp(200, b.build()))
+        },
+    )
+    router.get(
+        "/v1/rooms",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            let out = json_util.obj()
+            out.set_list(
+                "rooms",
+                [
+                    json
+                        .parse(
+                            r#"{"id":"room_be","group_id":"grp_pay","group_name":"payments","name":"backend"}"#,
+                        )
+                        .expect("room json"),
+                ],
+            )
+            return ok(json_resp(200, out.build()))
+        },
+    )
+    router.post(
+        "/v1/rooms/:id/members",
+        fn(req) {
+            assert_eq(req.header("authorization"), some("Bearer {token}"))
+            assert_eq(req.param("id"), some("room_be"))
+            let body = parse_req_json(req)
+            room_member_posts.push(body)
+
+            let mb = json_util.obj()
+            mb.set_str("room_id", "room_be")
+            mb.set_str("bot_id", "bot_alice")
+            mb.set_str("bot_name", json_util.get_str(body, "bot") or "alice")
+            mb.set_str("role", json_util.get_str(body, "role") or "member")
+            let out = json_util.obj()
+            out.set_val("member", mb.build())
+            return ok(json_resp(201, out.build()))
+        },
+    )
+
+    let srv = httpd.listen("127.0.0.1:0").expect("listen cli mock")
+    let (_, port_str) = srv.addr().rsplit_once(":").expect("addr port")
+    let port = str.parse_int(port_str).expect("parse port")
+
+    let mut cfg = config.FloraConfig.default()
+    cfg.daemon_host = "127.0.0.1"
+    cfg.daemon_port = port
+    config.save_config(tmp, cfg).expect("save config")
+
+    let group = CoGroup()
+    group.go(server_guard(srv, 15.0))
+    group.go(run_cli_role_commands_client(tmp, srv, bot_patches, room_member_posts))
+    srv.serve(router.handler()).expect("serve cli mock")
+    group.cancel()
+}

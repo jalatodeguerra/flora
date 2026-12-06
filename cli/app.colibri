@@ -46,6 +46,8 @@ fn known_bool_flags() -> Set[str] {
         "allow-http",
         "json",
         "ping-peers",
+        "sync-model",
+        "keep-toolset",
     ] {
         s.add(k)
     }
@@ -277,6 +279,7 @@ Bots & Conversations:
   bot list                                             List configured bots
   bot set-model <bot> <model>                          Set model for one bot
   bot set-model [--role R | --bots a,b | --room R | --all] <model> Bulk-update bot models
+  bot set-role <bot> <role> [--toolset T] [--sync-model] [--keep-toolset]
   bot skills <bot>                                     List bot skills
   bot delete <bot>                                     Delete a bot
   chat [bot] [--thread T] [--model M]                  Interactive streaming REPL (default: chief)
@@ -292,6 +295,7 @@ Groups, Rooms, Tasks & Blackboard:
   room list [group]                                    List rooms (optionally by group)
   room create <group> <name> [--lead B] [--purpose P] [--max-hops N] [--budget-usd U]
   room add-member <room-ref> <bot> [--role R]          Add a bot member to a room
+  room set-role <room-ref> <bot> <role>                Update a bot's role in a room
   room pause <room-ref> | resume <room-ref>            Pause or resume a room
   room send <room-ref> <message...>                    Post a message to a room
   room join <room-ref>                                 Join a live multi-bot room REPL
@@ -350,6 +354,42 @@ Global Options:
   --no-auto-daemon   Do not auto-start local florad when unreachable (or FLORA_NO_AUTO_DAEMON=1)
   --version, -V      Show version information
   --help, -h         Show this help message"""
+}
+
+fn bot_help_text() -> str {
+    return """Usage:
+  flora bot create <name> [--model M] [--fast-model F] [--role R] [--toolset T]
+                    [--engine native|acp] [--harness H] [--workspace W] [--policy strict|balanced|auto] [--home <dir>]
+  flora bot list [--home <dir>]
+  flora bot set-model <bot> <model> [--home <dir>]
+  flora bot set-model [--role R | --bots a,b | --room R | --all] <model> [--home <dir>]
+  flora bot set-role <bot> <role> [--toolset <ts>] [--sync-model] [--keep-toolset] [--home <dir>]
+  flora bot skills <bot> [--home <dir>]
+  flora bot delete <bot> [--home <dir>]
+
+Options:
+  --role <role>      Bot role (lead, implementer, reviewer, tester, researcher, observer)
+  --toolset <ts>     Override toolset (readonly, coding, research, ops, coordinator)
+  --sync-model       Also update bot model to match role default
+  --keep-toolset     Keep current toolset instead of syncing to role default
+  --home <dir>       Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
+}
+
+fn room_help_text() -> str {
+    return """Usage:
+  flora room list [group] [--home <dir>]
+  flora room create <group> <name> [--lead B] [--purpose P] [--max-hops N] [--budget-usd U] [--home <dir>]
+  flora room add-member <room-ref> <bot> [--role R] [--home <dir>]
+  flora room remove-member <room-ref> <bot> [--home <dir>]
+  flora room set-role <group/room> <bot> <role> [--home <dir>]
+  flora room pause <room-ref> [--home <dir>]
+  flora room resume <room-ref> [--home <dir>]
+  flora room send <room-ref> <message...> [--home <dir>]
+  flora room join <room-ref> [--no-auto-daemon] [--home <dir>]
+
+Options:
+  --role <role>      Member role (lead, implementer, reviewer, tester, researcher, observer, member)
+  --home <dir>       Override Flora home directory (default: FLORA_HOME or ~/.flora)"""
 }
 
 fn daemon_help_text() -> str {
@@ -673,13 +713,45 @@ fn cmd_models(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
-fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
-    if parsed.positionals.len() < 2 {
+fn validate_cli_bot_role(raw_role: str) -> Result[str] {
+    let role = raw_role.trim().to_lower()
+    if role == "coordinator" {
         return err(
             error(
-                "usage: flora bot <create | list | set-model | skills | delete>",
+                "cannot assign 'coordinator' role via set-role (allowed: lead, implementer, reviewer, tester, researcher, observer)",
             ),
         )
+    }
+    return match role {
+        "lead" | "implementer" | "reviewer" | "tester" | "researcher" | "observer" => ok(role)
+        _ => err(
+            error(
+                "invalid bot role '{role}' (allowed: lead, implementer, reviewer, tester, researcher, observer)",
+            ),
+        )
+    }
+}
+
+fn validate_cli_room_role(raw_role: str) -> Result[str] {
+    let role = raw_role.trim().to_lower()
+    return match role {
+        "lead" | "implementer" | "reviewer" | "tester" | "researcher" | "observer" | "member" => ok(
+            role,
+        )
+        _ => err(
+            error(
+                "invalid room role '{role}' (allowed: lead, implementer, reviewer, tester, researcher, observer, member)",
+            ),
+        )
+    }
+}
+
+fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(bot_help_text())
+        return ok(())
     }
     let sub = parsed.positionals[1]
     let home = resolve_home(parsed)
@@ -798,6 +870,47 @@ fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             emit(format.green("Updated bot '{name}' model -> {resolved}"))
             return ok(())
         }
+        "set-role" => {
+            validate_options(parsed, ["sync-model", "keep-toolset"], ["toolset"])?
+            if parsed.positionals.len() != 4 {
+                return err(
+                    error(
+                        "usage: flora bot set-role <bot> <role> [--toolset <ts>] [--sync-model] [--keep-toolset]",
+                    ),
+                )
+            }
+            let bot_ref = parsed.positionals[2].trim()
+            if bot_ref.is_empty() {
+                return err(error("bot identifier must not be empty"))
+            }
+            let role = validate_cli_bot_role(parsed.positionals[3])?
+            let toolset_opt: str? = match parsed.get_opt("toolset") {
+                some(ts) => {
+                    let tst = ts.trim()
+                    if tst.is_empty() {
+                        return err(error("--toolset must not be empty"))
+                    }
+                    some(tst)
+                }
+                none => none
+            }
+            let sync_model = parsed.has_flag("sync-model")
+            let keep_toolset = parsed.has_flag("keep-toolset")
+
+            let c = client.FloraClient.from_home(home)?
+            let updated = c.set_bot_role(bot_ref, role, toolset_opt, sync_model, !keep_toolset)?
+            let bot_obj = updated.get("bot") or updated
+            let name = json_util.get_str(bot_obj, "name") or bot_ref
+            let resolved_role = json_util.get_str(bot_obj, "role") or role
+            let resolved_toolset = json_util.get_str(bot_obj, "toolset") or (toolset_opt or "")
+            let resolved_model = json_util.get_str(bot_obj, "model") or ""
+            emit(
+                format.green(
+                    "Updated bot '{name}' role -> {resolved_role} (toolset: {resolved_toolset}, model: {resolved_model})",
+                ),
+            )
+            return ok(())
+        }
         "skills" => {
             validate_options(parsed, [], [])?
             if parsed.positionals.len() != 3 {
@@ -835,7 +948,9 @@ fn cmd_bot(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             return ok(())
         }
         _ => return err(
-            error("unknown bot subcommand '{sub}' (expected create|list|set-model|skills|delete)"),
+            error(
+                "unknown bot subcommand '{sub}' (expected create|list|set-model|set-role|skills|delete)",
+            ),
         )
     }
 }
@@ -1511,12 +1626,11 @@ fn cmd_standup(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
 }
 
 fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
-    if parsed.positionals.len() < 2 {
-        return err(
-            error(
-                "usage: flora room <list | create | add-member | pause | resume | send | join>",
-            ),
-        )
+    if parsed.positionals.len() == 1
+        || (parsed.positionals.len() == 2 && parsed.positionals[1] == "help")
+        || parsed.has_help() {
+        emit(room_help_text())
+        return ok(())
     }
     let sub = parsed.positionals[1]
     let home = resolve_home(parsed)
@@ -1616,6 +1730,30 @@ fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             emit(format.yellow("Removed '{bot}' from room '{room_ref}'."))
             return ok(())
         }
+        "set-role" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 5 {
+                return err(error("usage: flora room set-role <group/room> <bot> <role>"))
+            }
+            let room_ref = parsed.positionals[2].trim()
+            let raw_bot = parsed.positionals[3].trim()
+            let bot_ref = if raw_bot.starts_with("@") {
+                raw_bot[1..raw_bot.len()].trim()
+            } else {
+                raw_bot
+            }
+            if room_ref.is_empty() || bot_ref.is_empty() {
+                return err(error("usage: flora room set-role <group/room> <bot> <role>"))
+            }
+            let role = validate_cli_room_role(parsed.positionals[4])?
+            let c = client.FloraClient.from_home(home)?
+            let room_id = c.resolve_room_ref(room_ref)?
+            let res = c.set_room_member_role(room_id, bot_ref, role)?
+            let m = res.get("member") or res
+            let resolved_role = json_util.get_str(m, "role") or role
+            emit(format.green("Updated '{bot_ref}' role in room '{room_ref}' -> {resolved_role}"))
+            return ok(())
+        }
         "pause" => {
             validate_options(parsed, [], [])?
             if parsed.positionals.len() != 3 {
@@ -1677,7 +1815,7 @@ fn cmd_room(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
         }
         _ => return err(
             error(
-                "unknown room subcommand '{sub}' (expected list|create|add-member|pause|resume|send|join)",
+                "unknown room subcommand '{sub}' (expected list|create|add-member|remove-member|set-role|pause|resume|send|join)",
             ),
         )
     }
@@ -2840,7 +2978,9 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         && cmd != "egress"
         && cmd != "peer"
         && cmd != "connector"
-        && cmd != "doctor" {
+        && cmd != "doctor"
+        && cmd != "bot"
+        && cmd != "room" {
         emit(top_help_text())
         return ok(())
     }

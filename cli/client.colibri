@@ -499,6 +499,23 @@ impl FloraClient {
         return self.patch_json("/v1/bots/{url.encode(id_or_name)}", b.build())
     }
 
+    /// `PATCH /v1/bots/:id` setting `role` and optional `toolset` / sync flags.
+    pub fn set_bot_role(
+        self,
+        bot_id_or_name: str,
+        role: str,
+        toolset: str? = none,
+        sync_model: bool = false,
+        sync_toolset: bool = true,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("role", role.trim().to_lower())
+        b.set_bool("sync_toolset", sync_toolset)
+        b.set_bool("sync_model", sync_model)
+        set_trimmed_opt(b, "toolset", toolset)
+        return self.patch_json("/v1/bots/{url.encode(bot_id_or_name.trim())}", b.build())
+    }
+
     /// `POST /v1/bots/bulk-model`
     pub fn bulk_set_model(
         self,
@@ -1002,6 +1019,16 @@ impl FloraClient {
         b.set_str("bot", bot.trim())
         set_trimmed_opt(b, "role", role)
         return self.post_json("/v1/rooms/{url.encode(room_id)}/members", some(b.build()))
+    }
+
+    /// `POST /v1/rooms/:id/members` updating or assigning `bot_id_or_name`'s room-scoped `role`.
+    pub fn set_room_member_role(
+        self,
+        room_id: str,
+        bot_id_or_name: str,
+        role: str,
+    ) -> Result[json.Value] {
+        return self.add_room_member(room_id.trim(), bot_id_or_name, some(role.trim().to_lower()))
     }
 
     /// `DELETE /v1/rooms/:id/members/:bot_id`

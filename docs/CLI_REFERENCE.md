@@ -13,7 +13,7 @@ All subcommands accept `--home` and `--no-auto-daemon` (or `--help` / `-h`):
 | `--home <dir>` | Override Flora home directory (default: `FLORA_HOME` or `~/.flora`). |
 | `--no-auto-daemon` | Do not auto-start local `florad` when unreachable (same as `FLORA_NO_AUTO_DAEMON=1`). |
 | `--version`, `-V` | Print Flora CLI version and exit. |
-| `--help`, `-h` | Show top-level help (or subcommand help for `daemon`, `egress`, `connector`, `peer`). |
+| `--help`, `-h` | Show top-level help (or subcommand help for `bot`, `room`, `daemon`, `egress`, `connector`, `peer`, `doctor`). |
 
 ---
 
@@ -91,6 +91,7 @@ Create, inspect, configure, and delete specialist or coordinator bots.
 | `flora bot list` | `[--home <dir>]` | List configured bots with role, engine, model, approval policy, and ID. |
 | `flora bot set-model <bot> <model>` | `[--home <dir>]` | Update the model (or `@alias`) for a single bot. |
 | `flora bot set-model <model>` | `[--role <R> \| --bots <a,b> \| --room <R> \| --all] [--home <dir>]` | Bulk-update models across bots matching a role, explicit list, room, or all bots. |
+| `flora bot set-role <bot> <role>` | `[--toolset <ts>] [--sync-model] [--keep-toolset] [--home <dir>]` | Update a bot's role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`), syncing its toolset by default unless `--keep-toolset` or `--toolset` is given, and optionally syncing its model (`--sync-model`). |
 | `flora bot skills <bot>` | `[--home <dir>]` | List `SKILL.md` skills installed under `<bot>`'s profile directory. |
 | `flora bot delete <bot>` | `[--home <dir>]` | Delete a bot (`DELETE /v1/bots/:id`). |
 
@@ -129,6 +130,7 @@ Manage multi-bot rooms and join live streaming room discussions (`<room-ref>` ac
 | `flora room create <group> <name>` | `[--lead <B>] [--purpose <P>] [--max-hops <N>] [--budget-usd <U>] [--home <dir>]` | Create a room inside `<group>`. |
 | `flora room add-member <room-ref> <bot>` | `[--role <R>] [--home <dir>]` | Add `<bot>` to `<room-ref>` with an optional role (`coordinator`, `lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`). |
 | `flora room remove-member <room-ref> <bot>` | `[--home <dir>]` | Remove `<bot>` from `<room-ref>`. |
+| `flora room set-role <group/room> <bot> <role>` | `[--home <dir>]` | Update `<bot>`'s room-scoped role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`, `member`) via `POST /v1/rooms/:id/members`. |
 | `flora room pause <room-ref>` | `[--home <dir>]` | Pause automatic bot wakeups in `<room-ref>`. |
 | `flora room resume <room-ref>` | `[--home <dir>]` | Resume automatic bot wakeups in `<room-ref>`. |
 | `flora room send <room-ref> <message...>` | `[--home <dir>]` | Post a message to `<room-ref>` (supports `@bot` / `@all` mentions). |
@@ -299,6 +301,7 @@ Manage hybrid local + cloud `florad` federation peers (`<home>/peers.toml`).
 | `/threads` | List threads for the active bot (`*` marks the active thread). |
 | `/model [provider/id\|@alias\|default\|clear\|none]` | Show current model/override or update/clear the thread model override. |
 | `/bot <name>` | Switch the active chat target to `<name>`. |
+| `/role [new_role] [--sync-model]` | Show the active bot's role, toolset, and model, or update its role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`) and optionally sync its model (`--sync-model`). |
 | `/skills` | List `SKILL.md` skills installed for the active bot. |
 | `/recall <query>` | Search cross-session history via SQLite FTS5 / `MemoryProvider`. |
 | `/usage` | Show token and prompt-cache hit telemetry for the active bot. |
@@ -315,6 +318,7 @@ Manage hybrid local + cloud `florad` federation peers (`<home>/peers.toml`).
 | `/pause` | Pause automatic bot wakeups in this room. |
 | `/resume` | Resume automatic bot wakeups in this room. |
 | `/members` | List room members and their roles. |
+| `/role <bot> <new_role>` | Update `<bot>`'s room-scoped role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`, `member`). |
 | `/history [N]` | Show the most recent `N` messages in the room (default: `20`). |
 | `/tasks` | List tasks for this room's group. |
 | `/blackboard` | List blackboard documents for this room's group. |

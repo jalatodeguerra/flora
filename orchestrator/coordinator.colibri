@@ -7,11 +7,13 @@ import core.events
 import core.json_util
 import core.memory
 import core.redaction
+import core.types
 import orchestrator.blackboard
 import orchestrator.federation
 import orchestrator.rooms
 import orchestrator.tasks
 import storage.db
+import tools.role_tool
 import tools.tool
 
 fn gen_fed_id(prefix: str) -> str {
@@ -32,14 +34,7 @@ fn infer_provider_id(model_ref: str) -> str {
     return "opencode-go"
 }
 
-fn default_toolset_for_role(role: str) -> str {
-    return match role.trim().to_lower() {
-        "researcher"  => "research"
-        "observer"    => "readonly"
-        "coordinator" => "coordinator"
-        _             => "coding"
-    }
-}
+fn default_toolset_for_role(role: str) -> str => role_tool.default_toolset_for_role(role)
 
 fn bot_to_json(b: db.BotRecord) -> json.Value {
     let o = json_util.obj()
@@ -567,6 +562,175 @@ impl Orchestrator {
                 let pid_opt = json_util.get_str(args, "provider_id")
                 let _ = self.db.update_bot_model(b.id, resolved_model, pid_opt)?
                 let updated = self.db.get_bot_by_id(b.id)?.expect("bot exists")
+                ok(tool.ok_out(json_util.stable_encode(bot_to_json(updated))))
+            }
+            "set_role" | "update" => {
+                let key = match json_util.get_str(args, "bot_id")
+                    or json_util.get_str(args, "name") {
+                    some(k) => k
+                    none => return ok(
+                        tool.err_out("manage_bot {action} requires 'bot_id' or 'name'"),
+                    )
+                }
+                let b = match self.resolve_bot(key) {
+                    ok(bot) => bot
+                    err(e)  => return ok(tool.err_out(e.message()))
+                }
+
+                let role = match json_util.get_str(args, "role") {
+                    some(r) => {
+                        let rt = r.trim().to_lower()
+                        if types.BotRole.from_str(rt).is_none() {
+                            return ok(tool.err_out("invalid role '{rt}'"))
+                        }
+                        rt
+                    }
+                    none => if action == "set_role" {
+                        return ok(tool.err_out("manage_bot set_role requires 'role'"))
+                    } else {
+                        b.role.trim().to_lower()
+                    }
+                }
+
+                // Security: forbid promoting a non-coordinator bot to coordinator or demoting a coordinator.
+                if !b.is_coordinator && role == "coordinator" {
+                    return ok(
+                        tool.err_out(
+                            "cannot promote non-coordinator bot '{b.name}' to coordinator",
+                        ),
+                    )
+                }
+                if b.is_coordinator && role != "coordinator" {
+                    return ok(tool.err_out("cannot demote coordinator bot '{b.name}'"))
+                }
+
+                let thread_opt: str? = if ctx.thread_id.trim().is_empty() {
+                    none
+                } else {
+                    some(ctx.thread_id)
+                }
+
+                let room_ref_opt: str? = match json_util.get_str(args, "room_id") {
+                    some(s) => {
+                        let t = s.trim()
+                        if t.is_empty() { none } else { some(t) }
+                    }
+                    none => none
+                }
+
+                if let some(rref) = room_ref_opt {
+                    let rm = match self.resolve_room(rref, none) {
+                        ok(r)  => r
+                        err(e) => return ok(tool.err_out(e.message()))
+                    }
+                    let _ = self.db.add_room_member(rm.id, b.id, role)?
+                    let eff_toolset = default_toolset_for_role(role)
+
+                    let detail = json_util.obj()
+                    detail.set_str("bot_id", b.id)
+                    detail.set_str("name", b.name)
+                    detail.set_str("room_id", rm.id)
+                    detail.set_str("role", role)
+                    detail.set_str("scope", "room")
+                    detail.set_str("effective_toolset", eff_toolset)
+                    let detail_json = detail.to_stable_json()
+
+                    self.db.insert_audit_log(
+                        some(b.id),
+                        thread_opt,
+                        some(rm.id),
+                        "bot_role_updated",
+                        "bot:{ctx.bot_name}",
+                        detail_json,
+                    )?
+                    let _ = self.bus.publish(
+                        "bot_role_updated",
+                        some(b.id),
+                        thread_opt,
+                        some(rm.id),
+                        detail_json,
+                    )
+
+                    let out = json_util.obj()
+                    out.set_str("bot_id", b.id)
+                    out.set_str("name", b.name)
+                    out.set_str("room_id", rm.id)
+                    out.set_str("role", role)
+                    out.set_str("scope", "room")
+                    out.set_str("effective_toolset", eff_toolset)
+                    return ok(tool.ok_out(out.to_stable_json()))
+                }
+
+                let sync_toolset = match json_util.get_bool(args, "sync_toolset") {
+                    some(v) => v
+                    none    => true
+                }
+                let explicit_ts: str? = match json_util.get_str(args, "toolset") {
+                    some(ts) => {
+                        let tst = ts.trim()
+                        if tst.is_empty() { none } else { some(tst) }
+                    }
+                    none => none
+                }
+                let new_toolset_opt: str? = match explicit_ts {
+                    some(ts) => some(ts)
+                    none => if sync_toolset {
+                        some(default_toolset_for_role(role))
+                    } else {
+                        none
+                    }
+                }
+                let _ = self.db.update_bot_role(b.id, role, new_toolset_opt)?
+
+                let sync_model = json_util.get_bool(args, "sync_model") or false
+                if let some(raw_m) = json_util.get_str(args, "model") {
+                    let mt = raw_m.trim()
+                    if !mt.is_empty() {
+                        let resolved = config.resolve_alias(self.config, mt)
+                        let pid = json_util.get_str(args, "provider_id")
+                            or infer_provider_id(resolved)
+                        let _ = self.db.update_bot_model(b.id, resolved, some(pid))?
+                    }
+                } else if sync_model {
+                    if let some(rm) = self.config.role_models.get(role) {
+                        let trimmed_rm = rm.trim()
+                        if !trimmed_rm.is_empty() {
+                            let resolved = config.resolve_alias(self.config, trimmed_rm)
+                            let _ = self.db.update_bot_model(
+                                b.id,
+                                resolved,
+                                some(infer_provider_id(resolved)),
+                            )?
+                        }
+                    }
+                }
+
+                let updated = self.db.get_bot_by_id(b.id)?.expect("bot exists")
+                let detail = json_util.obj()
+                detail.set_str("bot_id", updated.id)
+                detail.set_str("name", updated.name)
+                detail.set_str("role", updated.role)
+                detail.set_str("toolset", updated.toolset)
+                detail.set_str("model", updated.model)
+                detail.set_str("scope", "bot")
+                let detail_json = detail.to_stable_json()
+
+                self.db.insert_audit_log(
+                    some(updated.id),
+                    thread_opt,
+                    ctx.room_id,
+                    "bot_role_updated",
+                    "bot:{ctx.bot_name}",
+                    detail_json,
+                )?
+                let _ = self.bus.publish(
+                    "bot_role_updated",
+                    some(updated.id),
+                    thread_opt,
+                    ctx.room_id,
+                    detail_json,
+                )
+
                 ok(tool.ok_out(json_util.stable_encode(bot_to_json(updated))))
             }
             "delete" => {

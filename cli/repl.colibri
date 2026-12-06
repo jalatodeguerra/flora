@@ -85,12 +85,46 @@ pub fn slash_help_text() -> str {
   /threads                   List threads for the active bot
   /model [provider/id|@alias] Show active model or update thread model override
   /bot <name>                Switch to another bot
+  /role [new_role] [--sync-model] Show or update the active bot's role
   /skills                    List skills installed for the active bot
   /recall <query>            Search cross-session history (FTS5)
   /usage                     Show token and prompt-cache hit telemetry for the active bot
   /approve <id> [once|thread|bot] Approve a pending tool action
   /deny <id>                 Deny a pending tool action
   /cancel                    Cancel the active turn on the current thread"""
+}
+
+fn validate_chat_bot_role(raw_role: str) -> Result[str] {
+    let role = raw_role.trim().to_lower()
+    if role == "coordinator" {
+        return err(
+            error(
+                "cannot assign 'coordinator' role via /role (allowed: lead, implementer, reviewer, tester, researcher, observer)",
+            ),
+        )
+    }
+    return match role {
+        "lead" | "implementer" | "reviewer" | "tester" | "researcher" | "observer" => ok(role)
+        _ => err(
+            error(
+                "invalid role '{role}' (allowed: lead, implementer, reviewer, tester, researcher, observer)",
+            ),
+        )
+    }
+}
+
+fn validate_room_member_role(raw_role: str) -> Result[str] {
+    let role = raw_role.trim().to_lower()
+    return match role {
+        "lead" | "implementer" | "reviewer" | "tester" | "researcher" | "observer" | "member" => ok(
+            role,
+        )
+        _ => err(
+            error(
+                "invalid room role '{role}' (allowed: lead, implementer, reviewer, tester, researcher, observer, member)",
+            ),
+        )
+    }
 }
 
 /// Pure, testable slash-command handler that routes commands against `c` and mutates `state`,
@@ -177,6 +211,50 @@ pub fn handle_slash_command(
             state.thread_id = none
             state.model_override = none
             emit(format.green("Switched to bot '{resolved_name}' ({model})"))
+            return ok(.Continue)
+        }
+        "role" => {
+            if cmd.args.is_empty() {
+                let bot = c.get_bot(state.bot_name)?
+                let bot_obj = bot.get("bot") or bot
+                let name = json_util.get_str(bot_obj, "name") or state.bot_name
+                let role = json_util.get_str(bot_obj, "role") or ""
+                let toolset = json_util.get_str(bot_obj, "toolset") or ""
+                let model = json_util.get_str(bot_obj, "model") or ""
+                emit("Active bot '{name}' role: {role} (toolset: {toolset}, model: {model})")
+                return ok(.Continue)
+            }
+
+            let mut sync_model = false
+            let pos_args: List[str] = []
+            for arg in cmd.args {
+                let t = arg.trim()
+                if t == "--sync-model" {
+                    sync_model = true
+                } else if t.starts_with("-") {
+                    return err(
+                        error("unknown option '{t}' (usage: /role [new_role] [--sync-model])"),
+                    )
+                } else {
+                    pos_args.push(t)
+                }
+            }
+            if pos_args.len() != 1 {
+                return err(error("usage: /role [new_role] [--sync-model]"))
+            }
+
+            let new_role = validate_chat_bot_role(pos_args[0])?
+            let updated = c.set_bot_role(state.bot_name, new_role, none, sync_model, true)?
+            let bot_obj = updated.get("bot") or updated
+            let name = json_util.get_str(bot_obj, "name") or state.bot_name
+            let resolved_role = json_util.get_str(bot_obj, "role") or new_role
+            let toolset = json_util.get_str(bot_obj, "toolset") or ""
+            let model = json_util.get_str(bot_obj, "model") or ""
+            emit(
+                format.green(
+                    "Updated '{name}' role -> {resolved_role} (toolset: {toolset}, model: {model})",
+                ),
+            )
             return ok(.Continue)
         }
         "skills" => {
@@ -713,6 +791,7 @@ pub fn room_slash_help_text() -> str {
   /pause                     Pause automatic bot wakeups in this room
   /resume                    Resume automatic bot wakeups in this room
   /members                   List room members and their roles
+  /role <bot> <new_role>     Update a bot's role in this room
   /history [N]               Show recent N room messages (default: 20)
   /tasks                     List tasks for this room's group
   /blackboard                List blackboard documents for this room's group"""
@@ -796,6 +875,28 @@ pub fn handle_room_slash_command(
                 rows.push([bname, role, bid])
             }
             emit(format.render_table(["BOT", "ROLE", "BOT_ID"], rows))
+            return ok(.Continue)
+        }
+        "role" => {
+            if cmd.args.len() != 2 {
+                return err(error("usage: /role <bot> <role>"))
+            }
+            let raw_bot = cmd.args[0].trim()
+            let bot_name = if raw_bot.starts_with("@") {
+                raw_bot[1..raw_bot.len()].trim()
+            } else {
+                raw_bot
+            }
+            if bot_name.is_empty() {
+                return err(error("usage: /role <bot> <role>"))
+            }
+            let new_role = validate_room_member_role(cmd.args[1])?
+            let _ = c.set_room_member_role(state.room_id, bot_name, new_role)?
+            emit(
+                format.green(
+                    "Updated '{bot_name}' role in room '{state.room_label}' -> {new_role}",
+                ),
+            )
             return ok(.Continue)
         }
         "history" => {

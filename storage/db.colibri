@@ -711,6 +711,27 @@ impl FloraDb {
         return ok(changed > 0)
     }
 
+    /// Updates a single bot's role (and optionally `toolset`). Returns `true` if the bot existed.
+    pub fn update_bot_role(
+        self,
+        bot_id: str,
+        role: str,
+        toolset: str? = none,
+    ) -> Result[bool] {
+        let now = now_iso()
+        let changed = match toolset {
+            some(ts) => self.db.execute(
+                "UPDATE bots SET role = ?, toolset = ?, updated_at = ? WHERE id = ?",
+                [.Str(role), .Str(ts), .Str(now), .Str(bot_id)],
+            )?
+            none => self.db.execute(
+                "UPDATE bots SET role = ?, updated_at = ? WHERE id = ?",
+                [.Str(role), .Str(now), .Str(bot_id)],
+            )?
+        }
+        return ok(changed > 0)
+    }
+
     /// Bulk-updates models across bots matching `role`, `bot_names`, or `all = true`.
     /// Returns the number of bots updated.
     pub fn bulk_update_models(
@@ -1673,6 +1694,18 @@ impl FloraDb {
         return match row {
             some(r) => row_to_room_member(r)
             none    => err("failed to read back room member")
+        }
+    }
+
+    /// Fetches a single room membership record for `(room_id, bot_id)`.
+    pub fn get_room_member(self, room_id: str, bot_id: str) -> Result[RoomMemberRecord?] {
+        let row = self.db.query_one(
+            "SELECT * FROM room_members WHERE room_id = ? AND bot_id = ?",
+            [.Str(room_id), .Str(bot_id)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_room_member(r)?))
+            none    => ok(none)
         }
     }
 

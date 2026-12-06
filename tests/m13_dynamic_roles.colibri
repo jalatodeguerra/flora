@@ -1,0 +1,870 @@
+/// Milestone 13 / Wave 7A tests for dynamic bot role assignment, approval-gated `set_role` tool,
+/// room-scoped role & toolset overrides in `native_loop`, coordinator `manage_bot set_role`,
+/// and `PATCH /v1/bots/:id` role/toolset/model syncing.
+import fs
+import http
+import httpd
+import json
+import path
+import core.approvals
+import core.config
+import core.drafts
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.harness
+import harness.native_loop
+import orchestrator.coordinator
+import storage.db
+import tools.role_tool
+import tools.tool
+import tools.toolsets
+
+fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
+
+fn serve_handler(srv: httpd.Server, handler: httpd.Handler) {
+    let _ = srv.serve(handler)
+}
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn mock_guard(srv: httpd.Server, seconds: float) {
+    wait(seconds)
+    srv.stop(0.0)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn make_mock_config(mock_addr: str) -> config.FloraConfig {
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/deepseek-chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{mock_addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-deepseek-key"),
+        enabled: true,
+    }
+    return cfg
+}
+
+fn create_test_bot(
+    tmp: str,
+    fdb: db.FloraDb,
+    name: str,
+    role: str,
+    is_coordinator: bool = false,
+    toolset: str = "coding",
+    approval_policy: str = "balanced",
+) -> db.BotRecord {
+    let profile_dir = memory
+        .ensure_bot_profile(tmp, name, role, is_coordinator)
+        .expect("bot profile")
+    return fdb
+        .create_bot(
+            db.BotRecord {
+                name: name,
+                display_name: name,
+                role: role,
+                is_coordinator: is_coordinator,
+                profile_dir: profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/deepseek-chat",
+                toolset: toolset,
+                approval_policy: approval_policy,
+            },
+        )
+        .expect("create bot")
+}
+
+fn collect_events(ch: Channel[events.DaemonEvent]) -> List[events.DaemonEvent] {
+    let out: List[events.DaemonEvent] = []
+    while let some(ev) = ch.try_recv() {
+        out.push(ev)
+    }
+    return out
+}
+
+fn extract_tool_names(req_body: str) -> List[str] {
+    let parsed = json.parse(req_body).expect("parse mock req body")
+    let tools = json_util.get_list(parsed, "tools") or []
+    let names: List[str] = []
+    for t in tools {
+        if let some(fn_obj) = t.get("function") {
+            if let some(n) = json_util.get_str(fn_obj, "name") {
+                names.push(n)
+            }
+        }
+    }
+    return names
+}
+
+fn extract_system_prompt(req_body: str) -> str {
+    let parsed = json.parse(req_body).expect("parse mock req body")
+    let msgs = json_util.get_list(parsed, "messages") or []
+    for m in msgs {
+        if json_util.get_str(m, "role") == some("system") {
+            return json_util.get_str(m, "content") or ""
+        }
+    }
+    return ""
+}
+
+// ============================================================================
+// Test 1: Coordinator manage_bot(action: "set_role") via native_loop
+// ============================================================================
+
+class MockCoordRoleState {
+    step: int
+}
+
+test "M13 1: coordinator chief executes manage_bot(set_role) for global and room-scoped overrides and rejects coordinator promotion" {
+    let tmp = fs.make_temp_dir("flora_m13_coord_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+    let (_sub_id, ev_ch) = bus.subscribe()
+
+    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator")
+    let alice = create_test_bot(tmp, fdb, "alice", "implementer", false, "coding")
+    let grp = fdb.create_room_group(db.RoomGroupRecord { name: "alpha" }).expect("group")
+    let disc = fdb
+        .create_room(db.RoomRecord { group_id: some(grp.id), name: "discovery" })
+        .expect("room")
+
+    let state = MockCoordRoleState { step: 0 }
+    let disc_id = disc.id
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            state.step += 1
+            let idx = state.step
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 1 {
+                        let a = json_util.obj()
+                        a.set_str("action", "set_role")
+                        a.set_str("name", "alice")
+                        a.set_str("role", "researcher")
+                        a.set_bool("sync_model", true)
+                        let tc = json_util.obj()
+                        tc.set_int("index", 0)
+                        tc.set_str("id", "call_m13_1")
+                        tc.set_str("type", "function")
+                        let fn_o = json_util.obj()
+                        fn_o.set_str("name", "manage_bot")
+                        fn_o.set_str("arguments", a.to_stable_json())
+                        tc.set_val("function", fn_o.build())
+                        let delta = json_util.obj()
+                        delta.set_list("tool_calls", [tc.build()])
+                        let ch_o = json_util.obj()
+                        ch_o.set_val("delta", delta.build())
+                        ch_o.set_null("finish_reason")
+                        let root = json_util.obj()
+                        root.set_list("choices", [ch_o.build()])
+                        w.write_str(sse_chunk(root.to_stable_json()))?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":60,"completion_tokens":15}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 2 {
+                        let a = json_util.obj()
+                        a.set_str("action", "set_role")
+                        a.set_str("name", "alice")
+                        a.set_str("role", "reviewer")
+                        a.set_str("room_id", disc_id)
+                        let tc = json_util.obj()
+                        tc.set_int("index", 0)
+                        tc.set_str("id", "call_m13_2")
+                        tc.set_str("type", "function")
+                        let fn_o = json_util.obj()
+                        fn_o.set_str("name", "manage_bot")
+                        fn_o.set_str("arguments", a.to_stable_json())
+                        tc.set_val("function", fn_o.build())
+                        let delta = json_util.obj()
+                        delta.set_list("tool_calls", [tc.build()])
+                        let ch_o = json_util.obj()
+                        ch_o.set_val("delta", delta.build())
+                        ch_o.set_null("finish_reason")
+                        let root = json_util.obj()
+                        root.set_list("choices", [ch_o.build()])
+                        w.write_str(sse_chunk(root.to_stable_json()))?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":80,"completion_tokens":15}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 3 {
+                        let a = json_util.obj()
+                        a.set_str("action", "set_role")
+                        a.set_str("name", "alice")
+                        a.set_str("role", "coordinator")
+                        let tc = json_util.obj()
+                        tc.set_int("index", 0)
+                        tc.set_str("id", "call_m13_3")
+                        tc.set_str("type", "function")
+                        let fn_o = json_util.obj()
+                        fn_o.set_str("name", "manage_bot")
+                        fn_o.set_str("arguments", a.to_stable_json())
+                        tc.set_val("function", fn_o.build())
+                        let delta = json_util.obj()
+                        delta.set_list("tool_calls", [tc.build()])
+                        let ch_o = json_util.obj()
+                        ch_o.set_val("delta", delta.build())
+                        ch_o.set_null("finish_reason")
+                        let root = json_util.obj()
+                        root.set_list("choices", [ch_o.build()])
+                        w.write_str(sse_chunk(root.to_stable_json()))?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":95,"completion_tokens":15}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"Alice role updates complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":110,"completion_tokens":10}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let mock_addr = mock_srv.addr()
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(mock_guard(mock_srv, 10.0))
+    defer {
+        mock_srv.stop(0.0)
+        g.join_all()
+    }
+
+    let cfg = make_mock_config(mock_addr)
+    let orch = coordinator.Orchestrator.new(tmp, cfg, fdb, bus)
+    let loop_ctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: approvals.ApprovalGatekeeper.new(tmp, fdb, bus),
+        drafts: drafts.DraftStore.new(fdb, bus),
+        extra_tool_executor: some(orch.build_extra_tool_executor()),
+    }
+
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(chief.id), title: "Manage Role" })
+        .expect("thread")
+    let outcome = native_loop
+        .run_native_turn(
+            loop_ctx,
+            chief,
+            thr.id,
+            "Reassign alice to researcher globally and reviewer in discovery.",
+            none,
+            harness.CancelFlag.new(),
+            8,
+        )
+        .expect("run_native_turn")
+    mock_srv.stop(0.0)
+    assert_eq(outcome.text, "Alice role updates complete.")
+
+    // Verify global reassignment + sync_model
+    let updated_alice = fdb.get_bot_by_id(alice.id).expect("get alice").expect("alice exists")
+    assert_eq(updated_alice.role, "researcher")
+    assert_eq(updated_alice.toolset, "research")
+    assert_eq(updated_alice.model, "deepseek/deepseek-reasoner")
+    assert(!updated_alice.is_coordinator)
+
+    // Verify room-scoped override in #discovery
+    let mem = fdb
+        .get_room_member(disc.id, alice.id)
+        .expect("get room member")
+        .expect("member exists")
+    assert_eq(mem.role, "reviewer")
+
+    // Verify coordinator promotion attempt was rejected cleanly
+    let msgs = fdb.list_messages(thr.id, 50).expect("list msgs")
+    let tool_msgs = msgs.filter(fn(m) => m.role == "tool")
+    assert_eq(tool_msgs.len(), 3)
+    assert(tool_msgs[2].content.contains("cannot promote non-coordinator bot"))
+
+    // Verify audit logs and EventBus events
+    let audits = fdb.list_audit_log(20).expect("audits")
+    let role_audits = audits.filter(fn(a) => a.event_type == "bot_role_updated")
+    assert_eq(role_audits.len(), 2)
+
+    let evs = collect_events(ev_ch)
+    let role_evs = evs.filter(fn(e) => e.event_type == "bot_role_updated")
+    assert_eq(role_evs.len(), 2)
+}
+
+// ============================================================================
+// Test 2: Worker self-role tool `set_role` is approval-gated & forbids coordinator
+// ============================================================================
+
+class MockSelfRoleState {
+    step: int
+}
+
+test "M13 2: worker bot set_role triggers approval_required under Balanced, updates role/toolset on approve, and rejects coordinator self-promotion" {
+    let tmp = fs.make_temp_dir("flora_m13_self_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let (_app_sub_id, app_ch) = bus.subscribe()
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+
+    let alice = create_test_bot(tmp, fdb, "alice", "implementer", false, "coding", "balanced")
+    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator", "balanced")
+
+    let approved_tools: List[str] = []
+    go fn() {
+        while let some(ev) = app_ch.recv() {
+            if ev.event_type == "approval_required" {
+                if let ok(pj) = json.parse(ev.payload_json) {
+                    if let some(tn) = json_util.get_str(pj, "tool_name") {
+                        approved_tools.push(tn)
+                    }
+                    if let some(aid) = json_util.get_str(pj, "approval_id") {
+                        let _ = gk.resolve(aid, true, "once", none, "user")
+                    }
+                }
+            }
+        }
+    }()
+
+    let state = MockSelfRoleState { step: 0 }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(_req) {
+            state.step += 1
+            let idx = state.step
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 1 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sr_1","type":"function","function":{"name":"set_role","arguments":"{\"role\":\"researcher\",\"scope\":\"bot\",\"reason\":\"Switch to research mode\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":15}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 2 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sr_2","type":"function","function":{"name":"set_role","arguments":"{\"role\":\"coordinator\",\"scope\":\"bot\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":70,"completion_tokens":12}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"Switched role to researcher."},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":8}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let mock_addr = mock_srv.addr()
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(mock_guard(mock_srv, 10.0))
+    defer {
+        bus.close_all()
+        mock_srv.stop(0.0)
+        g.join_all()
+    }
+
+    let cfg = make_mock_config(mock_addr)
+    let loop_ctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+    }
+
+    let thr = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(alice.id), title: "DM Alice" })
+        .expect("thread")
+    let outcome = native_loop
+        .run_native_turn(
+            loop_ctx,
+            alice,
+            thr.id,
+            "Please become a researcher for this task.",
+            none,
+            harness.CancelFlag.new(),
+            8,
+        )
+        .expect("run_native_turn")
+    mock_srv.stop(0.0)
+    assert_eq(outcome.text, "Switched role to researcher.")
+
+    // Both set_role calls required approval under Balanced policy
+    assert_eq(approved_tools, ["set_role", "set_role"])
+
+    let updated = fdb.get_bot_by_id(alice.id).expect("get alice").expect("exists")
+    assert_eq(updated.role, "researcher")
+    assert_eq(updated.toolset, "research")
+    assert(!updated.is_coordinator)
+
+    let msgs = fdb.list_messages(thr.id, 50).expect("list msgs")
+    let tool_msgs = msgs.filter(fn(m) => m.role == "tool")
+    assert_eq(tool_msgs.len(), 2)
+    let ok_j = json.parse(tool_msgs[0].content).expect("parse ok tool output")
+    assert_eq(json_util.get_bool(ok_j, "applied"), some(true))
+    assert_eq(json_util.get_str(ok_j, "role"), some("researcher"))
+    assert_eq(json_util.get_str(ok_j, "toolset"), some("research"))
+    assert(tool_msgs[1].content.contains("cannot self-assign coordinator role"))
+
+    // Audit & EventBus check
+    let audits = fdb.list_audit_log(20).expect("audits")
+    assert(audits.any(fn(a) => a.event_type == "bot_role_updated" && a.bot_id == some(alice.id)))
+
+    let evs = collect_events(ev_ch)
+    assert(evs.any(fn(e) => e.event_type == "approval_required"))
+    assert(evs.any(fn(e) => e.event_type == "bot_role_updated" && e.bot_id == some(alice.id)))
+
+    // Coordinator bot cannot change its role via set_role, and room scope outside room returns error
+    let rules = approvals.load_policy_rules(tmp).expect("rules")
+    let chief_tctx = tool.ToolContext {
+        home: tmp,
+        bot_id: chief.id,
+        bot_name: chief.name,
+        profile_dir: chief.profile_dir,
+        workspace_dir: path.join(chief.profile_dir, "workspace"),
+        thread_id: "thr_chief",
+        room_id: none,
+        db: fdb,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        rules: rules,
+        bus: some(bus),
+    }
+    let coord_res = role_tool
+        .execute_role_tool(
+            "set_role",
+            json.parse(r#"{"role":"implementer","scope":"bot"}"#).expect("args"),
+            chief_tctx,
+        )
+        .expect("exec")
+    assert(coord_res.is_error)
+    assert(coord_res.content.contains("coordinator"))
+
+    let alice_no_room = tool.ToolContext {
+        home: tmp,
+        bot_id: alice.id,
+        bot_name: alice.name,
+        profile_dir: alice.profile_dir,
+        workspace_dir: path.join(alice.profile_dir, "workspace"),
+        thread_id: thr.id,
+        room_id: none,
+        db: fdb,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        rules: rules,
+        bus: some(bus),
+    }
+    let no_room_res = role_tool
+        .execute_role_tool(
+            "set_role",
+            json.parse(r#"{"role":"reviewer","scope":"room"}"#).expect("args"),
+            alice_no_room,
+        )
+        .expect("exec")
+    assert(no_room_res.is_error)
+    assert(no_room_res.content.contains("scope: 'bot'"))
+
+    // Verify toolsets expose set_role in readonly, research, and coding while keeping 13 builtin specs
+    assert_eq(toolsets.all_builtin_tool_specs().len(), 13)
+    let all_no_orch = toolsets.all_tool_specs(false)
+    for ts in ["readonly", "research", "coding"] {
+        let names = toolsets.filter_tools_for_bot(all_no_orch, ts, []).map(fn(s) => s.def.name)
+        assert(names.contains("set_role"), "toolset '{ts}' must include set_role")
+    }
+}
+
+// ============================================================================
+// Test 3: Room-scoped role & toolset resolution in native_loop
+// ============================================================================
+
+class MockRoomRoleCapture {
+    step: int
+    bodies: List[str]
+}
+
+test "M13 3: room-scoped role override gives bob researcher prompt & toolset in #discovery while keeping implementer/coding in #backend and DMs" {
+    let tmp = fs.make_temp_dir("flora_m13_room_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+
+    let bob = create_test_bot(tmp, fdb, "bob", "implementer", false, "coding", "balanced")
+    let grp = fdb.create_room_group(db.RoomGroupRecord { name: "proj" }).expect("group")
+    let discovery = fdb
+        .create_room(db.RoomRecord { group_id: some(grp.id), name: "discovery" })
+        .expect("discovery")
+    let backend = fdb
+        .create_room(db.RoomRecord { group_id: some(grp.id), name: "backend" })
+        .expect("backend")
+
+    // bob is researcher in #discovery, implementer in #backend
+    let _ = fdb.add_room_member(discovery.id, bob.id, "researcher").expect("add discovery")
+    let _ = fdb.add_room_member(backend.id, bob.id, "implementer").expect("add backend")
+
+    let cap = MockRoomRoleCapture { step: 0, bodies: [] }
+    let mock_router = httpd.Router()
+    mock_router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text() or ""
+            cap.bodies.push(body)
+            cap.step += 1
+            let idx = cap.step
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    if idx == 1 {
+                        // Turn 1 (#discovery): try calling write_file -> should be blocked by research toolset
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rm_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"blocked.txt\",\"content\":\"nope\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":10}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 2 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"Discovery done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":8}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 3 {
+                        // Turn 2 (#backend): call write_file -> allowed by coding toolset
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rm_2","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"allowed.txt\",\"content\":\"hello backend\"}"}}]},"finish_reason":null}]}"#,
+                            ),
+                        )?
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":55,"completion_tokens":12}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else if idx == 4 {
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"Backend done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":65,"completion_tokens":8}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    } else {
+                        // Turn 3 (DM): verify tools & prompt directly
+                        w.write_str(
+                            sse_chunk(
+                                r#"{"choices":[{"delta":{"content":"DM done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":45,"completion_tokens":6}}"#,
+                            ),
+                        )?
+                        w.write_str("data: [DONE]\n\n")?
+                    }
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock")
+    let mock_addr = mock_srv.addr()
+    let g = CoGroup()
+    g.go(serve_handler(mock_srv, mock_router.handler()))
+    g.go(mock_guard(mock_srv, 10.0))
+    defer {
+        mock_srv.stop(0.0)
+        g.join_all()
+    }
+
+    let cfg = make_mock_config(mock_addr)
+    let orch = coordinator.Orchestrator.new(tmp, cfg, fdb, bus)
+    let loop_ctx = harness.LoopContext {
+        home: tmp,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: approvals.ApprovalGatekeeper.new(tmp, fdb, bus),
+        drafts: drafts.DraftStore.new(fdb, bus),
+        extra_tool_executor: some(orch.build_extra_tool_executor()),
+    }
+
+    // 1. Run turn in #discovery
+    let thr_disc = fdb
+        .create_thread(
+            db.ThreadRecord {
+                bot_id: some(bob.id),
+                room_id: some(discovery.id),
+                title: "Discovery",
+            },
+        )
+        .expect("thr_disc")
+    let out_disc = native_loop
+        .run_native_turn(
+            loop_ctx,
+            bob,
+            thr_disc.id,
+            "Research options",
+            none,
+            harness.CancelFlag.new(),
+            6,
+        )
+        .expect("turn discovery")
+    assert_eq(out_disc.text, "Discovery done.")
+
+    let disc_sys = extract_system_prompt(cap.bodies[0])
+    assert(disc_sys.contains("## Active Room Role"))
+    assert(disc_sys.contains("researcher"))
+    let disc_tools = extract_tool_names(cap.bodies[0])
+    assert(disc_tools.contains("http_fetch"))
+    assert(disc_tools.contains("set_role"))
+    assert(!disc_tools.contains("write_file"))
+    assert(!disc_tools.contains("run_shell"))
+
+    let disc_msgs = fdb.list_messages(thr_disc.id, 20).expect("disc msgs")
+    let disc_tool_msgs = disc_msgs.filter(fn(m) => m.role == "tool")
+    assert_eq(disc_tool_msgs.len(), 1)
+    assert(disc_tool_msgs[0].content.contains("is not allowed in toolset 'research'"))
+    assert(!fs.is_file(path.join(path.join(bob.profile_dir, "workspace"), "blocked.txt")))
+
+    // 2. Run turn in #backend
+    let thr_be = fdb
+        .create_thread(
+            db.ThreadRecord {
+                bot_id: some(bob.id),
+                room_id: some(backend.id),
+                title: "Backend",
+            },
+        )
+        .expect("thr_be")
+    let out_be = native_loop
+        .run_native_turn(
+            loop_ctx,
+            bob,
+            thr_be.id,
+            "Write file",
+            none,
+            harness.CancelFlag.new(),
+            6,
+        )
+        .expect("turn backend")
+    assert_eq(out_be.text, "Backend done.")
+
+    let be_sys = extract_system_prompt(cap.bodies[2])
+    assert(!be_sys.contains("Active Room Role"))
+    let be_tools = extract_tool_names(cap.bodies[2])
+    assert(be_tools.contains("write_file"))
+    assert(be_tools.contains("run_shell"))
+    assert(fs.is_file(path.join(path.join(bob.profile_dir, "workspace"), "allowed.txt")))
+
+    // 3. Run turn in DM (room_id: none)
+    let thr_dm = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bob.id), title: "DM" })
+        .expect("thr_dm")
+    let out_dm = native_loop
+        .run_native_turn(
+            loop_ctx,
+            bob,
+            thr_dm.id,
+            "Hello DM",
+            none,
+            harness.CancelFlag.new(),
+            4,
+        )
+        .expect("turn dm")
+    mock_srv.stop(0.0)
+    assert_eq(out_dm.text, "DM done.")
+
+    let dm_sys = extract_system_prompt(cap.bodies[4])
+    assert(!dm_sys.contains("Active Room Role"))
+    let dm_tools = extract_tool_names(cap.bodies[4])
+    assert(dm_tools.contains("write_file"))
+    assert(dm_tools.contains("run_shell"))
+}
+
+// ============================================================================
+// Test 4: PATCH /v1/bots/:id auto-syncs toolset & optional model, logs audit, rejects coordinator
+// ============================================================================
+
+fn client_test4_patch_bot(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        srv.stop(0.0)
+    }
+
+    let hdrs = auth_headers(token)
+    let (_sub_id, ev_ch) = ctx.bus.subscribe()
+
+    // Create worker bot carol
+    let create_b = json_util.obj()
+    create_b.set_str("name", "carol")
+    create_b.set_str("role", "implementer")
+    create_b.set_str("model", "deepseek/deepseek-chat")
+    let create_resp = http
+        .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
+        .expect("POST /v1/bots")
+    assert_eq(create_resp.status, 201)
+    let carol_j = json.parse(create_resp.body).expect("parse carol")
+    let carol_id = json_util.get_str(carol_j, "id").expect("carol id")
+    assert_eq(json_util.get_str(carol_j, "toolset"), some("coding"))
+
+    // PATCH with role=researcher & sync_model=true
+    let p1 = json_util.obj()
+    p1.set_str("role", "researcher")
+    p1.set_bool("sync_model", true)
+    let r1 = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p1.to_stable_json())
+        .expect("PATCH researcher")
+    assert_eq(r1.status, 200)
+    let j1 = json.parse(r1.body).expect("parse r1")
+    assert_eq(json_util.get_str(j1, "role"), some("researcher"))
+    assert_eq(json_util.get_str(j1, "toolset"), some("research"))
+    assert_eq(json_util.get_str(j1, "model"), some("deepseek/deepseek-reasoner"))
+    assert_eq(json_util.get_str(j1, "provider_id"), some("deepseek"))
+
+    // Verify audit log & EventBus bot_role_updated
+    let audits = ctx.db.list_audit_log(20).expect("audits")
+    assert(audits.any(fn(a) => a.event_type == "bot_role_updated" && a.bot_id == some(carol_id)))
+
+    let evs = collect_events(ev_ch)
+    assert(evs.any(fn(e) => e.event_type == "bot_role_updated" && e.bot_id == some(carol_id)))
+
+    // PATCH with role=reviewer & sync_toolset=false preserves existing toolset
+    let p2 = json_util.obj()
+    p2.set_str("role", "reviewer")
+    p2.set_bool("sync_toolset", false)
+    let r2 = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p2.to_stable_json())
+        .expect("PATCH reviewer")
+    assert_eq(r2.status, 200)
+    let j2 = json.parse(r2.body).expect("parse r2")
+    assert_eq(json_util.get_str(j2, "role"), some("reviewer"))
+    assert_eq(json_util.get_str(j2, "toolset"), some("research"))
+
+    // PATCH promoting carol to coordinator -> 400
+    let p3 = json_util.obj()
+    p3.set_str("role", "coordinator")
+    let r3 = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p3.to_stable_json())
+        .expect("PATCH promote coordinator")
+    assert_eq(r3.status, 400)
+
+    // PATCH demoting chief away from coordinator -> 400
+    let p4 = json_util.obj()
+    p4.set_str("role", "implementer")
+    let r4 = http
+        .request("PATCH", "{base}/v1/bots/chief", hdrs, p4.to_stable_json())
+        .expect("PATCH demote coordinator")
+    assert_eq(r4.status, 400)
+}
+
+test "M13 4: PATCH /v1/bots/:id syncs toolset and role_models tier, logs audit, emits bot_role_updated, and rejects coordinator promotion" {
+    let tmp = fs.make_temp_dir("flora_m13_http_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let cfg = config.FloraConfig.default()
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new(capacity: 64)
+    let token = "m13-test-token"
+    let ctx = context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+    let srv = server.start_server(ctx, "127.0.0.1", 0).expect("start server")
+    let base = "http://{srv.addr()}"
+
+    let g = CoGroup()
+    g.go(serve_handler(srv, server.build_handler(ctx)))
+    g.go(server_guard(srv, ctx.bus, 10.0))
+    g.go(client_test4_patch_bot(base, token, ctx, srv))
+    g.join_all()
+}
