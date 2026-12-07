@@ -129,6 +129,7 @@ const ICONS = {
   play: '<path d="M7 5l12 7-12 7Z"></path>',
   user: '<circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"></path>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"></path>',
+  up: '<path d="M6 15l6-6 6 6"></path>',
 };
 
 function icon(name, size = 16) {
@@ -399,12 +400,13 @@ function handleGlobalEvent({ event, data }) {
   const p = (data && data.payload) || {};
   const route = state.route.name;
   if (t === "bot_created" || t === "bot_updated" || t === "bot_deleted" || t === "models_updated") {
-    swallow(refreshBots().then(() => { if (route === "bots") renderRoute(true); if (route === "chief") renderAside(); }));
+    swallow(refreshBots().then(() => { if (route === "bots") return refreshBotsView(); if (route === "chief") renderAside(); }));
     if (t === "models_updated") swallow(refreshModels());
   } else if (["group_created", "group_deleted", "group_spawned", "room_created", "room_paused", "room_resumed", "room_member_added", "room_member_removed"].includes(t)) {
     swallow(refreshGroupsAndRooms().then(() => {
       if (route === "rooms") renderRoute(true);
       if (route === "room") renderRoomHeader();
+      if (route === "bots") return refreshBotsView();
     }));
     if (t === "group_spawned") pushRecent(p.group_name || "group", `spawned from ${p.blueprint || "blueprint"}`);
   } else if (t === "task_created" || t === "task_updated" || t === "task_unlocked") {
@@ -420,7 +422,7 @@ function handleGlobalEvent({ event, data }) {
   } else if (["draft_created", "draft_updated", "draft_executed", "draft_discarded"].includes(t)) {
     swallow(refreshInbox());
   } else if (t === "blackboard_updated") {
-    if (route === "blackboard") swallow(loadBlackboardDocs());
+    if (route === "blackboard") swallow(loadBlackboardDocs({ fromEvent: true }));
     if (route === "room" && state.chat && state.chat.kind === "room") swallow(loadRoomExtras(state.chat));
     pushRecent(p.name || "Blackboard", `updated, v${p.version || "?"}${p.locked ? ", locked" : ""}`);
   } else if (t === "skill_learned" || t === "skill_archived") {
@@ -442,6 +444,7 @@ function handleGlobalEvent({ event, data }) {
     if (p.room_id) state.roomMembers.delete(p.room_id);
     const rb = p.bot_id ? getBotById(p.bot_id) : null;
     pushRecent(`@${p.name || (rb && rb.name) || "bot"}`, `now ${p.role || "updated"}`);
+    if (route === "bots") swallow(refreshBotsView());
   }
 }
 
@@ -2293,82 +2296,405 @@ function renderRoomsBody() {
 }
 
 // ============================================================ Bots
-async function viewBots() {
-  setHead("Bots", { actions: [btn("Switch models", "sel", () => openModelSwitcher("all")), btn("New bot", "btn-primary", () => openBotModal())] });
-  await refreshBots();
-  const v = mountView();
-  const grid = el("div", { className: "grid-2" });
-  const list = el("div", { className: "list-pane", attrs: { role: "listbox", "aria-label": "Bots" } });
-  const detail = el("div", { className: "stack", id: "bot-detail" });
-  for (const b of state.bots) {
-    const item = el("button", { type: "button", className: "sel list-item", attrs: { role: "option", "aria-current": b.id === state.selectedBotId ? "true" : null, "data-bot": b.id } }, [
-      el("span", { text: b.display_name || b.name }), el("span", { className: "meta", text: b.role }),
-    ]);
-    item.addEventListener("click", () => {
-      state.selectedBotId = b.id;
-      for (const x of list.children) x.setAttribute("aria-current", x.dataset.bot === b.id ? "true" : "false");
-      renderBotDetail();
-    });
-    list.appendChild(item);
-  }
-  grid.append(list, detail);
-  v.appendChild(grid);
-  await renderBotDetail();
+// Toolset contents mirror tools/toolsets.colibri (unknown toolsets fall back to readonly; ops is an alias of coding).
+const TS_READONLY = ["read_file", "list_dir", "glob", "grep", "memory_read", "recall_history", "blackboard_read", "set_role"];
+const TS_COLLAB = ["send_to_room", "blackboard_read", "blackboard_write", "task_update"];
+const TS_CODING = ["read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "run_shell", "http_fetch", "connector_list", "connector_call", "browser_open", "browser_snapshot", "browser_act", "memory_read", "memory_update", "recall_history", "skill_save", "draft_create", "request_handoff", "set_role"];
+const TS_RESEARCH = ["read_file", "list_dir", "glob", "grep", "http_fetch", "connector_list", "connector_call", "browser_open", "browser_snapshot", "browser_act", "memory_read", "memory_update", "recall_history", "skill_save", "draft_create", "request_handoff", "set_role"];
+const TS_COORD_EXTRA = ["list_peers", "manage_bot", "manage_group", "manage_room", "manage_task", "post_to_room", "relay_to_peer", "summarize_group"];
+function toolsetTools(name) {
+  const k = String(name || "").trim().toLowerCase();
+  const lists = k === "coding" || k === "ops" ? [TS_CODING, TS_COLLAB] : k === "research" ? [TS_RESEARCH, TS_COLLAB] : k === "coordinator" ? [TS_CODING, TS_COLLAB, TS_COORD_EXTRA] : [TS_READONLY];
+  return [...new Set(lists.flat())];
 }
 
-async function renderBotDetail() {
-  const host = document.getElementById("bot-detail");
-  const bot = getBotById(state.selectedBotId);
-  if (!host) return;
-  if (!bot) { host.replaceChildren(el("div", { className: "empty", text: "No bots registered." })); return; }
-  const fact = (k, val) => val ? el("div", { className: "fact" }, [el("span", { className: "faint", text: k }), el("span", { className: "mono", text: String(val) })]) : null;
-  const switchBtn = btn("Switch model", "sel btn-sm", () => openModelSwitcher("bot", bot.id));
-  const soul = el("textarea", { className: "field code", attrs: { rows: 14, "aria-label": "SOUL.md" } });
-  const mem = el("textarea", { className: "field code", attrs: { rows: 14, "aria-label": "MEMORY.md" } });
-  const status = el("span", { className: "note", id: "bot-profile-status" });
-  const save = btn("Save profile", "btn-primary", async () => {
-    try {
-      const res = await apiRequest(`/v1/bots/${encodeURIComponent(bot.id)}/profile`, { method: "PUT", body: { soul: soul.value, memory: mem.value } });
-      if (res.soul !== undefined) soul.value = res.soul;
-      if (res.memory !== undefined) mem.value = res.memory;
-      status.textContent = res.redacted ? "Saved (secrets redacted)" : "Saved";
-      showToast("Bot profile saved");
-    } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
-  });
-  host.replaceChildren(
-    el("div", { className: "card" }, [
-      el("div", { className: "card-head" }, [el("strong", { text: `@${bot.name}` }), el("span", { className: "tag", text: bot.role }), el("span", { className: "spacer" }, [switchBtn])]),
-      fact("model", bot.model), fact("fast model", bot.fast_model),
-      fact("fallbacks", (bot.fallback_models || []).join(", ")),
-      fact("engine", bot.engine), fact("toolset", bot.toolset), fact("approval policy", bot.approval_policy), fact("workspace", bot.workspace_path),
-    ]),
-    el("div", { className: "stack" }, [el("h2", { className: "section-title", text: "SOUL.md" }), soul]),
-    el("div", { className: "stack" }, [el("h2", { className: "section-title", text: "MEMORY.md" }), mem]),
-    el("div", { className: "toolbar" }, [save, status]),
-    el("div", { className: "stack", id: "bot-skills" }, [el("h2", { className: "section-title", text: "Learned skills" })]),
-  );
+const botsUi = {
+  tab: "soul", status: new Map(), rooms: new Map(), profile: null, recallQ: "", recall: null, usage: null,
+  role: null, confirmDelete: false, popAbort: null, recallTimer: null,
+};
+const BOT_TABS = [["soul", "SOUL.md"], ["memory", "MEMORY.md"], ["skills", "Skills"], ["recall", "Recall"], ["usage", "Usage"]];
+const THREAD_RANK = ["handoff_required", "waiting_approval", "running", "paused"];
+const enc = encodeURIComponent;
+const selectedBot = () => getBotById(state.selectedBotId);
+
+// Status comes from real thread statuses (GET /v1/bots/:id/threads) plus pending approvals; no thread means idle.
+function botStatusOf(bot) {
+  const s = botsUi.status.get(bot.id) || "idle";
+  if (s === "idle" && state.approvals.some((a) => a.bot_id === bot.id)) return "waiting_approval";
+  return s;
+}
+const statusDot = (s) => `dot${s === "idle" ? "" : s === "running" ? " ok" : " warn"}`;
+
+// Rooms each bot belongs to, with the room-scoped role, plus thread status per bot.
+async function loadBotsMeta() {
+  await refreshGroupsAndRooms();
+  const [lists, mem] = await Promise.all([
+    Promise.all(state.bots.map((b) => apiRequest(`/v1/bots/${enc(b.id)}/threads`).then((r) => [b.id, r.threads || []]).catch(() => [b.id, []]))),
+    Promise.all(state.rooms.map((r) => apiRequest(`/v1/rooms/${enc(r.id)}`).then((d) => [r, d.members || []]).catch(() => [r, []]))),
+  ]);
+  botsUi.status = new Map(lists.map(([id, threads]) => {
+    const found = THREAD_RANK.find((s) => threads.some((t) => t.status === s));
+    return [id, found || "idle"];
+  }));
+  const byBot = new Map();
+  for (const [room, members] of mem) {
+    state.roomMembers.set(room.id, members);
+    for (const m of members) {
+      if (!byBot.has(m.bot_id)) byBot.set(m.bot_id, []);
+      byBot.get(m.bot_id).push({ room, role: m.role });
+    }
+  }
+  botsUi.rooms = byBot;
+}
+
+// A member role that differs from the bot's own role wins inside that room (harness/native_loop.colibri).
+function botOverrides(bot) {
+  if (bot.is_coordinator) return [];
+  return (botsUi.rooms.get(bot.id) || []).filter((m) => m.role !== bot.role && m.role !== "coordinator" && ALL_ROLES.includes(m.role));
+}
+
+function botGroupName(bot) {
+  const ms = botsUi.rooms.get(bot.id) || [];
+  for (const m of ms) {
+    const g = m.room.group_id ? getGroupById(m.room.group_id) : null;
+    if (g) return g.name;
+  }
+  return ms.length ? "No group" : "Not in a room";
+}
+
+async function viewBots() {
+  await refreshBots();
+  const arg = state.route.arg;
+  const wanted = arg ? getBotById(arg) || getBotByName(arg) : null;
+  if (wanted && wanted.id !== state.selectedBotId) { state.selectedBotId = wanted.id; resetBotSelection(); }
+  setHead("Bots", { ruled: true, sub: `${state.bots.length} bot${state.bots.length === 1 ? "" : "s"}`, actions: [btn("Switch models", "sel", () => openModelSwitcher("all")), btn("New bot", "btn-primary", () => openBotModal())] });
+  const scroll = $("main-scroll");
+  scroll.className = "pane main-scroll flush";
+  scroll.replaceChildren(el("div", { className: "inbox", id: "bots-body" }, [
+    el("section", { className: "inbox-list", attrs: { "aria-label": "Bots roster" } }, [el("div", { className: "bots-roster pane", id: "bots-roster" })]),
+    el("section", { className: "inbox-detail pane", id: "bot-pane", attrs: { "aria-label": "Bot profile" } }),
+  ]));
+  await loadBotsMeta();
+  renderBotsRoster();
+  renderBotPane();
+}
+
+// Re-reads bots, rooms and statuses and repaints the roster and profile header without touching the open editor.
+async function refreshBotsView() {
+  if (state.route.name !== "bots" || !document.getElementById("bots-roster")) return;
   try {
-    const prof = await apiRequest(`/v1/bots/${encodeURIComponent(bot.id)}/profile`);
-    soul.value = prof.soul || "";
-    mem.value = prof.memory || "";
+    await refreshBots();
+    await loadBotsMeta();
+    if (!document.getElementById("bots-roster")) return;
+    if (!selectedBot()) { resetBotSelection(); renderBotsRoster(); renderBotPane(); return; }
+    renderBotsRoster();
+    renderBotHead();
+  } catch { /* transient */ }
+}
+
+function resetBotSelection() {
+  botsUi.profile = null; botsUi.recall = null; botsUi.usage = null; botsUi.recallQ = "";
+  botsUi.role = null; botsUi.confirmDelete = false;
+}
+
+function setSub() {
+  const head = $("main-head");
+  const sub = head && head.querySelector(".sub");
+  if (sub) sub.textContent = `${state.bots.length} bot${state.bots.length === 1 ? "" : "s"}`;
+}
+
+function renderBotsRoster() {
+  const host = document.getElementById("bots-roster");
+  if (!host) return;
+  const prev = host.scrollTop;
+  setSub();
+  const order = [...state.groups.map((g) => g.name), "No group", "Not in a room"];
+  const groups = new Map();
+  for (const b of state.bots) {
+    const g = botGroupName(b);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(b);
+  }
+  const names = [...groups.keys()].sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)));
+  const kids = [];
+  for (const g of names) {
+    kids.push(el("div", { className: "bot-group", text: g }));
+    for (const b of groups.get(g)) {
+      const status = botStatusOf(b);
+      const row = el("button", { type: "button", className: "sel bot-row", attrs: { "aria-current": b.id === state.selectedBotId ? "true" : "false", "data-bot": b.id, title: status } }, [
+        el("span", { className: statusDot(status), attrs: { "aria-hidden": "true" } }),
+        el("span", { className: "main" }, [
+          el("span", { className: "l1" }, [el("span", { className: "mono name", text: `@${b.name}` }), el("span", { className: "role", text: b.role })]),
+          el("span", { className: "eng mono", text: `${b.engine || "native"} · ${b.model}` }),
+        ]),
+      ]);
+      row.addEventListener("click", () => selectBot(b.id));
+      kids.push(row);
+    }
+  }
+  if (!state.bots.length) kids.push(el("div", { className: "inbox-empty", text: "No bots registered. Create one to get started." }));
+  host.replaceChildren(...kids);
+  host.scrollTop = prev;
+}
+
+function selectBot(id) {
+  if (id === state.selectedBotId) return;
+  state.selectedBotId = id;
+  resetBotSelection();
+  closeRolePop();
+  state.route = { name: "bots", arg: id };
+  try { history.replaceState(null, "", `#/bots/${enc(id)}`); } catch { /* ignore */ }
+  renderBotsRoster();
+  renderBotPane();
+}
+
+function renderBotPane() {
+  const host = document.getElementById("bot-pane");
+  if (!host) return;
+  const bot = selectedBot();
+  if (!bot) { host.replaceChildren(el("div", { className: "inbox-clear" }, [el("div", { className: "muted", text: "Pick a bot to see its profile." })])); return; }
+  host.replaceChildren(el("div", { className: "ib-inner bot-inner" }, [
+    el("div", { className: "bot-head", id: "bot-head" }),
+    el("div", { className: "bot-tabs", id: "bot-tabs", attrs: { role: "tablist", "aria-label": "Profile sections" } }),
+    el("div", { className: "bot-panel", id: "bot-panel", attrs: { role: "tabpanel" } }),
+  ]));
+  renderBotHead();
+  renderBotTabs();
+  renderBotPanel();
+}
+
+function renderBotTabs() {
+  const host = document.getElementById("bot-tabs");
+  if (!host) return;
+  host.replaceChildren(...BOT_TABS.map(([key, label]) => el("button", { type: "button", className: "sel tab", text: label, attrs: { role: "tab", "aria-selected": String(botsUi.tab === key) }, onClick: () => { botsUi.tab = key; renderBotTabs(); renderBotPanel(); } })));
+}
+
+function closeRolePop() {
+  botsUi.role = null;
+  if (botsUi.popAbort) { botsUi.popAbort.abort(); botsUi.popAbort = null; }
+}
+
+function openRolePop(bot) {
+  botsUi.role = { pick: bot.role === "coordinator" ? "implementer" : bot.role, scope: "bot", sync: true };
+  if (botsUi.popAbort) botsUi.popAbort.abort();
+  botsUi.popAbort = new AbortController();
+  const sig = { signal: botsUi.popAbort.signal };
+  document.addEventListener("click", () => { closeRolePop(); renderBotHead(); }, sig);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeRolePop(); renderBotHead(); } }, sig);
+}
+
+function botRoleIn(bot, scope) {
+  if (scope === "bot") return bot.role;
+  const m = (botsUi.rooms.get(bot.id) || []).find((x) => x.room.id === scope);
+  return m ? m.role : bot.role;
+}
+
+function rolePopNode(bot) {
+  const r = botsUi.role;
+  const ms = botsUi.rooms.get(bot.id) || [];
+  const cur = botRoleIn(bot, r.scope);
+  const repaint = () => renderBotHead();
+  const roles = el("div", { className: "roles", attrs: { role: "listbox", "aria-label": "Role" } }, ALL_ROLES.map((role) => {
+    const o = el("button", { type: "button", className: "sel opt plain", text: role, attrs: { role: "option", "aria-selected": String(r.pick === role), disabled: role === "coordinator" || null, title: role === "coordinator" ? "The coordinator role cannot be assigned" : null } });
+    o.addEventListener("click", () => { r.pick = role; repaint(); });
+    return o;
+  }));
+  const scopes = [["bot", "bot"], ...ms.map((m) => [m.room.id, roomLabel(m.room.id) || `#${m.room.name}`])];
+  const scopeRow = el("div", { className: "scopes", attrs: { role: "group", "aria-label": "Scope" } }, [
+    el("span", { className: "faint small", text: "scope" }),
+    ...scopes.map(([key, label]) => el("button", { type: "button", className: "sel chip mono", text: label, attrs: { "aria-pressed": String(r.scope === key) }, onClick: () => { r.scope = key; r.pick = botRoleIn(bot, key); repaint(); } })),
+  ]);
+  const sync = r.scope === "bot" ? el("div", { className: "switch-row" }, [
+    el("button", { type: "button", className: "switch", attrs: { role: "switch", "aria-checked": String(r.sync), "aria-labelledby": "sync-lbl" }, onClick: () => { r.sync = !r.sync; repaint(); } }, [el("span", { attrs: { "aria-hidden": "true" } })]),
+    el("span", { id: "sync-lbl", text: `sync toolset (${r.sync ? `to ${ROLE_TOOLSET[r.pick] || "coding"}` : "keep " + bot.toolset})` }),
+  ]) : null;
+  const note = r.scope === "bot"
+    ? `PATCH /v1/bots/:id. Applies at once with no approval and is recorded in the audit log as bot_role_updated. ${r.sync ? "The toolset follows the new role." : "The toolset stays as it is."}`
+    : "POST /v1/rooms/:id/members. Applies at once with no approval; the bot keeps its own role everywhere else, and its toolset in this room follows the room role.";
+  const apply = btn("Apply role", "btn-primary", () => swallow(applyBotRole(bot)));
+  apply.disabled = r.pick === cur;
+  const pop = el("div", { className: "popover down role-pop", attrs: { role: "dialog", "aria-label": `Set role for @${bot.name}` } }, [roles, scopeRow, sync, el("div", { className: "note faint small", text: note }), apply]);
+  pop.addEventListener("click", (e) => e.stopPropagation());
+  return pop;
+}
+
+async function applyBotRole(bot) {
+  const r = botsUi.role;
+  if (!r) return;
+  try {
+    if (r.scope === "bot") await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "PATCH", body: { role: r.pick, sync_toolset: r.sync } });
+    else await apiRequest(`/v1/rooms/${enc(r.scope)}/members`, { method: "POST", body: { bot: bot.id, role: r.pick } });
+    const where = r.scope === "bot" ? "" : ` in ${roomLabel(r.scope)}`;
+    closeRolePop();
+    await refreshBotsView();
+    showToast(`@${bot.name} is now ${r.pick}${where}`);
   } catch (err) { showToast(err.message, "error"); }
-  await loadBotSkills();
+}
+
+async function deleteBot(bot) {
+  try {
+    await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "DELETE" });
+    botsUi.confirmDelete = false;
+    showToast(`Deleted @${bot.name}`);
+    await refreshBots();
+    resetBotSelection();
+    await refreshBotsView();
+  } catch (err) { showToast(err.message, "error"); }
+}
+
+function renderBotHead() {
+  const host = document.getElementById("bot-head");
+  const bot = selectedBot();
+  if (!host || !bot) return;
+  const status = botStatusOf(bot);
+  const ms = botsUi.rooms.get(bot.id) || [];
+  const overrides = botOverrides(bot);
+  const tools = toolsetTools(bot.toolset);
+
+  const actions = el("div", { className: "bot-actions" });
+  if (bot.is_coordinator) {
+    actions.appendChild(el("span", { className: "faint small", text: "coordinator role is fixed" }));
+  } else {
+    const roleBtn = el("button", { type: "button", className: "sel btn", text: "Set role", attrs: { "aria-haspopup": "dialog", "aria-expanded": String(!!botsUi.role) } });
+    roleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (botsUi.role) closeRolePop(); else openRolePop(bot);
+      renderBotHead();
+    });
+    actions.appendChild(el("div", { className: "nr-pop-wrap" }, [roleBtn, botsUi.role ? rolePopNode(bot) : null]));
+  }
+  actions.appendChild(btn("Switch model", "sel", () => openModelSwitcher("bot", bot.id)));
+  if (!bot.is_coordinator) {
+    if (botsUi.confirmDelete) {
+      actions.append(btn(`Delete @${bot.name}`, "btn-danger", () => swallow(deleteBot(bot))), btn("Cancel", "sel btn-quiet", () => { botsUi.confirmDelete = false; renderBotHead(); }));
+    } else {
+      actions.appendChild(btn("Delete bot", "sel btn-quiet", () => { botsUi.confirmDelete = true; renderBotHead(); }));
+    }
+  }
+
+  const policy = el("div", { className: "nr-seg", attrs: { role: "group", "aria-label": "Approval policy" } }, ["strict", "balanced", "auto"].map((p) => {
+    const b = el("button", { type: "button", className: "sel", text: p, attrs: { "aria-pressed": String(bot.approval_policy === p) } });
+    b.addEventListener("click", async () => {
+      if (bot.approval_policy === p) return;
+      try { await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "PATCH", body: { approval_policy: p } }); showToast(`@${bot.name} approval policy is now ${p}`); await refreshBotsView(); }
+      catch (err) { showToast(err.message, "error"); }
+    });
+    return b;
+  }));
+  const cell = (k, ...kids) => el("div", { className: "ib-cell" }, [el("div", { className: "ib-label mono", text: k }), ...kids]);
+  const val = (t, dim) => el("div", { className: `mono small${dim ? " faint" : ""}`, text: t });
+  const fallbacks = bot.fallback_models || [];
+
+  host.replaceChildren(
+    el("div", { className: "bot-id" }, [
+      el("span", { className: "avatar lg", attrs: { "aria-hidden": "true" }, text: botInitial(bot.name) }),
+      el("div", { className: "bot-title" }, [
+        el("div", { className: "l1" }, [el("h2", { className: "bot-name", text: `@${bot.name}` }), el("span", { className: "muted", text: bot.role }), el("span", { className: "bot-status" }, [el("span", { className: statusDot(status), attrs: { "aria-hidden": "true" } }), status])]),
+        el("div", { className: "bot-rooms" }, ms.length ? ms.map((m) => el("span", { className: "bot-room" }, [
+          el("span", { className: "mono muted", text: roomLabel(m.room.id) || `#${m.room.name}` }),
+          overrides.includes(m) ? el("span", { className: "faint-tag", text: `room override: ${m.role}` }) : null,
+        ])) : [el("span", { text: "Not a member of any room" })]),
+      ]),
+      actions,
+    ]),
+    el("div", { className: "ib-grid" }, [
+      cell("model", val(bot.model)),
+      cell("fast_model", val(bot.fast_model || "not set", !bot.fast_model)),
+      cell("fallback_models", val(fallbacks.length ? fallbacks.join(", ") : "none", !fallbacks.length)),
+      cell("engine", val(bot.engine === "acp" ? `acp · harness ${bot.acp_harness || "opencode"}` : bot.engine || "native")),
+      cell("toolset", val(bot.toolset)),
+      cell("approval_policy", policy),
+      cell("workspace_path", val(bot.workspace_path || "not set", !bot.workspace_path)),
+    ]),
+    el("div", { className: "bot-tools" }, [
+      el("div", { className: "ib-label", text: `Tools in ${bot.toolset} · ${tools.length}` }),
+      el("p", { className: "mono", text: tools.join(", ") }),
+      ...overrides.map((m) => el("div", { className: "faint small" }, [`In ${roomLabel(m.room.id) || `#${m.room.name}`} the room role ${m.role} applies: toolset `, el("span", { className: "mono", text: ROLE_TOOLSET[m.role] || "coding" }), ", model unchanged."])),
+    ]),
+  );
+}
+
+async function ensureBotProfile(bot) {
+  if (botsUi.profile && botsUi.profile.botId === bot.id) return botsUi.profile;
+  const prof = await apiRequest(`/v1/bots/${enc(bot.id)}/profile`);
+  botsUi.profile = { botId: bot.id, soul: prof.soul || "", memory: prof.memory || "", saved: { soul: prof.soul || "", memory: prof.memory || "" }, msg: {} };
+  return botsUi.profile;
+}
+
+async function renderBotPanel() {
+  const host = document.getElementById("bot-panel");
+  const bot = selectedBot();
+  if (!host || !bot) return;
+  const tab = botsUi.tab;
+  const stale = () => !document.getElementById("bot-panel") || selectedBot() !== bot || botsUi.tab !== tab;
+  try {
+    if (tab === "soul" || tab === "memory") {
+      const prof = await ensureBotProfile(bot);
+      if (stale()) return;
+      host.replaceChildren(...profileEditorNodes(bot, prof, tab));
+    } else if (tab === "skills") {
+      host.replaceChildren(el("div", { className: "empty", text: "Loading skills…" }));
+      await loadBotSkills();
+    } else if (tab === "recall") {
+      host.replaceChildren(...recallNodes(bot));
+    } else {
+      host.replaceChildren(el("div", { className: "empty", text: "Loading usage…" }));
+      if (!botsUi.usage || botsUi.usage.botId !== bot.id) botsUi.usage = { botId: bot.id, stats: await apiRequest(`/v1/stats?bot_id=${enc(bot.id)}`) };
+      if (stale()) return;
+      host.replaceChildren(...usageNodes(bot, botsUi.usage.stats));
+    }
+  } catch (err) {
+    if (!stale()) host.replaceChildren(el("div", { className: "note", text: err.message }));
+  }
+}
+
+// SOUL.md / MEMORY.md: PUT /v1/bots/:id/profile with only the file being edited.
+function profileEditorNodes(bot, prof, kind) {
+  const file = kind === "soul" ? "SOUL.md" : "MEMORY.md";
+  const blurb = kind === "soul" ? "persona and standing instructions" : "what the bot keeps across threads";
+  const ta = el("textarea", { className: "field code", value: prof[kind], attrs: { rows: 14, "aria-label": file } });
+  const status = el("span", { className: "note", attrs: { role: "status" }, text: prof.msg[kind] || "" });
+  const paintDirty = () => { if (ta.value !== prof.saved[kind]) status.textContent = "Unsaved changes"; else status.textContent = prof.msg[kind] || ""; };
+  ta.addEventListener("input", () => { prof[kind] = ta.value; paintDirty(); });
+  const save = btn("Save", "btn-primary", async () => {
+    save.disabled = true;
+    try {
+      const res = await apiRequest(`/v1/bots/${enc(bot.id)}/profile`, { method: "PUT", body: { [kind]: ta.value } });
+      if (res[kind] !== undefined) ta.value = res[kind];
+      prof[kind] = ta.value; prof.saved[kind] = ta.value;
+      prof.msg[kind] = res.redacted ? "Saved (secrets redacted)" : "Saved";
+      status.textContent = prof.msg[kind];
+      showToast(`${file} saved`);
+    } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
+    save.disabled = false;
+  });
+  return [
+    el("label", { className: "ib-label", text: `${file} · ${blurb}`, attrs: { for: "bot-ta" } }),
+    Object.assign(ta, { id: "bot-ta" }),
+    el("div", { className: "toolbar" }, [save, status]),
+    el("div", { className: "note faint small", text: "Writes are always scanned for secrets and prompt injection: secrets are redacted before saving, unsafe content is rejected." }),
+  ];
 }
 
 async function loadBotSkills() {
-  const host = document.getElementById("bot-skills");
-  const botId = state.selectedBotId;
-  if (!host || !botId) return;
-  const res = await apiRequest(`/v1/bots/${encodeURIComponent(botId)}/skills`);
+  const bot = selectedBot();
+  const host = document.getElementById("bot-panel");
+  if (!host || !bot || botsUi.tab !== "skills") return;
+  const res = await apiRequest(`/v1/bots/${enc(bot.id)}/skills`);
+  if (!document.getElementById("bot-panel") || selectedBot() !== bot || botsUi.tab !== "skills") return;
   const skills = res.skills || [];
-  const kids = [el("h2", { className: "section-title" }, ["Learned skills", el("span", { className: "n", text: String(skills.length) })])];
+  const why = !bot.fast_model ? " This bot has no fast_model, so nothing is distilled." : bot.learning_enabled === false ? " Learning is off for this bot." : "";
+  const kids = [el("p", { className: "note faint small", text: `Distilled automatically after a turn with 4+ tool calls, by the bot's fast_model. Skills are not created or edited here, only archived.${why}` })];
   if (!skills.length) kids.push(el("div", { className: "empty", text: "No distilled skills yet for this bot." }));
   for (const sk of skills) {
     const slug = skillSlugFromSummary(sk);
-    kids.push(el("div", { className: "card" }, [
-      el("div", { className: "card-head" }, [el("strong", { text: sk.name }), el("span", { className: "spacer" }, [btn("Archive", "btn-sm btn-quiet", () => archiveSkill(botId, slug))])]),
-      sk.description ? el("div", { className: "note", text: sk.description }) : null,
-      el("code", { className: "note", text: sk.path }),
+    kids.push(el("div", { className: "row-card" }, [
+      el("div", { className: "grow" }, [
+        el("div", { className: "mono t", text: sk.name }),
+        sk.description ? el("div", { className: "muted d", text: sk.description }) : null,
+        el("div", { className: "faint small mono", text: sk.path }),
+      ]),
+      btn("Archive", "sel btn-quiet", () => swallow(archiveSkill(bot.id, slug))),
     ]));
   }
   host.replaceChildren(...kids);
@@ -2376,88 +2702,197 @@ async function loadBotSkills() {
 
 async function archiveSkill(botId, slug) {
   try {
-    await apiRequest(`/v1/bots/${encodeURIComponent(botId)}/skills/${encodeURIComponent(slug)}/archive`, { method: "POST" });
+    await apiRequest(`/v1/bots/${enc(botId)}/skills/${enc(slug)}/archive`, { method: "POST" });
     showToast(`Archived skill '${slug}'`);
     await loadBotSkills();
   } catch (err) { showToast(err.message, "error"); }
 }
 
-// ============================================================ Blackboard (+ USER.md)
-async function viewBlackboard() {
-  const sel = groupSelect(() => { state.selectedBbDoc = null; swallow(loadBlackboardDocs()); });
-  setHead("Blackboard", { actions: [sel] });
-  const v = mountView();
-  v.appendChild(el("div", { className: "grid-2" }, [
-    el("div", { className: "stack" }, [
-      el("div", { className: "list-pane", id: "bb-docs", attrs: { role: "listbox", "aria-label": "Documents" } }),
-      el("form", { id: "bb-new-doc", className: "toolbar" }, [el("input", { type: "text", id: "bb-new-name", attrs: { placeholder: "NEW_DOC.md", "aria-label": "New document name" } }), el("button", { type: "submit", className: "btn btn-sm", text: "Add" })]),
+// Recall: GET /v1/bots/:id/recall?q=  (FTS5 over the bot's messages).
+function recallNodes(bot) {
+  const input = el("input", { type: "text", className: "recall-q", value: botsUi.recallQ, attrs: { placeholder: "Search this bot's history", "aria-label": "Search this bot's history", autocomplete: "off" } });
+  const results = el("div", { className: "stack", id: "recall-results", attrs: { "aria-live": "polite" } });
+  const run = async () => {
+    const q = input.value.trim();
+    botsUi.recallQ = input.value;
+    if (!q) { botsUi.recall = null; paintRecall(results); return; }
+    try {
+      const res = await apiRequest(`/v1/bots/${enc(bot.id)}/recall?q=${enc(q)}&limit=20`);
+      if (selectedBot() !== bot || input.value.trim() !== q) return;
+      botsUi.recall = { q, hits: res.hits || [] };
+    } catch (err) { botsUi.recall = { q, error: err.message, hits: [] }; }
+    paintRecall(results);
+  };
+  input.addEventListener("input", () => { clearTimeout(botsUi.recallTimer); botsUi.recallTimer = setTimeout(() => swallow(run()), 250); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(botsUi.recallTimer); swallow(run()); } });
+  paintRecall(results);
+  return [el("label", { className: "ib-label", text: `Recall · full-text search over @${bot.name}'s messages` }), input, results];
+}
+
+function paintRecall(host) {
+  const r = botsUi.recall;
+  if (!r) { host.replaceChildren(el("div", { className: "empty", text: "Type to search what this bot has said and heard." })); return; }
+  if (r.error) { host.replaceChildren(el("div", { className: "note", text: r.error })); return; }
+  if (!r.hits.length) { host.replaceChildren(el("div", { className: "empty", text: "No matching messages." })); return; }
+  host.replaceChildren(...r.hits.map((h) => {
+    const m = h.message || {};
+    const where = [m.room_id ? roomLabel(m.room_id) || "room" : m.thread_id ? `thread ${shortId(m.thread_id)}` : "", m.sender_type === "user" ? "user" : m.role, fmtAgo(m.created_at)].filter(Boolean).join(" · ");
+    return el("div", { className: "row-card col" }, [el("div", { className: "faint small mono", text: where }), el("div", { className: "muted d", text: truncate(m.content, 400) })]);
+  }));
+}
+
+function usageNodes(bot, s) {
+  const m = (k, v) => el("div", { className: "su-m" }, [el("span", { className: "k", text: k }), el("span", { className: "v", text: String(v) })]);
+  return [
+    el("div", { className: "ib-label", text: `GET /v1/stats?bot_id=${bot.name} · all-time totals for this bot` }),
+    el("div", { className: "su-metrics" }, [
+      m("estimated_usd", fmtUsd(s.estimated_usd)), m("cache_hit_pct", `${Number(s.cache_hit_pct || 0).toFixed(1)}%`),
+      m("input_tokens", fmtCount(s.input_tokens)), m("output_tokens", fmtCount(s.output_tokens)),
+      m("cache_read_tokens", fmtCount(s.cache_read_tokens)), m("cache_write_tokens", fmtCount(s.cache_write_tokens)),
+      m("message_count", s.message_count ?? 0),
     ]),
-    el("div", { className: "stack bb-editor", id: "bb-editor" }),
+  ];
+}
+
+// ============================================================ Blackboard (+ USER.md)
+const bbUi = { dirty: false, newOpen: false, open: "" };
+
+async function viewBlackboard() {
+  setHead("Blackboard", { ruled: true });
+  const head = $("main-head");
+  const chips = el("div", { className: "chips", id: "bb-groups", attrs: { role: "group", "aria-label": "Group" } });
+  head.append(chips, el("span", { className: "sub", text: "Shared by every room in the group" }));
+  const paintChips = () => chips.replaceChildren(...state.groups.map((g) => el("button", { type: "button", className: "sel chip", text: g.name, attrs: { "aria-pressed": String(g.id === state.selectedGroupId) }, onClick: () => {
+    if (g.id === state.selectedGroupId) return;
+    state.selectedGroupId = g.id; state.selectedBbDoc = null; bbUi.dirty = false; bbUi.newOpen = false;
+    paintChips(); swallow(loadBlackboardDocs());
+  } })));
+  paintChips();
+  const scroll = $("main-scroll");
+  scroll.className = "pane main-scroll flush";
+  scroll.replaceChildren(el("div", { className: "inbox", id: "bb-body" }, [
+    el("section", { className: "inbox-list", attrs: { "aria-label": "Documents" } }, [
+      el("div", { className: "bb-list-head" }, [el("span", { id: "bb-list-title", text: "Docs" }), el("span", { className: "spacer" }), btn("+ Doc", "sel btn-sm", () => { bbUi.newOpen = !bbUi.newOpen; paintBbNew(); })]),
+      el("div", { id: "bb-new" }),
+      el("div", { className: "inbox-rows pane", id: "bb-docs", attrs: { role: "listbox", "aria-label": "Documents" } }),
+    ]),
+    el("section", { className: "inbox-detail pane", attrs: { "aria-label": "Document" } }, [
+      el("div", { className: "ib-inner", id: "bb-editor" }),
+      el("div", { className: "ib-inner bb-user", id: "user-md" }),
+    ]),
   ]));
-  v.appendChild(el("section", { className: "stack", id: "user-md" }));
-  $("bb-new-doc").addEventListener("submit", async (e) => {
+  paintBbNew();
+  await Promise.all([loadBlackboardDocs(), loadUserMemory()]);
+}
+
+function paintBbNew() {
+  const host = document.getElementById("bb-new");
+  if (!host) return;
+  if (!bbUi.newOpen) { host.replaceChildren(); return; }
+  const input = el("input", { type: "text", className: "mono", attrs: { placeholder: "NEW_DOC.md", "aria-label": "New document name" } });
+  const form = el("form", { className: "bb-new-form" }, [input, el("button", { type: "submit", className: "btn btn-sm btn-primary", text: "Create" })]);
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = $("bb-new-name").value.trim();
+    const name = input.value.trim();
     if (!state.selectedGroupId || !name) return;
     try {
-      await apiRequest(`/v1/groups/${encodeURIComponent(state.selectedGroupId)}/blackboard/${encodeURIComponent(name)}`, { method: "PUT", body: { content: `# ${name}\n\n`, actor: "user" } });
-      state.selectedBbDoc = name;
-      $("bb-new-name").value = "";
+      await apiRequest(`/v1/groups/${enc(state.selectedGroupId)}/blackboard/${enc(name)}`, { method: "PUT", body: { content: `# ${name}\n\n`, actor: "user" } });
+      state.selectedBbDoc = name; bbUi.newOpen = false; bbUi.dirty = false;
+      paintBbNew();
       await loadBlackboardDocs();
       showToast(`Created ${name}`);
     } catch (err) { showToast(err.message, "error"); }
   });
-  await Promise.all([loadBlackboardDocs(), loadUserMemory()]);
+  host.replaceChildren(form);
+  input.focus();
 }
 
-async function loadBlackboardDocs() {
+async function loadBlackboardDocs(opts = {}) {
   const list = document.getElementById("bb-docs");
   const editor = document.getElementById("bb-editor");
   if (!list) return;
   const gid = state.selectedGroupId;
+  const grp = gid ? getGroupById(gid) : null;
+  const title = document.getElementById("bb-list-title");
+  if (title) title.textContent = grp ? `Docs · ${grp.name}` : "Docs";
   if (!gid) { list.replaceChildren(); editor.replaceChildren(el("div", { className: "empty", text: "Create or spawn a group first." })); return; }
-  const res = await apiRequest(`/v1/groups/${encodeURIComponent(gid)}/blackboard`);
+  const res = await apiRequest(`/v1/groups/${enc(gid)}/blackboard`);
+  if (gid !== state.selectedGroupId || !document.getElementById("bb-docs")) return;
   const docs = res.docs || [];
-  if (!docs.some((d) => d.name === state.selectedBbDoc)) state.selectedBbDoc = docs.length ? docs[0].name : null;
+  if (!docs.some((d) => d.name === state.selectedBbDoc)) { state.selectedBbDoc = docs.length ? docs[0].name : null; bbUi.dirty = false; }
   list.replaceChildren(...docs.map((d) => {
-    const b = el("button", { type: "button", className: "sel list-item", attrs: { role: "option", "aria-current": d.name === state.selectedBbDoc ? "true" : null } }, [
-      el("span", { className: "mono", text: d.name }), d.locked ? el("span", { className: "meta", text: "locked" }) : null,
+    const b = el("button", { type: "button", className: "sel inbox-row", attrs: { role: "option", "aria-current": d.name === state.selectedBbDoc ? "true" : "false" } }, [
+      el("span", { className: "r1" }, [el("span", { className: "mono t", text: d.name }), d.locked ? el("span", { className: "tag", text: "Locked" }) : null]),
+      el("span", { className: "src", text: `v${d.version || 1}${d.updated_by ? ` · ${d.updated_by}` : ""}` }),
     ]);
-    b.addEventListener("click", () => { state.selectedBbDoc = d.name; for (const x of list.children) x.setAttribute("aria-current", x === b ? "true" : "false"); swallow(showBlackboardDoc(gid, d.name)); });
+    b.addEventListener("click", () => {
+      if (d.name === state.selectedBbDoc) return;
+      if (bbUi.dirty && !window.confirm("Discard unsaved changes to this document?")) return;
+      state.selectedBbDoc = d.name; bbUi.dirty = false;
+      for (const x of list.children) x.setAttribute("aria-current", x === b ? "true" : "false");
+      swallow(showBlackboardDoc(gid, d.name));
+    });
     return b;
   }));
-  if (state.selectedBbDoc) await showBlackboardDoc(gid, state.selectedBbDoc);
-  else editor.replaceChildren(el("div", { className: "empty", text: "No documents in this group yet." }));
+  if (!state.selectedBbDoc) { editor.replaceChildren(el("div", { className: "empty", text: "No documents in this group yet. Use + Doc to add one." })); return; }
+  // A change made elsewhere never overwrites text being edited here.
+  if (opts.fromEvent && bbUi.dirty && bbUi.open === `${gid}/${state.selectedBbDoc}`) {
+    const st = document.getElementById("bb-status");
+    if (st) st.textContent = "Changed elsewhere. Saving overwrites it.";
+    return;
+  }
+  await showBlackboardDoc(gid, state.selectedBbDoc);
 }
 
-async function showBlackboardDoc(gid, name) {
+async function showBlackboardDoc(gid, name, keepText) {
   const editor = document.getElementById("bb-editor");
-  const doc = await apiRequest(`/v1/groups/${encodeURIComponent(gid)}/blackboard/${encodeURIComponent(name)}`);
-  const ta = el("textarea", { className: "field code", value: doc.content || "", attrs: { "aria-label": `${doc.name} content` } });
-  ta.rows = 18;
-  const status = el("span", { className: "note" });
+  if (!editor) return;
+  const doc = await apiRequest(`/v1/groups/${enc(gid)}/blackboard/${enc(name)}`);
+  if (gid !== state.selectedGroupId || name !== state.selectedBbDoc || !document.getElementById("bb-editor")) return;
+  bbUi.open = `${gid}/${name}`;
+  const ta = el("textarea", { className: "field code", value: keepText !== undefined ? keepText : doc.content || "", attrs: { rows: 20, "aria-label": `${doc.name} content` } });
+  const status = el("span", { className: "note", id: "bb-status", attrs: { role: "status" } });
+  const paint = () => { bbUi.dirty = ta.value !== (doc.content || ""); status.textContent = bbUi.dirty ? "Unsaved changes" : ""; };
+  paint();
+  ta.addEventListener("input", paint);
+  const base = `/v1/groups/${enc(gid)}/blackboard/${enc(name)}`;
   const save = btn("Save", "btn-primary", async () => {
+    save.disabled = true;
     try {
-      await apiRequest(`/v1/groups/${encodeURIComponent(gid)}/blackboard/${encodeURIComponent(name)}`, { method: "PUT", body: { content: ta.value, actor: "user" } });
-      showToast("Document saved");
-      await showBlackboardDoc(gid, name);
+      const res = await apiRequest(base, { method: "PUT", body: { content: ta.value, actor: "user" } });
+      bbUi.dirty = false;
+      showToast(`Saved ${doc.name} (v${(res.doc && res.doc.version) || "?"})`);
+      await loadBlackboardDocs();
     } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
+    save.disabled = false;
   });
   const lock = btn(doc.locked ? "Unlock" : "Lock", "sel", async () => {
     try {
-      await apiRequest(`/v1/groups/${encodeURIComponent(gid)}/blackboard/${encodeURIComponent(name)}/lock`, { method: "POST", body: { locked: !doc.locked, actor: "user" } });
-      await loadBlackboardDocs();
+      await apiRequest(`${base}/lock`, { method: "POST", body: { locked: !doc.locked, actor: "user" } });
+      const keep = bbUi.dirty ? ta.value : undefined;
+      const prevDirty = bbUi.dirty;
+      await loadBlackboardDocsKeep(gid, name, keep, prevDirty);
     } catch (err) { showToast(err.message, "error"); }
   });
   editor.replaceChildren(
-    el("div", { className: "card-head" }, [
-      el("strong", { className: "mono", text: doc.name }),
-      doc.locked ? el("span", { className: "tag warn", text: "Locked · read-only for bots" }) : null,
-      el("span", { className: "faint mono", text: `v${doc.version || 1}${doc.updated_by ? ` · ${doc.updated_by}` : ""}` }),
-      el("span", { className: "spacer toolbar" }, [lock, save]),
+    el("div", { className: "bb-head" }, [
+      el("h2", { className: "bb-name mono", text: doc.name }),
+      doc.locked ? el("span", { className: "tag", text: "Locked" }) : null,
+      el("span", { className: "faint mono small", text: `v${doc.version || 1} · updated_by ${doc.updated_by || "unknown"}${doc.updated_at ? ` · ${fmtAgo(doc.updated_at)}` : ""}` }),
+      el("span", { className: "head-actions" }, [lock, save]),
     ]),
+    doc.locked ? el("p", { className: "note", text: "Read-only for bots; you can edit. Bots that try to write get \"locked (human-writable only)\"." }) : null,
     ta, status,
   );
+}
+
+// Refreshes the list after a lock change and re-shows the doc, keeping unsaved text.
+async function loadBlackboardDocsKeep(gid, name, keepText, wasDirty) {
+  await loadBlackboardDocs({ fromEvent: false });
+  if (wasDirty && keepText !== undefined) {
+    const ta = document.querySelector("#bb-editor textarea");
+    if (ta) { ta.value = keepText; ta.dispatchEvent(new Event("input")); }
+  }
 }
 
 async function loadUserMemory() {
@@ -2476,7 +2911,7 @@ async function loadUserMemory() {
   });
   host.replaceChildren(
     el("h2", { className: "section-title", text: "Shared user memory (USER.md)" }),
-    el("div", { className: "note", text: "Visible to every bot. Editable; secrets are redacted on save." }),
+    el("div", { className: "note", text: "Not a blackboard doc. One USER.md visible to every bot, in every group. Secrets are redacted on save." }),
     ta, el("div", { className: "toolbar" }, [save, status]),
   );
 }
@@ -2840,27 +3275,207 @@ function openNewRoomDialog(initialMode = "blank") {
   if (f.group && f.group !== "__new") loadDocs();
 }
 
+// New bot dialog (NewBot mockup). POST /v1/bots {name, engine, acp_harness, model, fast_model, fallback_models,
+// toolset, approval_policy, workspace_path}; role is not offered (new bots are implementers), rooms are joined
+// afterwards with POST /v1/rooms/:id/members (the member role defaults to the bot's role).
+const NEWBOT_TOOLSETS = [
+  ["coding", "Read, write and edit files, run_shell, http_fetch, connectors, browser, memory, skill_save, draft_create, request_handoff, set_role, plus send_to_room, blackboard and task_update."],
+  ["readonly", "read_file, list_dir, glob, grep, memory_read, recall_history, blackboard_read, set_role. Cannot change files."],
+  ["research", "Coding without write_file, edit_file and run_shell: reads, searches, http_fetch, connectors, browser, notes, drafts, set_role."],
+];
+const NEWBOT_POLICIES = [
+  ["strict", "Strict", "Asks for most actions."],
+  ["balanced", "Balanced", "Default. Asks per the rules and auto-review in rules.toml."],
+  ["auto", "Auto", "Runs without asking, except what rules.toml never allows."],
+];
+
 function openBotModal() {
-  const name = el("input", { type: "text", attrs: { required: true, placeholder: "api-dev" } });
-  const role = el("select", { className: "sel-input" }, BOT_ROLES.map((r) => el("option", { value: r, text: r })));
-  role.value = "implementer";
-  const model = el("input", { type: "text", attrs: { list: "model-list", placeholder: "(default)" } });
-  const dl = el("datalist", { id: "model-list" }, modelChoices().map((m) => el("option", { value: m })));
-  formDialog({
-    title: "New bot", submitLabel: "Create bot",
-    fields: [fieldRow("Name", name), fieldRow("Role", role), el("div", {}, [fieldRow("Model", model), dl])],
-    onSubmit: async (dlg) => {
-      const body = { name: name.value.trim(), role: role.value };
-      if (model.value.trim()) body.model = model.value.trim();
-      const created = await apiRequest("/v1/bots", { method: "POST", body });
-      dlg.close();
+  const f = { name: "", engine: "native", harness: "", model: "", fast: "", fbs: [], toolset: "coding", policy: "balanced", workspace: "", rooms: new Set(), open: "", q: "", busy: false, done: null };
+  const body = el("div", { className: "nr nb" });
+  const footer = el("div", { className: "dialog-foot" });
+  const slug = () => f.name.trim();
+  const nameError = () => {
+    const n = slug();
+    if (!n) return "";
+    if (!/^[A-Za-z0-9_-]+$/.test(n) || n === "bulk-model") return "Use letters, digits, - and _ only.";
+    if (state.bots.some((b) => b.name === n)) return `@${n} already exists.`;
+    return "";
+  };
+  const canCreate = () => !!slug() && !nameError() && !f.busy;
+  const section = (title) => el("h3", { className: "nr-h", text: title });
+  const seg = (items, cur, pick, aria) => el("div", { className: "nr-seg", attrs: { role: "group", "aria-label": aria } }, items.map(([key, label, mono]) => {
+    const b = el("button", { type: "button", className: `sel${mono ? " mono" : ""}`, text: label, attrs: { "aria-pressed": String(cur === key) } });
+    b.addEventListener("click", (e) => { e.stopPropagation(); pick(key); });
+    return b;
+  }));
+
+  // Model picker: catalog from /v1/models when cached, otherwise a free-text field (aliases like @fast work too).
+  const modelField = (id, label, getV, setV, { blank, rank } = {}) => {
+    const choices = modelChoices();
+    if (!choices.length) {
+      const input = el("input", { type: "text", className: "mono", value: getV(), attrs: { placeholder: blank, "aria-label": label, autocomplete: "off" } });
+      input.addEventListener("input", () => setV(input.value.trim()));
+      return input;
+    }
+    const open = f.open === id;
+    const trigger = el("button", { type: "button", className: "sel nb-model", attrs: { "aria-haspopup": "listbox", "aria-expanded": String(open), "aria-label": label } }, [
+      el("span", { className: `mono${getV() ? "" : " faint"}`, text: getV() || blank }), icon("chevron", 14),
+    ]);
+    trigger.addEventListener("click", (e) => { e.stopPropagation(); f.open = open ? "" : id; f.q = ""; render(); });
+    const wrap = el("div", { className: "nr-pop-wrap grow" }, [trigger]);
+    if (open) {
+      const search = el("input", { type: "text", attrs: { placeholder: "Search models, or type another and press Enter", "aria-label": `Search models for ${label}`, autocomplete: "off" }, value: f.q });
+      const list = el("div", { className: "nb-opts", attrs: { role: "listbox", "aria-label": `${label} options` } });
+      const pick = (v) => { setV(v); f.open = ""; f.q = ""; render(); };
+      const paintList = () => {
+        const q = f.q.trim().toLowerCase();
+        const items = [["", blank, !getV()], ...choices.filter((c) => !q || c.toLowerCase().includes(q)).slice(0, 120).map((c) => [c, c, getV() === c])];
+        list.replaceChildren(...items.map(([v, text, cur]) => {
+          const o = el("button", { type: "button", className: "sel opt", text, attrs: { role: "option", "aria-selected": String(cur) } });
+          o.addEventListener("click", (e) => { e.stopPropagation(); pick(v); });
+          return o;
+        }));
+      };
+      search.addEventListener("input", () => { f.q = search.value; paintList(); });
+      search.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); const v = search.value.trim(); if (v) pick(v); } });
+      paintList();
+      const pop = el("div", { className: "popover down nb-pop" }, [search, list]);
+      pop.addEventListener("click", (e) => e.stopPropagation());
+      wrap.appendChild(pop);
+    }
+    return wrap;
+  };
+
+  const paintFoot = () => {
+    footer.replaceChildren();
+    if (f.done) { footer.append(el("span", { className: "nr-summary" }), btn("Close", "btn-primary", () => dlg.close())); return; }
+    const b = el("button", { type: "button", className: "btn btn-primary", text: f.busy ? "Creating…" : "Create bot" });
+    b.disabled = !canCreate();
+    b.addEventListener("click", () => swallow(create()));
+    footer.append(el("span", { className: "nr-summary", text: slug() ? `@${slug()} · implementer · ${f.rooms.size} room${f.rooms.size === 1 ? "" : "s"}` : "Name your bot to continue" }), btn("Cancel", "sel", () => dlg.close()), b);
+  };
+
+  const render = () => {
+    if (f.done) { renderDone(); paintFoot(); return; }
+    const nameInput = el("input", { type: "text", className: "mono", value: f.name, attrs: { placeholder: "api-dev", "aria-label": "Name", autocomplete: "off" } });
+    const hint = el("div", { className: "hint" });
+    const paintHint = () => { const e = nameError(); hint.className = `hint${e ? " bad" : ""}`; hint.replaceChildren(...(e ? [e] : ["Mention it as ", el("span", { className: "mono", text: `@${slug() || "api-dev"}` })])); };
+    paintHint();
+    nameInput.addEventListener("input", () => { f.name = nameInput.value; paintHint(); paintFoot(); });
+
+    const kids = [
+      section("Name"),
+      el("div", { className: "field-row" }, [nameInput, hint]),
+      section("Engine"),
+      seg([["native", "Native"], ["acp", "ACP agent"]], f.engine, (k) => { f.engine = k; render(); }, "Engine"),
+    ];
+    if (f.engine === "acp") {
+      const harness = el("input", { type: "text", className: "mono", value: f.harness, attrs: { placeholder: "opencode", "aria-label": "ACP harness", autocomplete: "off" } });
+      harness.addEventListener("input", () => { f.harness = harness.value.trim(); });
+      kids.push(el("div", { className: "field-row" }, [harness, el("div", { className: "hint", text: "acp_harness: the external agent this bot drives. Empty uses opencode." })]));
+    } else {
+      kids.push(el("div", { className: "hint", text: "Native bots run Flora's own tool loop with the model below." }));
+    }
+    kids.push(
+      section("Model"),
+      el("div", { className: "field-row" }, [el("label", { text: "Model" }), modelField("main", "Model", () => f.model, (v) => { f.model = v; }, { blank: "Default for implementer (from config)" })]),
+      el("div", { className: "field-row" }, [el("label", { text: "Fast model" }), modelField("fast", "Fast model", () => f.fast, (v) => { f.fast = v; }, { blank: "None (no auto-review or skill distillation)" })]),
+      el("div", { className: "field-row" }, [el("label", { text: "Fallbacks" })]),
+    );
+    const fbRows = f.fbs.map((v, i) => el("div", { className: "nb-fb" }, [
+      el("span", { className: "faint mono small rank", text: String(i + 1) }),
+      modelField(`fb${i}`, `Fallback ${i + 1}`, () => f.fbs[i], (x) => { f.fbs[i] = x; }, { blank: "Choose a model" }),
+      iconButton("up", `Move fallback ${i + 1} up`, () => { if (i > 0) { [f.fbs[i - 1], f.fbs[i]] = [f.fbs[i], f.fbs[i - 1]]; render(); } }, i === 0 ? "dim" : ""),
+      iconButton("chevron", `Move fallback ${i + 1} down`, () => { if (i < f.fbs.length - 1) { [f.fbs[i + 1], f.fbs[i]] = [f.fbs[i], f.fbs[i + 1]]; render(); } }, i === f.fbs.length - 1 ? "dim" : ""),
+      iconButton("close", `Remove fallback ${i + 1}`, () => { f.fbs.splice(i, 1); render(); }),
+    ]));
+    kids.push(...(fbRows.length ? fbRows : [el("div", { className: "hint", text: "No fallbacks." })]));
+    kids.push(el("div", {}, [el("button", { type: "button", className: "sel nr-add", onClick: (e) => { e.stopPropagation(); f.fbs.push(""); render(); } }, [icon("plus", 14), "Add fallback"])]));
+    kids.push(el("div", { className: "hint", text: "fallback_models are tried in order when the model fails. fast_model is used for auto-review and skill distillation. Both are stored on this bot." }));
+
+    kids.push(
+      section("Access"),
+      el("div", { className: "nb-tools", attrs: { role: "group", "aria-label": "Toolset" } }, NEWBOT_TOOLSETS.map(([k, d]) => {
+        const b = el("button", { type: "button", className: "sel nb-tool", attrs: { "aria-pressed": String(f.toolset === k) } }, [el("span", { className: "mono nm", text: k }), el("span", { className: "muted d", text: d }), f.toolset === k ? icon("check", 14) : el("span", { className: "ck" })]);
+        b.addEventListener("click", (e) => { e.stopPropagation(); f.toolset = k; render(); });
+        return b;
+      })),
+      el("div", { className: "nb-policy" }, [el("span", { className: "muted", text: "Approval policy" }), seg(NEWBOT_POLICIES.map(([k, l]) => [k, l]), f.policy, (k) => { f.policy = k; render(); }, "Approval policy")]),
+      el("div", { className: "hint", text: NEWBOT_POLICIES.find((p) => p[0] === f.policy)[2] }),
+      section("Workspace"),
+    );
+    const ws = el("input", { type: "text", className: "mono", value: f.workspace, attrs: { placeholder: "(optional) ~/code/payments", "aria-label": "Workspace", autocomplete: "off" } });
+    ws.addEventListener("input", () => { f.workspace = ws.value.trim(); });
+    kids.push(el("div", { className: "field-row" }, [ws, el("div", { className: "hint", text: "workspace_path: the directory the bot works in." })]), section("Rooms"));
+    const groupName = (r) => (r.group_id && getGroupById(r.group_id) ? getGroupById(r.group_id).name : "");
+    kids.push(el("div", { className: "nb-rooms", attrs: { role: "group", "aria-label": "Rooms to join" } }, state.rooms.length ? state.rooms.map((r) => {
+      const on = f.rooms.has(r.id);
+      const b = el("button", { type: "button", className: "sel nb-check", attrs: { role: "checkbox", "aria-checked": String(on) } }, [
+        el("span", { className: `box${on ? " on" : ""}`, attrs: { "aria-hidden": "true" } }, on ? [icon("check", 12)] : []),
+        el("span", { className: "faint small", text: groupName(r) }), el("span", { className: "mono", text: `#${r.name}` }),
+      ]);
+      b.addEventListener("click", (e) => { e.stopPropagation(); if (on) f.rooms.delete(r.id); else f.rooms.add(r.id); render(); });
+      return b;
+    }) : [el("div", { className: "empty", text: "No rooms yet. You can add the bot to a room later." })]));
+    kids.push(el("div", { className: "hint", text: "A new bot is an implementer and joins each room with that role. The role can change later: the bot can call set_role, which you approve, or you can set it from its profile or with /role." }));
+    body.replaceChildren(...kids);
+    paintFoot();
+    const s = body.querySelector(".nb-pop input");
+    if (s) s.focus();
+  };
+
+  const renderDone = () => {
+    const d = f.done;
+    const first = d.added[0];
+    body.replaceChildren(
+      el("div", { className: "nb-done" }, [
+        el("div", { className: "t" }, [el("span", { className: "mono", text: `@${d.bot.name}` }), " is ready"]),
+        el("div", { className: "ib-label", text: d.added.length ? `Added to ${d.added.length} room${d.added.length === 1 ? "" : "s"}` : "Not added to any room yet" }),
+        ...d.added.map((r) => el("div", { className: "mono small", text: roomLabel(r.id) || `#${r.name}` })),
+        ...d.failed.map((x) => el("div", { className: "note", text: `Could not add to ${x}` })),
+        el("div", { className: "toolbar" }, [
+          first ? el("a", { className: "btn btn-primary", text: `Open #${first.name}`, attrs: { href: `#/room/${enc(first.id)}` }, onClick: () => dlg.close() }) : null,
+          el("a", { className: "btn sel", text: "View profile", attrs: { href: `#/bots/${enc(d.bot.id)}` }, onClick: () => dlg.close() }),
+          btn("Create another", "sel", () => { Object.assign(f, { name: "", model: "", fast: "", fbs: [], harness: "", rooms: new Set(), done: null }); render(); }),
+        ]),
+      ]),
+    );
+  };
+
+  const create = async () => {
+    if (!canCreate()) return;
+    const req = { name: slug(), engine: f.engine, toolset: f.toolset, approval_policy: f.policy };
+    if (f.engine === "acp" && f.harness) req.acp_harness = f.harness;
+    if (f.model) req.model = f.model;
+    if (f.fast) req.fast_model = f.fast;
+    const fbs = f.fbs.map((x) => x.trim()).filter(Boolean);
+    if (fbs.length) req.fallback_models = fbs;
+    if (f.workspace) req.workspace_path = f.workspace;
+    f.busy = true; paintFoot();
+    try {
+      const created = await apiRequest("/v1/bots", { method: "POST", body: req });
+      const added = []; const failed = [];
+      for (const r of state.rooms.filter((x) => f.rooms.has(x.id))) {
+        try { await apiRequest(`/v1/rooms/${enc(r.id)}/members`, { method: "POST", body: { bot: created.id } }); added.push(r); }
+        catch (err) { failed.push(`#${r.name}: ${err.message}`); }
+      }
+      f.busy = false;
+      f.done = { bot: created, added, failed };
+      await Promise.all([refreshBots(), refreshGroupsAndRooms()]);
       state.selectedBotId = created.id;
-      await refreshBots();
-      state.selectedBotId = created.id;
-      if (state.route.name === "bots") await renderRoute(true);
-      showToast(`Created bot @${created.name}`);
-    },
-  });
+      if (state.route.name === "bots") { resetBotSelection(); await refreshBotsView(); renderBotPane(); }
+      render();
+    } catch (err) {
+      f.busy = false;
+      paintFoot();
+      showToast(err.message, "error");
+    }
+  };
+
+  const dlg = openDialog({ title: "New bot", sub: "Give it a name, a model, what it can touch, and where it works.", body, wide: true, footer });
+  dlg.dialog.classList.add("nb-dialog");
+  body.addEventListener("click", () => { if (f.open) { f.open = ""; render(); } });
+  render();
 }
 
 function openModelSwitcher(scope = "bot", targetId = null) {
@@ -2901,7 +3516,7 @@ function openModelSwitcher(scope = "bot", targetId = null) {
       else await apiRequest("/v1/bots/bulk-model", { method: "POST", body: { all: true, model: m } });
       dlg.close();
       await refreshBots();
-      if (state.route.name === "bots") await renderRoute(true);
+      if (state.route.name === "bots") await refreshBotsView();
       showToast(`Updated model to ${m}`);
     },
   });
