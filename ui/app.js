@@ -611,7 +611,7 @@ function stopStream() {
 async function onRouteChange() {
   const next = parseHash();
   if (next.name === "settings") {
-    openSettings();
+    openSettings(next.arg);
     updateNavCurrent();
     // Keep the underlying view; if nothing rendered yet show chief.
     if (!state.rendered) { state.route = { name: "chief", arg: null }; await renderRoute(); }
@@ -2754,7 +2754,7 @@ function usageNodes(bot, s) {
   ];
 }
 
-// ============================================================ Blackboard (+ USER.md)
+// ============================================================ Blackboard
 const bbUi = { dirty: false, newOpen: false, open: "" };
 
 async function viewBlackboard() {
@@ -2778,11 +2778,10 @@ async function viewBlackboard() {
     ]),
     el("section", { className: "inbox-detail pane", attrs: { "aria-label": "Document" } }, [
       el("div", { className: "ib-inner", id: "bb-editor" }),
-      el("div", { className: "ib-inner bb-user", id: "user-md" }),
     ]),
   ]));
   paintBbNew();
-  await Promise.all([loadBlackboardDocs(), loadUserMemory()]);
+  await loadBlackboardDocs();
 }
 
 function paintBbNew() {
@@ -2895,27 +2894,6 @@ async function loadBlackboardDocsKeep(gid, name, keepText, wasDirty) {
   }
 }
 
-async function loadUserMemory() {
-  const host = document.getElementById("user-md");
-  if (!host) return;
-  const res = await apiRequest("/v1/memory/user");
-  const ta = el("textarea", { className: "field code", value: res.content || "", attrs: { rows: 8, "aria-label": "USER.md" } });
-  const status = el("span", { className: "note" });
-  const save = btn("Save USER.md", "", async () => {
-    try {
-      const r = await apiRequest("/v1/memory/user", { method: "PUT", body: { content: ta.value } });
-      ta.value = r.content || ta.value;
-      status.textContent = r.redacted ? "Saved (secrets redacted)" : "Saved";
-      showToast(r.redacted ? "USER.md saved with secret redaction" : "USER.md saved");
-    } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
-  });
-  host.replaceChildren(
-    el("h2", { className: "section-title", text: "Shared user memory (USER.md)" }),
-    el("div", { className: "note", text: "Not a blackboard doc. One USER.md visible to every bot, in every group. Secrets are redacted on save." }),
-    ta, el("div", { className: "toolbar" }, [save, status]),
-  );
-}
-
 // ============================================================ Standup
 // GET /v1/standup (all groups) or /v1/groups/:id/standup. Route arg preselects a group.
 async function viewStandup() {
@@ -2963,29 +2941,77 @@ async function loadStandup(groupId) {
 }
 
 // ============================================================ Telemetry
+// GET /v1/stats (+ ?bot_id=) for totals and the per-bot table. Group budgets compare
+// GET /v1/groups/:id/standup spend with the group's budget_usd_limit / budget_token_limit.
+function usageBar(pct, label) {
+  const p = Math.max(0, Math.min(100, pct));
+  return el("div", { className: "meter", attrs: { role: "img", "aria-label": label } }, [el("div", { className: `fill${p >= 90 ? " hot" : ""}`, attrs: { style: `width:${p}%` } })]);
+}
+
 async function viewTelemetry() {
-  setHead("Telemetry", { actions: [btn("Refresh", "sel btn-quiet", () => swallow(renderRoute(true)))] });
+  setHead("Telemetry", { actions: [el("span", { className: "faint small" }, ["Source: ", el("span", { className: "mono", text: "GET /v1/stats" }), ", totals over all messages"]), btn("Refresh", "sel btn-quiet", () => swallow(renderRoute(true)))] });
   const v = mountView();
-  const s = await apiRequest("/v1/stats");
+  const [s, per, standups] = await Promise.all([
+    apiRequest("/v1/stats"),
+    Promise.all(state.bots.map((b) => apiRequest(`/v1/stats?bot_id=${enc(b.id)}`).catch(() => null))),
+    Promise.all(state.groups.map((g) => apiRequest(`/v1/groups/${enc(g.id)}/standup`).catch(() => null))),
+  ]);
   state.stats = s;
-  const stat = (k, val) => el("div", { className: "stat" }, [el("span", { className: "k", text: k }), el("span", { className: "v", text: String(val) })]);
-  v.appendChild(el("div", { className: "stats-grid" }, [
-    stat("Estimated spend", fmtUsd(s.estimated_usd)), stat("Prompt cache hit", `${Number(s.cache_hit_pct || 0).toFixed(1)}%`),
-    stat("Input tokens", fmtCount(s.input_tokens)), stat("Output tokens", fmtCount(s.output_tokens)),
-    stat("Cache read tokens", fmtCount(s.cache_read_tokens)), stat("Cache write tokens", fmtCount(s.cache_write_tokens)),
-    stat("Messages", s.message_count ?? 0),
+  const tile = (k, big, sub) => el("div", { className: "stat" }, [el("span", { className: "k", text: k }), el("span", { className: "v", text: big }), el("span", { className: "s", text: sub })]);
+  const total = (s.input_tokens || 0) + (s.output_tokens || 0) + (s.cache_read_tokens || 0) + (s.cache_write_tokens || 0);
+  v.appendChild(el("section", { className: "stats-grid", attrs: { "aria-label": "Summary" } }, [
+    tile("Estimated cost", fmtUsd(s.estimated_usd), "estimated_usd"),
+    tile("Tokens", fmtCount(total), `${fmtCount(s.input_tokens)} input · ${fmtCount(s.output_tokens)} output · ${fmtCount((s.cache_read_tokens || 0) + (s.cache_write_tokens || 0))} cached`),
+    tile("Cache hit", `${Number(s.cache_hit_pct || 0).toFixed(0)}%`, `${fmtCount(s.cache_read_tokens)} read · ${fmtCount(s.cache_write_tokens)} written`),
+    tile("Messages", String(s.message_count ?? 0), "message_count"),
   ]));
-  v.appendChild(el("div", { className: "note faint", text: "All-time totals across every bot, not per session." }));
-  const per = await Promise.all(state.bots.map((b) => apiRequest(`/v1/stats?bot_id=${encodeURIComponent(b.id)}`).catch(() => null)));
-  const rows = state.bots.map((b, i) => ({ b, s: per[i] })).filter((r) => r.s);
+  v.appendChild(el("div", { className: "note faint small", text: "Cache hit = cache read / (input + cache read + cache write). Cost is the provider-reported estimate, so it is $0.00 for providers that report none. All-time totals across every bot." }));
+
+  // Group budgets: only groups with a limit get a bar; the rest show spend alone.
+  const rows = state.groups.map((g, i) => ({ g, st: standups[i] })).filter((r) => r.st);
   if (rows.length) {
-    const td = (t, cls) => el("td", { className: cls || "", text: t });
-    v.appendChild(el("section", { className: "stack" }, [
-      el("h2", { className: "section-title", text: "By bot" }),
-      el("table", { className: "tbl" }, [
-        el("thead", {}, [el("tr", {}, [el("th", { text: "Bot" }), el("th", { className: "num", text: "Spend" }), el("th", { className: "num", text: "In" }), el("th", { className: "num", text: "Out" }), el("th", { className: "num", text: "Cache" }), el("th", { className: "num", text: "Msgs" })])]),
-        el("tbody", {}, rows.map((r) => el("tr", {}, [td(`@${r.b.name}`), td(fmtUsd(r.s.estimated_usd), "num"), td(fmtCount(r.s.input_tokens), "num"), td(fmtCount(r.s.output_tokens), "num"), td(`${Number(r.s.cache_hit_pct || 0).toFixed(0)}%`, "num"), td(String(r.s.message_count ?? 0), "num")]))),
+    const budgetRow = (r) => {
+      const usd = Number(r.st.estimated_usd || 0), tok = Number(r.st.total_tokens || 0);
+      const lu = r.g.budget_usd_limit, lt = r.g.budget_token_limit;
+      const parts = [el("div", { className: "bud-head" }, [
+        el("span", { text: r.g.name }),
+        el("span", { className: "faint small", text: "group" }),
+        el("span", { className: "spacer" }),
+        el("span", { className: "num", text: lu != null ? `${fmtUsd(usd)} of ${fmtUsd(lu)}` : `${fmtUsd(usd)} · no USD limit` }),
+      ])];
+      if (lu != null && lu > 0) parts.push(usageBar((usd / lu) * 100, `${Math.round((usd / lu) * 100)} percent of the ${r.g.name} USD budget used`));
+      if (lt != null && lt > 0) {
+        parts.push(el("div", { className: "bud-head" }, [el("span", { className: "faint small", text: "tokens" }), el("span", { className: "spacer" }), el("span", { className: "num", text: `${fmtCount(tok)} of ${fmtCount(lt)}` })]));
+        parts.push(usageBar((tok / lt) * 100, `${Math.round((tok / lt) * 100)} percent of the ${r.g.name} token budget used`));
+      }
+      return el("div", { className: "bud" }, parts);
+    };
+    v.appendChild(el("section", { className: "stack tel-budgets" }, [
+      el("h2", { className: "section-title", text: "Budgets" }),
+      ...rows.map(budgetRow),
+      el("div", { className: "note faint small" }, ["Hard stop only: a room over its group or room budget is paused and emits ", el("span", { className: "mono", text: "budget_exceeded" }), ". Limits are set when a group or room is created."]),
+      el("div", { className: "tel-breakers" }, [
+        el("h3", { className: "section-title", text: "Circuit breakers" }),
+        el("div", { className: "kv" }, [el("span", { text: "Hop budget " }), el("span", { className: "faint small mono", text: "hop_budget_exceeded" }), el("span", { className: "spacer" }), el("span", { className: "mono small", text: "max_hops per room (default 12)" })]),
+        el("div", { className: "kv" }, [el("span", { text: "Ping-pong " }), el("span", { className: "faint small mono", text: "ping_pong_paused" }), el("span", { className: "spacer" }), el("span", { className: "mono small", text: "3 no-progress bounces" })]),
       ]),
+    ]));
+  }
+
+  const botRows = state.bots.map((b, i) => ({ b, s: per[i] })).filter((r) => r.s);
+  if (botRows.length) {
+    const td = (t, cls) => el("td", { className: cls || "", text: t });
+    const th = (t, cls) => el("th", { className: cls || "", text: t, attrs: { scope: "col" } });
+    v.appendChild(el("section", { className: "stack" }, [
+      el("div", { className: "toolbar" }, [el("h2", { className: "section-title", text: "By bot" }), el("span", { className: "faint small mono", text: "GET /v1/stats?bot_id=" })]),
+      el("div", { className: "tbl-wrap" }, [el("table", { className: "tbl" }, [
+        el("thead", {}, [el("tr", {}, [th("Bot"), th("Engine · model"), th("Provider"), th("Tokens", "num"), th("Cache", "num"), th("Cost", "num"), th("Msgs", "num")])]),
+        el("tbody", {}, botRows.map((r) => {
+          const u = r.s, all = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
+          const prov = r.b.provider_id || String(r.b.model || "").split("/")[0] || "";
+          return el("tr", {}, [td(`@${r.b.name}`), td(memberEngine(r.b), "mono dim"), td(prov, "mono dim"), td(fmtCount(all), "num"), td(`${Number(u.cache_hit_pct || 0).toFixed(0)}%`, "num"), td(fmtUsd(u.estimated_usd), "num"), td(String(u.message_count ?? 0), "num")]);
+        })),
+      ])]),
     ]));
   }
 }
@@ -3523,30 +3549,93 @@ function openModelSwitcher(scope = "bot", targetId = null) {
 }
 
 // ============================================================ settings modal
+// Sections follow Settings.dc.html. Live sections call the daemon API; the rest show the CLI
+// command or file path in faint mono because no HTTP endpoint exists for them. Deep link: #/settings/<section>.
 const SETTINGS_SECTIONS = [
-  { key: "general", label: "General", sub: "Daemon connection for this browser." },
-  { key: "appearance", label: "Appearance", sub: "How Flora looks. Stored in this browser." },
+  { key: "general", label: "General", sub: "Daemon connection for this browser, and what the daemon reports.", render: setGeneral, offline: true },
+  { key: "daemon", label: "Daemon", sub: "Where florad listens, how it is reached and how to stop it.", render: setDaemon },
+  { key: "providers", label: "Providers", sub: "Built-in and custom providers. Keys are set from the CLI, never from the browser.", render: setProviders },
+  { key: "models", label: "Models", sub: "The catalog your connected providers offer, and where defaults live.", render: setModels },
+  { key: "rules", label: "Rules & approvals", sub: "rules.toml, and each bot's approval policy.", render: setRules },
+  { key: "budgets", label: "Budgets", sub: "Limits live on groups and rooms, not in config.toml. A hit stops the turn and pauses the room.", render: setBudgets },
+  { key: "routines", label: "Routines & hooks", sub: "Scheduled and webhook-triggered runs. A webhook is a routine with a hook name.", render: setRoutines },
+  { key: "connectors", label: "Connectors", sub: "Declarative HTTP connectors from connectors/*.toml. Bots call them with connector_call.", render: setConnectors },
+  { key: "peers", label: "Peers", sub: "Other Flora daemons you federate with (peers.toml).", render: setPeers },
+  { key: "egress", label: "Egress & secrets", sub: "Credentials stay in the daemon. Bots only ever see surrogate tokens.", render: setEgress },
+  { key: "bridges", label: "Bridges", sub: "Telegram and Discord reach the daemon as inbound webhooks (bridges.toml).", render: setBridges },
+  { key: "memory", label: "Memory", sub: "What every bot knows about you, and where long-term memory is searched.", render: setMemory },
+  { key: "doctor", label: "Diagnostics", sub: "flora doctor checks the home folder and every integration.", render: setDoctor },
+  { key: "appearance", label: "Appearance", sub: "How Flora looks. Stored in this browser.", render: setAppearance, offline: true },
 ];
 let settingsSection = "general";
+let settingsToken = 0;
 
 function closeSettings() {
+  settingsToken++;
   closeModalsSilently();
   if (parseHash().name === "settings") window.location.hash = state.lastViewRoute && state.lastViewRoute !== "#/settings" ? state.lastViewRoute : "#/chief";
 }
 
 function openSettings(section) {
-  if (section) settingsSection = section;
+  if (section && SETTINGS_SECTIONS.some((s) => s.key === section)) settingsSection = section;
   const sec = SETTINGS_SECTIONS.find((s) => s.key === settingsSection) || SETTINGS_SECTIONS[0];
-  const nav = el("nav", { className: "dialog-nav", attrs: { "aria-label": "Settings sections" } }, [
+  const nav = el("nav", { className: "dialog-nav pane", attrs: { "aria-label": "Settings sections" } }, [
     el("h1", { text: "Settings" }),
-    el("div", { className: "items" }, SETTINGS_SECTIONS.map((s) => el("button", { type: "button", className: "sel", text: s.label, attrs: { "aria-current": s.key === sec.key ? "true" : "false" }, onClick: () => openSettings(s.key) }))),
+    el("div", { className: "items" }, SETTINGS_SECTIONS.map((s) => el("button", { type: "button", className: "sel", text: s.label, attrs: { "aria-current": s.key === sec.key ? "true" : "false" }, onClick: () => { if (s.key !== sec.key) window.location.hash = `#/settings/${s.key}`; } }))),
   ]);
-  const body = sec.key === "appearance" ? settingsAppearance() : settingsGeneral();
-  const dlg = openDialog({ title: sec.label, sub: sec.sub, body, narrow: false, nav, onClose: closeSettings });
+  const host = el("div", { className: "set-body" });
+  const dlg = openDialog({ title: sec.label, sub: sec.sub, body: host, narrow: false, nav, onClose: closeSettings });
   dlg.dialog.querySelector(".dialog-nav h1").id = "settings-h1";
+  const tok = ++settingsToken;
+  const live = () => tok === settingsToken && host.isConnected;
+  if (!sec.offline && state.connection !== "connected") {
+    host.replaceChildren(el("p", { className: "empty", text: "Connect to a daemon with a bearer token in General to use this section." }));
+    return;
+  }
+  host.replaceChildren(el("p", { className: "empty", text: "Loading..." }));
+  Promise.resolve(sec.render(host, live)).catch((err) => { if (live()) host.replaceChildren(el("p", { className: "empty", text: err.message || String(err) })); });
 }
 
-function settingsGeneral() {
+// ---- shared pieces
+function setRow(label, desc, ctl, opts = {}) {
+  const t = opts.forId ? el("label", { className: `t${opts.mono ? " mono" : ""}`, text: label, attrs: { for: opts.forId } }) : el("span", { className: `t${opts.mono ? " mono" : ""}`, text: label });
+  const kids = ctl == null ? [] : Array.isArray(ctl) ? ctl : [ctl];
+  return el("div", { className: "set-row" }, [
+    el("div", { className: "lab" }, [t, desc ? el("div", { className: "d", text: desc }) : null, opts.cmd ? el("div", { className: "cmd", text: opts.cmd }) : null]),
+    kids.length ? el("div", { className: `ctl${opts.wide ? " wide" : ""}` }, kids) : null,
+  ]);
+}
+const setVal = (text) => el("div", { className: "val mono", text });
+const setHeading = (text, note) => el("div", { className: "set-sub" }, [el("h3", { text }), note ? el("p", { text: note }) : null]);
+const setNote = (text) => el("div", { className: "set-note", text });
+const statusLine = (kind, text) => el("div", { className: "status-line" }, [el("span", { className: `dot${kind ? ` ${kind}` : ""}` }), el("span", { text })]);
+
+function switchBtn(on, label, onToggle) {
+  const b = el("button", { type: "button", className: "switch", attrs: { role: "switch", "aria-checked": String(!!on), "aria-label": label } }, [el("span", { attrs: { "aria-hidden": "true" } })]);
+  b.addEventListener("click", () => { const next = b.getAttribute("aria-checked") !== "true"; b.setAttribute("aria-checked", String(next)); if (onToggle) onToggle(next, b); });
+  return b;
+}
+
+// Quiet two-step button: the first press arms it (label changes), the second runs it. Disarms after 5 s.
+function confirmBtn(label, confirmLabel, onConfirm, cls = "") {
+  let armed = false, timer = null;
+  const disarm = () => { armed = false; clearTimeout(timer); b.textContent = label; b.classList.remove("armed"); };
+  const b = btn(label, `sel btn-warn ${cls}`.trim(), async () => {
+    if (!armed) { armed = true; b.textContent = confirmLabel; b.classList.add("armed"); timer = setTimeout(disarm, 5000); return; }
+    disarm();
+    b.disabled = true;
+    try { await onConfirm(); } catch (err) { showToast(err.message, "error"); } finally { b.disabled = false; }
+  });
+  return b;
+}
+
+// replaceChildren would print "null"; drop empty slots first.
+function fill(host, ...kids) { host.replaceChildren(...kids.filter(Boolean)); }
+
+function csv(text) { return String(text || "").split(",").map((s) => s.trim()).filter(Boolean); }
+
+// ---- General
+async function setGeneral(host, live) {
   const url = el("input", { type: "text", value: state.baseUrl, attrs: { placeholder: "http://127.0.0.1:7420", "aria-label": "Daemon URL", autocomplete: "off" } });
   const tok = el("input", { type: "password", value: state.token, attrs: { placeholder: "daemon.token contents", "aria-label": "Bearer token", autocomplete: "off" } });
   const status = el("div", { className: "status-line" });
@@ -3555,6 +3644,20 @@ function settingsGeneral() {
     status.replaceChildren(el("span", { className: `dot ${state.connection === "connected" ? "ok" : state.connection === "auth" ? "warn" : "err"}` }), el("span", { text: `${label} · ${connectionHost()}` }));
   };
   paint();
+  const health = el("div", { className: "set-health" });
+  const loadHealth = async () => {
+    try {
+      const h = await apiRequest("/v1/health");
+      if (!live()) return;
+      const coord = getCoordinatorBot();
+      health.replaceChildren(
+        setRow("Version", "Reported by GET /v1/health.", setVal(h.version || "unknown")),
+        setRow("Mode", "How this daemon was started.", setVal(h.mode || "unknown")),
+        setRow("Bots", "Bots registered on this daemon.", setVal(String(h.bots_count ?? 0))),
+        setRow("Coordinator bot", "The bot you talk to in Chief. Read-only here.", setVal(coord ? coord.name : "none"), { cmd: "coordinator_bot in config.toml" }),
+      );
+    } catch { if (live()) health.replaceChildren(); }
+  };
   const connect = btn("Connect", "btn-primary", async () => {
     state.baseUrl = (url.value || window.location.origin).trim().replace(/\/+$/, "");
     state.token = tok.value.trim();
@@ -3562,6 +3665,7 @@ function settingsGeneral() {
     localStorage.setItem(STORAGE_KEYS.token, state.token);
     await connectAndHydrate();
     paint();
+    await loadHealth();
   });
   const clear = btn("Clear", "", () => {
     localStorage.removeItem(STORAGE_KEYS.token);
@@ -3576,15 +3680,467 @@ function settingsGeneral() {
     paintConnection();
     $("auth-banner").classList.remove("hidden");
     paint();
+    health.replaceChildren();
   });
-  return el("div", {}, [
+  fill(host,
     el("div", { className: "set-row" }, [el("div", { className: "lab" }, [el("label", { text: "Daemon URL", attrs: { for: "set-url" } }), el("div", { className: "d", text: "Where florad listens. Defaults to this page's origin; the usual local address is 127.0.0.1:7420." })]), el("div", { className: "ctl" }, [Object.assign(url, { id: "set-url" })])]),
     el("div", { className: "set-row" }, [el("div", { className: "lab" }, [el("label", { text: "Bearer token", attrs: { for: "set-token" } }), el("div", { className: "d", text: "Contents of daemon.token on the host. Kept in this browser's local storage." })]), el("div", { className: "ctl" }, [Object.assign(tok, { id: "set-token" }), el("div", { className: "toolbar" }, [connect, clear])])]),
     el("div", { className: "set-row" }, [el("div", { className: "lab" }, [el("span", { className: "t", text: "Status" })]), el("div", { className: "ctl" }, [status])]),
-  ]);
+    health,
+  );
+  if (state.connection === "connected") await loadHealth();
 }
 
-function settingsAppearance() {
+// ---- Daemon
+function bindAddress() {
+  try {
+    const u = new URL(state.baseUrl);
+    return `${u.hostname}:${u.port || (u.protocol === "https:" ? "443" : "80")}`;
+  } catch { return state.baseUrl; }
+}
+
+async function setDaemon(host, live) {
+  const result = el("div", { className: "status-line" });
+  const shutdown = confirmBtn("Shut down daemon", "Confirm shut down", async () => {
+    await apiRequest("/v1/shutdown", { method: "POST" });
+    if (state.globalSseAbort) state.globalSseAbort.abort();
+    stopStream();
+    state.connection = "offline";
+    paintConnection();
+    result.replaceChildren(el("span", { className: "dot warn" }), el("span", { text: "Stopping. The daemon stays down until you start it again." }));
+    shutdown.disabled = true;
+  });
+  fill(host,
+    setRow("Local bind", "The host and port this browser reaches, taken from the daemon URL. Bearer auth is required on every route except /v1/health, the static UI and the signed webhook and bridge endpoints.", setVal(bindAddress()), { cmd: "flora daemon start --host --port --token --remote" }),
+    setRow("Bearer token", "One token for the whole daemon, in daemon.token on the host. A remote profile can read it from token_env instead of storing it.", setVal("daemon.token"), { cmd: "flora remote add <name> --url <u> --token-env <ENV>" }),
+    setRow("Remote profiles", "Named daemon endpoints in config.toml; the active profile receives every CLI request. There is no remove command: edit [remotes.<name>] in config.toml.", null, { cmd: "flora remote list · flora remote use <name> · flora remote add <name> --url <u> --token-env <ENV>" }),
+    setRow("Shut down daemon", "Graceful stop. Running turns end and the daemon stays down until you start it again.", [el("div", { className: "toolbar" }, [shutdown]), result], { cmd: "POST /v1/shutdown · flora daemon stop" }),
+  );
+}
+
+// ---- Providers
+let providerRefreshNote = "";
+
+async function setProviders(host, live) {
+  const [prov, models] = await Promise.all([apiRequest("/v1/providers"), apiRequest("/v1/models").catch(() => ({ models: [] }))]);
+  if (!live()) return;
+  state.models = models.models || state.models;
+  const counts = new Map();
+  for (const m of models.models || []) counts.set(m.provider_id, (counts.get(m.provider_id) || 0) + 1);
+  const again = () => setProviders(host, live);
+  const rows = (prov.providers || []).map((p) => {
+    const n = counts.get(p.id) || 0;
+    const statusText = `${p.configured ? "Configured" : "Not set"}${p.enabled ? "" : " · disabled"}${n ? ` · ${n} model${n === 1 ? "" : "s"}` : ""}`;
+    return setRow(p.id, `${p.base_url} · wire ${p.wire}`, statusLine(p.configured && p.enabled ? "ok" : "", statusText), { mono: true, cmd: `flora auth set ${p.id} <key> · or export ${p.api_key_env}` });
+  });
+  const refreshBtn = btn("Refresh model catalog", "", async () => {
+    refreshBtn.disabled = true;
+    try {
+      const r = await apiRequest("/v1/models/refresh", { method: "POST" });
+      const errs = r.errors ? Object.entries(r.errors).map(([k, v]) => `${k}: ${v}`) : [];
+      providerRefreshNote = `Updated ${r.updated ?? 0} model${r.updated === 1 ? "" : "s"}${(r.providers_refreshed || []).length ? ` from ${r.providers_refreshed.join(", ")}` : ""}${errs.length ? `. Errors: ${errs.join("; ")}` : ""}.`;
+      await refreshModels();
+    } catch (err) { providerRefreshNote = err.message; showToast(err.message, "error"); }
+    if (live()) await again();
+  });
+  fill(host,
+    ...rows,
+    prov.providers && prov.providers.length ? null : el("p", { className: "empty", text: "No providers returned." }),
+    setRow("Set a key", "Keys are never typed into the browser or returned by the API. Put the key in the provider's api_key_env variable, or store it with the CLI. Custom OpenAI- or Anthropic-compatible providers are added as [providers.<id>] in config.toml.", null, { cmd: "flora auth set <provider> <key>" }),
+    setRow("Model catalog", providerRefreshNote || "Live list from every connected provider, cached in the daemon. Refresh after adding a key.", [el("div", { className: "toolbar" }, [refreshBtn])], { cmd: "POST /v1/models/refresh · flora models refresh" }),
+  );
+}
+
+// ---- Models
+async function setModels(host, live) {
+  const res = await apiRequest("/v1/models");
+  if (!live()) return;
+  state.models = res.models || [];
+  const q = el("input", { type: "text", attrs: { placeholder: "Search models", "aria-label": "Search models" } });
+  const list = el("div", { className: "set-models" });
+  const LIMIT = 40;
+  const paint = () => {
+    const needle = q.value.trim().toLowerCase();
+    const byProv = new Map();
+    for (const m of state.models) {
+      const hay = `${m.provider_id}/${m.model_id} ${m.display_name || ""}`.toLowerCase();
+      if (needle && !hay.includes(needle)) continue;
+      if (!byProv.has(m.provider_id)) byProv.set(m.provider_id, []);
+      byProv.get(m.provider_id).push(m);
+    }
+    if (!byProv.size) { list.replaceChildren(el("p", { className: "empty", text: state.models.length ? "No models match." : "The catalog is empty. Set a provider key, then refresh the catalog in Providers." })); return; }
+    list.replaceChildren(...[...byProv.entries()].map(([pid, ms]) => el("div", { className: "mod-group", attrs: { role: "group", "aria-label": pid } }, [
+      el("div", { className: "mod-head" }, [el("span", { className: "mono", text: pid }), el("span", { className: "faint small", text: `${ms.length} model${ms.length === 1 ? "" : "s"}` })]),
+      ...ms.slice(0, LIMIT).map((m) => {
+        const caps = m.capabilities || {};
+        return el("div", { className: "mod-row" }, [
+          el("span", { className: "mono id", text: m.model_id }),
+          ...["tools", "vision", "reasoning"].filter((k) => caps[k]).map((k) => el("span", { className: "tag", text: k })),
+          m.context_length ? el("span", { className: "faint small mono", text: `${fmtCount(m.context_length)} ctx` }) : null,
+        ]);
+      }),
+      ms.length > LIMIT ? el("div", { className: "faint small mod-more", text: `${ms.length - LIMIT} more. Narrow the search to see them.` }) : null,
+    ])));
+  };
+  q.addEventListener("input", paint);
+  paint();
+  fill(host,
+    setRow("Catalog", `${state.models.length} model${state.models.length === 1 ? "" : "s"} cached by the daemon. Read-only; refresh it in Providers.`, null, { cmd: "GET /v1/models" }),
+    q, list,
+    setRow("Defaults", "default_model, the [role_models] table (one model per role) and [aliases] such as @fast are stored in config.toml. No endpoint returns or edits them, so they are not shown here.", null, { cmd: 'default_model = "<provider>/<model>" · [role_models] lead = "<provider>/<model>" · [aliases] fast = "<provider>/<model>"' }),
+    setNote("Fast model and fallbacks are set per bot, in Bots. Switch a bot's, a role's or every bot's model from the model button in a chat or the Bots page."),
+  );
+}
+
+// ---- Rules & approvals
+async function setRules(host, live) {
+  const res = await apiRequest("/v1/rules");
+  if (!live()) return;
+  const ta = el("textarea", { className: "field code", value: res.content || "", attrs: { rows: 14, "aria-label": "rules.toml", spellcheck: "false" } });
+  const status = el("span", { className: "note" });
+  const save = btn("Save rules", "btn-primary", async () => {
+    save.disabled = true;
+    try {
+      const r = await apiRequest("/v1/rules", { method: "PUT", body: { content: ta.value } });
+      ta.value = r.content ?? ta.value;
+      status.textContent = "Saved";
+      showToast("rules.toml saved");
+    } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
+    save.disabled = false;
+  });
+  const policy = state.bots.length
+    ? el("div", { className: "chips-line" }, state.bots.map((b) => el("span", { className: "tag", text: `@${b.name} · ${b.approval_policy || "balanced"}` })))
+    : null;
+  fill(host,
+    setRow("rules.toml", "[never] paths, protected_files and commands are enforced in daemon code. Each [[auto_review]] entry has a name, an action (allow, deny or ask) and a plain-English rule, judged on the bot's own fast model. Saving checks the TOML syntax.", [ta, el("div", { className: "toolbar" }, [save, status]), el("div", { className: "cmd", text: res.path || "" })], { wide: true, cmd: "GET and PUT /v1/rules · writes rules.toml and emits rules_updated" }),
+    setRow("Approval policy", "strict, balanced or auto, set per bot, not globally. Balanced is the default for new bots. Change a bot's policy on its page in Bots.", policy, { cmd: "flora bot create --policy · PATCH /v1/bots/:id", wide: true }),
+    setRow("Approval scopes", "What you choose on an approval card: once, for the thread, or for the bot. Grants can carry an optional ttl in seconds.", null, { cmd: "POST /v1/approvals/:id/resolve {approved, scope: once|thread|bot, ttl_secs}" }),
+  );
+}
+
+// ---- Budgets
+async function setBudgets(host, live) {
+  await refreshGroupsAndRooms();
+  const standups = await Promise.all(state.groups.map((g) => apiRequest(`/v1/groups/${enc(g.id)}/standup`).catch(() => null)));
+  if (!live()) return;
+  const rows = state.groups.map((g, i) => {
+    const st = standups[i];
+    const lu = g.budget_usd_limit, lt = g.budget_token_limit;
+    const lim = [lu != null ? `${fmtUsd(lu)} USD` : null, lt != null ? `${fmtCount(lt)} tokens` : null].filter(Boolean).join(" · ");
+    const ctl = [];
+    if (st) {
+      const usd = Number(st.estimated_usd || 0);
+      ctl.push(el("div", { className: "bud-head" }, [el("span", { className: "faint small", text: "spend" }), el("span", { className: "spacer" }), el("span", { className: "num", text: lu != null ? `${fmtUsd(usd)} of ${fmtUsd(lu)}` : fmtUsd(usd) })]));
+      if (lu) ctl.push(usageBar((usd / lu) * 100, `${Math.round((usd / lu) * 100)} percent of the ${g.name} USD budget used`));
+      if (lt) {
+        ctl.push(el("div", { className: "bud-head" }, [el("span", { className: "faint small", text: "tokens" }), el("span", { className: "spacer" }), el("span", { className: "num", text: `${fmtCount(st.total_tokens)} of ${fmtCount(lt)}` })]));
+        ctl.push(usageBar((Number(st.total_tokens || 0) / lt) * 100, `${Math.round((Number(st.total_tokens || 0) / lt) * 100)} percent of the ${g.name} token budget used`));
+      }
+    }
+    return setRow(g.name, lim ? `Limit ${lim}.` : "No budget set.", ctl, { mono: true });
+  });
+  const roomRows = state.rooms.map((r) => {
+    const g = r.group_id ? getGroupById(r.group_id) : null;
+    return el("tr", {}, [el("td", { className: "mono", text: `${g ? `${g.name}/` : ""}#${r.name}` }), el("td", { className: "num", text: String(r.max_hops ?? "") }), el("td", { className: "num", text: r.budget_usd_limit != null ? fmtUsd(r.budget_usd_limit) : "none" }), el("td", { className: "dim", text: r.paused ? "paused" : "" })]);
+  });
+  fill(host,
+    setHeading("Groups", "Spend is the group's estimated_usd from its standup report."),
+    ...(rows.length ? rows : [el("p", { className: "empty", text: "No groups yet." })]),
+    setRow("Setting limits", "A group takes budget_usd_limit and budget_token_limit, a room takes max_hops and budget_usd_limit. They are set when the group or room is created; there is no endpoint to edit them afterwards.", null, { cmd: "flora group create --budget-usd --budget-tokens · flora room create --max-hops --budget-usd" }),
+    roomRows.length ? setHeading("Rooms", "max_hops is the number of bot-to-bot turns per trigger (default 12).") : null,
+    roomRows.length ? el("div", { className: "tbl-wrap" }, [el("table", { className: "tbl" }, [el("thead", {}, [el("tr", {}, [el("th", { text: "Room", attrs: { scope: "col" } }), el("th", { className: "num", text: "max_hops", attrs: { scope: "col" } }), el("th", { className: "num", text: "USD limit", attrs: { scope: "col" } }), el("th", { attrs: { scope: "col" } })])]), el("tbody", {}, roomRows)])]) : null,
+    setNote("Hard stop only. A room over its budget is paused and emits budget_exceeded; three no-progress bounces between the same pair pause it too (ping_pong_paused). There is no soft warning."),
+  );
+}
+
+// ---- Routines & hooks
+const routineUi = { newOpen: false, secret: null };
+
+async function setRoutines(host, live) {
+  const res = await apiRequest("/v1/routines");
+  if (!live()) return;
+  const again = () => setRoutines(host, live);
+  const items = res.routines || [];
+  const rows = items.map((r) => {
+    const bits = [
+      r.bot_id ? botLabel(r.bot_id) : null,
+      r.room_id ? roomLabel(r.room_id) : null,
+      r.trigger_type === "webhook" ? `webhook ${r.hook_name || ""}` : `${r.trigger_type} ${r.schedule_expr || ""}`,
+      r.mode,
+      r.quiet_no_reply ? "quiet" : null,
+      r.trigger_type === "webhook" ? (r.has_secret ? "secret set" : "no secret") : (r.next_run_at ? `next ${fmtFull(r.next_run_at)}` : null),
+      r.last_run_at ? `last ${fmtAgo(r.last_run_at)}` : null,
+    ].filter(Boolean);
+    const sw = switchBtn(r.enabled, `${r.name} enabled`, async (on, b) => {
+      try { await apiRequest(`/v1/routines/${enc(r.id)}`, { method: "PATCH", body: { enabled: on } }); showToast(`${r.name} ${on ? "enabled" : "disabled"}`); }
+      catch (err) { b.setAttribute("aria-checked", String(!on)); showToast(err.message, "error"); }
+    });
+    const del = confirmBtn("Delete", "Confirm delete", async () => { await apiRequest(`/v1/routines/${enc(r.id)}`, { method: "DELETE" }); showToast(`Deleted ${r.name}`); if (live()) await again(); });
+    return setRow(r.name, bits.join(" · "), [el("div", { className: "toolbar" }, [sw, del])], { mono: true, cmd: r.trigger_type === "webhook" && r.hook_name ? `POST /v1/hooks/${r.hook_name}` : "PATCH /v1/routines/:id · DELETE /v1/routines/:id" });
+  });
+  fill(host,
+    ...(rows.length ? rows : [el("p", { className: "empty", text: "No routines yet." })]),
+    routineUi.secret ? setRow(`Webhook secret for ${routineUi.secret.name}`, "Shown once. The daemon never returns it again.", [setVal(routineUi.secret.value), el("div", { className: "toolbar" }, [btn("Copy", "sel btn-sm", () => copyText(routineUi.secret.value)), btn("Dismiss", "sel btn-sm btn-quiet", () => { routineUi.secret = null; swallow(again()); })])], { wide: true }) : null,
+    routineForm(host, live, again),
+    setRow("Webhooks", "A webhook routine runs when its endpoint is called. Calls are authenticated by an HMAC signature or a secret header, not by the bearer token.", null, { cmd: "POST /v1/hooks/:name · X-Flora-Signature or X-Hub-Signature-256 (HMAC-SHA256 of the body) · or X-Flora-Hook-Secret" }),
+    setRow("Modes", "read_only (default) only reads. draft_first stages drafts for you to approve. act runs the work. Quiet suppresses NO_REPLY and ACK_SILENT replies.", null, { cmd: "Events: routine_created, routine_triggered, routine_completed" }),
+  );
+}
+
+function routineForm(host, live, again) {
+  const toggle = btn(routineUi.newOpen ? "Cancel" : "+ New routine", "sel btn-sm", () => { routineUi.newOpen = !routineUi.newOpen; swallow(again()); });
+  const head = el("div", { className: "set-sub row" }, [el("h3", { text: "Create routine" }), toggle]);
+  if (!routineUi.newOpen) return head;
+  const name = el("input", { type: "text", attrs: { required: true, placeholder: "daily-standup" } });
+  const prompt = el("textarea", { className: "field", attrs: { rows: 3, required: true, placeholder: "What the bot should do each time" } });
+  const botSel = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(none)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name}` }))]);
+  const roomSel = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(none)" }), ...state.rooms.map((r) => el("option", { value: r.id, text: roomLabel(r.id) }))]);
+  const kind = el("select", { className: "sel-input" }, [el("option", { value: "schedule", text: "Schedule (cron or interval)" }), el("option", { value: "webhook", text: "Webhook" })]);
+  const sched = el("input", { type: "text", className: "mono", attrs: { placeholder: "0 9 * * 1-5  or  @every 30m" } });
+  const hook = el("input", { type: "text", className: "mono", attrs: { placeholder: "ci-failed (defaults to the name)" } });
+  const mode = el("select", { className: "sel-input" }, ["read_only", "draft_first", "act"].map((m) => el("option", { value: m, text: m })));
+  let quiet = true;
+  const quietSw = switchBtn(true, "Quiet NO_REPLY", (on) => { quiet = on; });
+  const schedRow = fieldRow("Schedule", sched, "A cron expression or an interval such as @every 30m.");
+  const hookRow = fieldRow("Hook name", hook, "Served at POST /v1/hooks/<name>. A secret is generated and shown once.");
+  const paintKind = () => { schedRow.classList.toggle("hidden", kind.value === "webhook"); hookRow.classList.toggle("hidden", kind.value !== "webhook"); };
+  kind.addEventListener("change", paintKind);
+  paintKind();
+  const submit = el("button", { type: "submit", className: "btn btn-primary", text: "Create routine" });
+  const form = el("form", { className: "form-grid set-form" }, [
+    fieldRow("Name", name), fieldRow("Prompt", prompt),
+    el("div", { className: "form-two" }, [fieldRow("Bot", botSel), fieldRow("Room", roomSel)]),
+    fieldRow("Trigger", kind), schedRow, hookRow, fieldRow("Mode", mode),
+    el("div", { className: "switch-row" }, [quietSw, el("span", { text: "Quiet: suppress NO_REPLY and ACK_SILENT replies" })]),
+    el("div", { className: "form-actions" }, [submit]),
+  ]);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!botSel.value && !roomSel.value) { showToast("Choose a bot or a room for the routine to run in.", "error"); return; }
+    const body = { name: name.value.trim(), prompt: prompt.value.trim(), mode: mode.value, quiet_no_reply: quiet };
+    if (botSel.value) body.bot_id = botSel.value;
+    if (roomSel.value) body.room_id = roomSel.value;
+    if (kind.value === "webhook") { body.trigger_type = "webhook"; if (hook.value.trim()) body.hook_name = hook.value.trim(); }
+    else { if (!sched.value.trim()) { showToast("A schedule is required.", "error"); return; } body.schedule_expr = sched.value.trim(); }
+    submit.disabled = true;
+    try {
+      const r = await apiRequest("/v1/routines", { method: "POST", body });
+      routineUi.newOpen = false;
+      routineUi.secret = r.generated_hook_secret ? { name: r.routine.name, value: r.generated_hook_secret } : null;
+      showToast(`Created ${r.routine.name}`);
+      if (live()) await again();
+    } catch (err) { showToast(err.message, "error"); submit.disabled = false; }
+  });
+  return el("div", {}, [head, form]);
+}
+
+// ---- Connectors
+const connUi = { newOpen: false };
+const CONNECTOR_PLACEHOLDER = 'name = "GitHub REST"\ndescription = "Read issues"\nbase_url = "https://api.github.com"\nauth_header = "Authorization"\nauth_prefix = "Bearer "\nauth_surrogate_name = "github"\nallowed_hosts = ["api.github.com"]\n\n[[operations]]\nid = "list_issues"\nmethod = "GET"\npath_template = "/repos/{owner}/{repo}/issues"\ndescription = "List open issues"\nrisk_level = "readonly"';
+
+async function setConnectors(host, live) {
+  const res = await apiRequest("/v1/connectors");
+  if (!live()) return;
+  const again = () => setConnectors(host, live);
+  const rows = (res.connectors || []).map((c) => setRow(c.slug, `${c.name || c.slug} · ${c.base_url} · ${c.auth_header}${c.auth_surrogate_name ? ` via surrogate ${c.auth_surrogate_name}` : ""} · hosts ${(c.allowed_hosts || []).join(", ")}`,
+    el("div", { className: "ops" }, (c.operations || []).map((op) => el("div", { className: "op" }, [el("span", { className: "mono", text: `${op.method} ${op.id}` }), el("span", { className: `tag${op.risk_level === "external" ? " warn" : ""}`, text: op.risk_level })]))),
+    { mono: true, cmd: `connectors/${c.slug}.toml · flora connector invoke ${c.slug} <op_id>` }));
+  const toggle = btn(connUi.newOpen ? "Cancel" : "+ Register connector", "sel btn-sm", () => { connUi.newOpen = !connUi.newOpen; swallow(again()); });
+  let formNode = null;
+  if (connUi.newOpen) {
+    const slug = el("input", { type: "text", className: "mono", attrs: { required: true, placeholder: "github" } });
+    const toml = el("textarea", { className: "field code", attrs: { rows: 12, required: true, spellcheck: "false", placeholder: CONNECTOR_PLACEHOLDER } });
+    const submit = el("button", { type: "submit", className: "btn btn-primary", text: "Register connector" });
+    formNode = el("form", { className: "form-grid set-form" }, [fieldRow("Slug", slug, "Sanitized to [a-z0-9-]. Saved as connectors/<slug>.toml."), fieldRow("Connector TOML", toml, "Validated on save: base_url must match allowed_hosts; any method except GET and HEAD is forced to risk external."), el("div", { className: "form-actions" }, [submit])]);
+    formNode.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      try {
+        const c = await apiRequest("/v1/connectors", { method: "POST", body: { slug: slug.value.trim(), toml: toml.value } });
+        connUi.newOpen = false;
+        showToast(`Registered ${c.slug}`);
+        if (live()) await again();
+      } catch (err) { showToast(err.message, "error"); submit.disabled = false; }
+    });
+  }
+  fill(host,
+    ...(rows.length ? rows : [el("p", { className: "empty", text: "No connectors registered." })]),
+    el("div", { className: "set-sub row" }, [el("h3", { text: "Register connector" }), toggle]), formNode,
+    setRow("Risk", "Operations default to readonly. Any method except GET and HEAD is forced to external, so it asks first. Path placeholders are {param}; traversal is rejected. Available to the coding, research and coordinator toolsets.", null, { cmd: "GET /v1/connectors · POST /v1/connectors {slug, toml} · POST /v1/connectors/:slug/invoke" }),
+  );
+}
+
+// ---- Peers
+const peerUi = { newOpen: false };
+
+async function setPeers(host, live) {
+  const res = await apiRequest("/v1/federation/peers");
+  if (!live()) return;
+  const again = () => setPeers(host, live);
+  const rows = (res.peers || []).map((p) => {
+    const out = el("div", { className: "status-line" });
+    const ping = btn("Ping", "sel btn-sm", async () => {
+      ping.disabled = true;
+      out.replaceChildren(el("span", { text: "Pinging..." }));
+      try {
+        const s = await apiRequest(`/v1/federation/peers/${enc(p.name)}/ping`, { method: "POST" });
+        out.replaceChildren(el("span", { className: `dot ${s.reachable ? "ok" : "warn"}` }), el("span", { text: s.reachable ? `Reachable · v${s.version || "?"} · ${s.mode || ""}` : `Unreachable${s.error ? `: ${s.error}` : ""}` }));
+      } catch (err) { out.replaceChildren(el("span", { className: "dot warn" }), el("span", { text: err.message })); }
+      ping.disabled = false;
+    });
+    const rm = confirmBtn("Remove", "Confirm remove", async () => { await apiRequest(`/v1/federation/peers/${enc(p.name)}`, { method: "DELETE" }); showToast(`Removed ${p.name}`); if (live()) await again(); });
+    return setRow(p.name, `${p.url} · ${p.enabled ? "enabled" : "disabled"}${(p.capabilities || []).length ? ` · ${p.capabilities.join(", ")}` : ""}`, [el("div", { className: "toolbar" }, [ping, rm]), out], { mono: true, cmd: `POST /v1/federation/peers/${p.name}/ping · flora peer ping ${p.name}` });
+  });
+  const toggle = btn(peerUi.newOpen ? "Cancel" : "+ Add peer", "sel btn-sm", () => { peerUi.newOpen = !peerUi.newOpen; swallow(again()); });
+  let formNode = null;
+  if (peerUi.newOpen) {
+    const name = el("input", { type: "text", className: "mono", attrs: { required: true, placeholder: "home-lab" } });
+    const url = el("input", { type: "text", className: "mono", attrs: { required: true, placeholder: "https://lab.example.net:7420" } });
+    const token = el("input", { type: "password", attrs: { required: true, autocomplete: "off", placeholder: "the peer's daemon token" } });
+    const caps = el("input", { type: "text", attrs: { placeholder: "comma separated (optional)" } });
+    let enabled = true;
+    const sw = switchBtn(true, "Enabled", (on) => { enabled = on; });
+    const submit = el("button", { type: "submit", className: "btn btn-primary", text: "Add peer" });
+    formNode = el("form", { className: "form-grid set-form" }, [
+      el("div", { className: "form-two" }, [fieldRow("Name", name, "Letters, digits, . _ -"), fieldRow("URL", url)]),
+      fieldRow("Bearer token", token, "Stored in peers.toml on the daemon host. Never returned by the API."), fieldRow("Capabilities", caps),
+      el("div", { className: "switch-row" }, [sw, el("span", { text: "Enabled" })]), el("div", { className: "form-actions" }, [submit]),
+    ]);
+    formNode.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      try {
+        const p = await apiRequest("/v1/federation/peers", { method: "POST", body: { name: name.value.trim(), url: url.value.trim(), bearer_token: token.value, capabilities: csv(caps.value), enabled } });
+        token.value = "";
+        peerUi.newOpen = false;
+        showToast(`Added peer ${p.name}`);
+        if (live()) await again();
+      } catch (err) { showToast(err.message, "error"); submit.disabled = false; }
+    });
+  }
+  fill(host,
+    ...(rows.length ? rows : [el("p", { className: "empty", text: "No peers configured." })]),
+    el("div", { className: "set-sub row" }, [el("h3", { text: "Add peer" }), toggle]), formNode,
+    setRow("Coordinator tools", "The coordinator can call list_peers (readonly) and relay_to_peer (external, asks first). Relays stop after max_hops 4.", null, { cmd: "flora peer add <name> --url <u> --token-env <ENV> · flora peer remove <name>" }),
+  );
+}
+
+// ---- Egress & secrets
+const egressUi = { newOpen: false };
+
+async function setEgress(host, live) {
+  const res = await apiRequest("/v1/egress/credentials");
+  if (!live()) return;
+  const again = () => setEgress(host, live);
+  const rows = (res.credentials || []).map((c) => setRow(c.name, `allowed_hosts ${(c.allowed_hosts || []).join(", ") || "none"} · ${c.require_https ? "https required" : "http allowed"}`, [el("div", { className: "cap" }, ["Surrogate token"]), setVal(c.surrogate)], { mono: true, cmd: "The secret value is never returned." }));
+  const toggle = btn(egressUi.newOpen ? "Cancel" : "+ Add credential", "sel btn-sm", () => { egressUi.newOpen = !egressUi.newOpen; swallow(again()); });
+  let formNode = null;
+  if (egressUi.newOpen) {
+    const name = el("input", { type: "text", className: "mono", attrs: { required: true, placeholder: "github_token" } });
+    const secret = el("input", { type: "password", attrs: { required: true, autocomplete: "off", placeholder: "the secret value" } });
+    const hosts = el("input", { type: "text", className: "mono", attrs: { required: true, placeholder: "api.github.com, uploads.github.com" } });
+    let https = true;
+    const sw = switchBtn(true, "Require https", (on) => { https = on; });
+    const submit = el("button", { type: "submit", className: "btn btn-primary", text: "Add credential" });
+    formNode = el("form", { className: "form-grid set-form", attrs: { autocomplete: "off" } }, [
+      fieldRow("Name", name), fieldRow("Secret", secret, "Sent once and held in the daemon's memory. It is never shown again and is lost on daemon restart; for a durable one use egress.toml with env_var."),
+      fieldRow("Allowed hosts", hosts, "Comma separated. Outbound calls carrying the surrogate are only allowed to these."),
+      el("div", { className: "switch-row" }, [sw, el("span", { text: "Require https" })]), el("div", { className: "form-actions" }, [submit]),
+    ]);
+    formNode.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      try {
+        const c = await apiRequest("/v1/egress/credentials", { method: "POST", body: { name: name.value.trim(), secret: secret.value, allowed_hosts: csv(hosts.value), require_https: https } });
+        secret.value = "";
+        egressUi.newOpen = false;
+        showToast(`Added credential ${c.name}`);
+        if (live()) await again();
+      } catch (err) { showToast(err.message, "error"); submit.disabled = false; }
+    });
+  }
+  fill(host,
+    ...(rows.length ? rows : [el("p", { className: "empty", text: "No credentials registered." })]),
+    el("div", { className: "set-sub row" }, [el("h3", { text: "Add credential" }), toggle]), formNode,
+    setRow("Durable credentials", "Put them in egress.toml as [[credentials]] name, env_var, allowed_hosts, require_https. Only the env var name is stored; a plaintext secret in egress.toml stops the daemon from starting.", null, { cmd: "flora egress add <name> --secret-env <ENV> --hosts a,b [--allow-http]" }),
+    setRow("Surrogate format", "Bots and connectors only ever see a surrogate token. The daemon swaps in the real value for allowed hosts.", setVal("flora_surrogate_<name>_<hash>")),
+    setRow("SSRF guard", "Requests to private addresses are refused, and a blocked call emits egress_blocked {host, name, reason, scheme}. Tool output is scrubbed of secrets.", null, { cmd: "override: FLORA_ALLOW_PRIVATE_CONNECTORS=1" }),
+  );
+}
+
+// ---- Bridges (guidance only: no API returns bridges.toml)
+function setBridges(host) {
+  fill(host,
+    setRow("Telegram", "Inbound webhook. Verified with a constant-time secret; if none is configured, normal bearer auth applies.", setVal("POST /v1/bridges/telegram\nX-Telegram-Bot-Api-Secret-Token"), { cmd: "telegram_secret in bridges.toml · env FLORA_TELEGRAM_BRIDGE_SECRET" }),
+    setRow("Discord", "Inbound webhook with the same rules.", setVal("POST /v1/bridges/discord\nX-Flora-Bridge-Secret"), { cmd: "discord_secret in bridges.toml · env FLORA_DISCORD_BRIDGE_SECRET" }),
+    setRow("Routes", "Each [[routes]] entry maps a chat channel to a room. A message from an unmapped channel goes to the coordinator on thread bridge:<platform>:<channel_id>. The daemon only receives webhooks; a thin runner sends replies.", null, { cmd: '~/.flora/bridges.toml (or $FLORA_HOME/bridges.toml) · [[routes]] platform, channel_id, target_kind = "room", target_ref = "group/#room"' }),
+    setRow("Commands", "Typed in a mapped chat. Replies are chunked to 4096 characters for Telegram and 2000 for Discord.", setVal("/approve <id> [once|thread|bot]\n/deny <id>\n/resume <id> [note]\n/standup [group]"), { cmd: "Events: bridge_message_received" }),
+    setNote("Bridge configuration has no API, so it is not shown here. Edit bridges.toml on the daemon host and run flora doctor to check it."),
+  );
+}
+
+// ---- Memory
+async function setMemory(host, live) {
+  const res = await apiRequest("/v1/memory/user");
+  if (!live()) return;
+  const ta = el("textarea", { className: "field code", value: res.content || "", attrs: { rows: 10, "aria-label": "USER.md", spellcheck: "false" } });
+  const status = el("span", { className: "note" });
+  const save = btn("Save USER.md", "btn-primary", async () => {
+    save.disabled = true;
+    try {
+      const r = await apiRequest("/v1/memory/user", { method: "PUT", body: { content: ta.value } });
+      ta.value = r.content ?? ta.value;
+      status.textContent = r.redacted ? "Saved (secrets redacted)" : "Saved";
+      showToast(r.redacted ? "USER.md saved with secret redaction" : "USER.md saved");
+    } catch (err) { status.textContent = err.message; showToast(err.message, "error"); }
+    save.disabled = false;
+  });
+  fill(host,
+    setRow("USER.md", "One profile file, read by every bot in every group. Not a blackboard doc. Writes are scanned for prompt-injection directives and secret-scrubbed.", [ta, el("div", { className: "toolbar" }, [save, status]), el("div", { className: "cmd", text: res.path || "" })], { wide: true, cmd: "GET and PUT /v1/memory/user · emits user_updated" }),
+    setRow("Memory provider", "local_fts (default) searches this daemon only. http adds a remote store (POST <base>/v1/memory/search and /store). composite searches both, local first, and a remote failure falls back silently. No endpoint returns the active kind, so it is not shown.", null, { cmd: "kind = local_fts | http | composite · base_url, api_key, timeout_secs in memory_provider.toml · env FLORA_MEMORY_PROVIDER_URL" }),
+    setRow("Per bot", "MEMORY.md, SOUL.md, learned skills and recall search are edited per bot, in Bots.", null),
+  );
+}
+
+// ---- Diagnostics
+const DOCTOR_CHECKS = [
+  ["home_config", "Home folder exists, config.toml and rules.toml parse, USER.md and rules.toml are present."],
+  ["database", "flora.db opens and the bots and room_groups tables can be read."],
+  ["providers", "At least one provider has an API key."],
+  ["daemon", "The configured daemon endpoint answers /v1/health."],
+  ["egress", "egress.toml is valid, has no plaintext secret, and each env_var is set."],
+  ["connectors", "Every connectors/*.toml validates."],
+  ["bridges", "bridges.toml parses; route count and which secrets are set."],
+  ["memory_provider", "memory_provider.toml kind and base_url are valid."],
+  ["peers", "peers.toml is valid; with --ping-peers each enabled peer is probed."],
+  ["browser_bridge", "FLORA_BROWSER_BRIDGE_URL, optional, is a valid URL."],
+];
+
+async function setDoctor(host, live) {
+  const tryGet = (p) => apiRequest(p).catch(() => null);
+  const [health, prov, egress, conns, peers] = await Promise.all([tryGet("/v1/health"), tryGet("/v1/providers"), tryGet("/v1/egress/credentials"), tryGet("/v1/connectors"), tryGet("/v1/federation/peers")]);
+  if (!live()) return;
+  const configured = prov ? (prov.providers || []).filter((p) => p.configured && p.enabled) : null;
+  const fact = (name, text) => setRow(name, text, null, { mono: true });
+  const facts = [
+    health ? fact("daemon", `${bindAddress()} answers /v1/health · version ${health.version} · mode ${health.mode}`) : null,
+    fact("bots and groups", `${state.bots.length} bot${state.bots.length === 1 ? "" : "s"}, ${state.groups.length} group${state.groups.length === 1 ? "" : "s"}, ${state.rooms.length} room${state.rooms.length === 1 ? "" : "s"}`),
+    configured ? fact("providers", configured.length ? `${configured.length} with a key: ${configured.map((p) => p.id).join(", ")}` : "none has a key yet") : null,
+    egress ? fact("egress", `${(egress.credentials || []).length} credential${(egress.credentials || []).length === 1 ? "" : "s"} registered`) : null,
+    conns ? fact("connectors", `${(conns.connectors || []).length} registered, ${(conns.connectors || []).reduce((n, c) => n + (c.operations || []).length, 0)} operation(s)`) : null,
+    peers ? fact("peers", `${(peers.peers || []).length} configured, ${(peers.peers || []).filter((p) => p.enabled).length} enabled`) : null,
+  ].filter(Boolean);
+  fill(host,
+    setRow("Run checks", "flora doctor runs from the CLI only; there is no HTTP endpoint. --ping-peers also contacts each peer. --json adds ok = no failed checks. Each check reports pass, warn or fail with a hint.", null, { cmd: "flora doctor [--json] [--ping-peers]" }),
+    setHeading("Live from the daemon", "Read from the same API the other sections use. This is not the doctor result."),
+    ...facts,
+    setHeading("What flora doctor checks", "In this order."),
+    ...DOCTOR_CHECKS.map(([n, d]) => setRow(n, d, null, { mono: true })),
+  );
+}
+
+// ---- Appearance
+function setAppearance(host) {
   const seg = el("div", { className: "seg", attrs: { role: "group", "aria-label": "Theme" } });
   const paint = () => { for (const b of seg.children) b.setAttribute("aria-pressed", String(b.dataset.theme === state.theme)); };
   for (const [v, label] of [["dark", "Dark"], ["light", "Light"]]) {
@@ -3593,7 +4149,7 @@ function settingsAppearance() {
     seg.appendChild(b);
   }
   paint();
-  return el("div", { className: "set-row" }, [el("div", { className: "lab" }, [el("span", { className: "t", text: "Theme" }), el("div", { className: "d", text: "Stored in this browser as flora.theme." })]), el("div", { className: "ctl" }, [seg])]);
+  host.replaceChildren(el("div", { className: "set-row" }, [el("div", { className: "lab" }, [el("span", { className: "t", text: "Theme" }), el("div", { className: "d", text: "Stored in this browser as flora.theme." })]), el("div", { className: "ctl" }, [seg])]));
 }
 
 // ============================================================ bootstrap + connection
