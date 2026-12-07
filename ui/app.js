@@ -47,6 +47,13 @@ const BLUEPRINTS = [
 ];
 const MODEL_SCOPE_ROLES = ["coordinator", "lead", "implementer", "reviewer", "tester", "researcher", "observer"];
 
+// Avatar letter: skip a "<group>-" prefix so payments-api-dev shows "A", not "P".
+function botInitial(name) {
+  const n = String(name || "?");
+  const g = (state.groups || []).find((x) => x && x.name && n.startsWith(`${x.name}-`) && n.length > x.name.length + 1);
+  return (g ? n.slice(g.name.length + 1) : n).charAt(0).toUpperCase();
+}
+
 let composerPopAbort = null;
 
 const state = {
@@ -67,6 +74,9 @@ const state = {
   tasks: [],
   stats: null,
   handoffCount: 0,
+  handoffs: [], // threads in status handoff_required, across all bots
+  roomMembers: new Map(), // room id -> members, for set_role previous-role lookups
+  staleNudged: new Map(), // task id -> updated_at at the time of the last stale_task_nudge event (SSE only, never stored)
   recent: [],
   selectedGroupId: null,
   selectedBbDoc: null,
@@ -424,7 +434,12 @@ function handleGlobalEvent({ event, data }) {
     swallow(refreshHandoffs());
   } else if (t === "handoff_required") {
     swallow(refreshHandoffs());
+  } else if (t === "stale_task_nudge") {
+    // Only an SSE event: the daemon stores nothing for it, so the marker lasts for this page session.
+    if (p.task_id) state.staleNudged.set(p.task_id, p.updated_at || "");
+    if (route === "tasks") swallow(refreshTasks());
   } else if (t === "bot_role_updated") {
+    if (p.room_id) state.roomMembers.delete(p.room_id);
     const rb = p.bot_id ? getBotById(p.bot_id) : null;
     pushRecent(`@${p.name || (rb && rb.name) || "bot"}`, `now ${p.role || "updated"}`);
   }
@@ -527,24 +542,41 @@ async function refreshInbox() {
   const [a, d, au] = await Promise.all([
     apiRequest("/v1/approvals?status=pending"),
     apiRequest("/v1/drafts?status=pending"),
-    apiRequest("/v1/audit?limit=40"),
+    apiRequest("/v1/audit?limit=100"),
   ]);
   state.approvals = a.approvals || [];
   state.drafts = d.drafts || [];
   state.auditLog = au.entries || [];
-  const total = state.approvals.length + state.drafts.length;
-  const badge = $("inbox-badge");
-  badge.textContent = String(total);
-  badge.classList.toggle("hidden", total === 0);
+  paintInboxBadge();
+  await prefetchRoleRooms();
   if (state.route.name === "inbox") renderInboxBody();
   if (state.route.name === "chief" || state.route.name === "room") { renderTranscript(); }
   if (state.route.name === "chief") renderAside();
 }
 
+// Nav badge: pending approvals + pending drafts + handoffs. The audit log is never counted.
+function paintInboxBadge() {
+  const total = state.approvals.length + state.drafts.length + state.handoffs.length;
+  const badge = $("inbox-badge");
+  badge.textContent = String(total);
+  badge.classList.toggle("hidden", total === 0);
+}
+
+// Room member roles for pending set_role approvals, so the "previous role" is the room role, not the bot's own.
+async function prefetchRoleRooms() {
+  const ids = [...new Set(state.approvals.filter((a) => a.tool_name === "set_role" && a.room_id).map((a) => a.room_id))];
+  await Promise.all(ids.map(async (id) => {
+    try { state.roomMembers.set(id, (await apiRequest(`/v1/rooms/${encodeURIComponent(id)}`)).members || []); } catch { /* keep the bot role as fallback */ }
+  }));
+}
+
 async function refreshHandoffs() {
   try {
     const lists = await Promise.all(state.bots.map((b) => apiRequest(`/v1/bots/${encodeURIComponent(b.id)}/threads`).catch(() => ({ threads: [] }))));
-    state.handoffCount = lists.reduce((n, r) => n + (r.threads || []).filter((t) => t.status === "handoff_required").length, 0);
+    state.handoffs = lists.flatMap((r) => (r.threads || []).filter((t) => t.status === "handoff_required"));
+    state.handoffCount = state.handoffs.length;
+    paintInboxBadge();
+    if (state.route.name === "inbox") renderInboxBody();
     if (state.route.name === "chief") renderAside();
   } catch { /* ignore */ }
 }
@@ -553,7 +585,7 @@ async function refreshTasks() {
   const gid = state.selectedGroupId || "";
   const res = await apiRequest(`/v1/tasks${gid ? `?group=${encodeURIComponent(gid)}` : ""}`);
   state.tasks = res.tasks || [];
-  if (state.route.name === "tasks") renderKanban();
+  if (state.route.name === "tasks") renderTasks();
 }
 
 // ============================================================ router
@@ -736,7 +768,7 @@ function assistantNode(m, opts) {
     const bot = m.sender_bot_id ? getBotById(m.sender_bot_id) : null;
     const name = bot ? bot.name : "bot";
     kids.push(el("div", { className: "sender" }, [
-      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: name.charAt(0).toUpperCase() }),
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(name) }),
       el("span", { className: "name", text: `@${name}` }),
       el("span", { className: "meta", text: [(opts.roleFor && m.sender_bot_id && opts.roleFor(m.sender_bot_id)) || (bot ? bot.role : ""), m.model_used || ""].filter(Boolean).join(" · ") }),
       el("span", { className: "time", text: fmtTime(m.created_at) }),
@@ -873,7 +905,11 @@ function roleChangeInfo(a) {
   const scope = String(args.scope || (a.room_id ? "room" : "bot")).toLowerCase();
   let prev = bot ? bot.role : "";
   const c = state.chat;
-  if (scope === "room" && c && c.kind === "room" && c.roomId === a.room_id) prev = roomMemberRole(c, a.bot_id) || prev;
+  if (scope === "room") {
+    const live = c && c.kind === "room" && c.roomId === a.room_id ? roomMemberRole(c, a.bot_id) : null;
+    const cached = (state.roomMembers.get(a.room_id) || []).find((m) => m.bot_id === a.bot_id);
+    prev = live || (cached && cached.role) || prev;
+  }
   const toolset = args.sync_toolset === false ? null : ROLE_TOOLSET[role];
   return { role, scope, prev, toolset, room, reason: typeof args.reason === "string" ? args.reason.trim() : "" };
 }
@@ -1384,7 +1420,7 @@ function renderRoomAside() {
     const isLead = room.lead_bot_id === m.bot_id;
     const override = bot && m.role !== bot.role && !(isLead && m.role === "lead");
     return el("div", { className: "member-row" }, [
-      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: (bot ? bot.name : "?").charAt(0).toUpperCase() }),
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(bot ? bot.name : "?") }),
       el("div", { className: "who" }, [
         el("span", {}, [el("span", { className: "n", text: `@${bot ? bot.name : m.bot_id}` }), " ", el("span", { className: "role", text: m.role }), isLead ? el("span", { className: "faint-tag", text: "lead" }) : null, override ? el("span", { className: "faint-tag", title: `The bot's own role is ${bot.role}`, text: "room override" }) : null]),
         bot ? el("span", { className: "eng", text: memberEngine(bot) }) : null,
@@ -1637,42 +1673,250 @@ function btn(label, cls, onClick) {
 }
 
 // ============================================================ Inbox
+const inboxUi = { tab: "all", selected: null, editing: null, notes: new Map() };
+const INBOX_TABS = [["all", "All"], ["approvals", "Approvals"], ["drafts", "Drafts"], ["handoffs", "Handoffs"], ["audit", "Audit"]];
+
+function fmtAgo(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return "";
+  const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  return d.toLocaleDateString();
+}
+
+function fmtFull(iso) {
+  const d = new Date(iso);
+  return !iso || Number.isNaN(d.getTime()) ? "" : d.toLocaleString([], { dateStyle: "medium", timeStyle: "medium" });
+}
+
+function roomLabel(roomId) {
+  const room = roomId ? getRoomById(roomId) : null;
+  if (!room) return "";
+  const grp = room.group_id ? getGroupById(room.group_id) : null;
+  return grp ? `${grp.name}/#${room.name}` : `#${room.name}`;
+}
+
+const itemSource = (roomId, botId) => [roomLabel(roomId), botId ? botLabel(botId) : ""].filter(Boolean).join(" · ") || "workspace";
+const article = (word) => (/^[aeiou]/i.test(word) ? "an" : "a");
+
+function approvalTitle(a, short) {
+  const who = botLabel(a.bot_id);
+  const rc = roleChangeInfo(a);
+  if (rc) return short ? `set_role: ${who} to ${rc.role}` : `${who} wants to become ${article(rc.role)} ${rc.role}`;
+  const what = a.action_summary || `use ${a.tool_name}`;
+  return short ? truncate(a.action_summary || a.tool_name, 70) : `${who} wants to ${what}`;
+}
+
+function inboxItems() {
+  const items = [];
+  for (const a of state.approvals) items.push({ key: `approval:${a.id}`, type: "approval", kind: "Approval", title: approvalTitle(a, true), source: itemSource(a.room_id, a.bot_id), at: a.created_at, ref: a });
+  for (const d of state.drafts) items.push({ key: `draft:${d.id}`, type: "draft", kind: `Draft · ${d.kind}`, title: d.title || d.kind, source: itemSource(d.room_id, d.bot_id), at: d.created_at, ref: d });
+  for (const t of state.handoffs) items.push({ key: `handoff:${t.id}`, type: "handoff", kind: "Handoff", title: `${botLabel(t.bot_id)} paused${t.handoff_note ? `: ${truncate(t.handoff_note, 48)}` : ""}`, source: itemSource(t.room_id, t.bot_id), at: t.updated_at, ref: t });
+  items.sort((x, y) => String(y.at).localeCompare(String(x.at)));
+  return items;
+}
+
+function auditItems() {
+  return state.auditLog.map((r) => ({ key: `audit:${r.id}`, type: "audit", kind: r.event_type, title: r.event_type, source: r.actor, at: r.created_at, ref: r }));
+}
+
 async function viewInbox() {
-  setHead("Inbox", { actions: [btn("Refresh", "sel btn-quiet", () => swallow(refreshInbox()))] });
-  const v = mountView(true);
-  v.id = "inbox-body";
-  await refreshInbox();
+  setHead("Inbox", { ruled: true, sub: "Drafts, approvals and handoffs waiting on you, plus the audit log", actions: [btn("Refresh", "sel btn-quiet", () => swallow(Promise.all([refreshInbox(), refreshHandoffs()])))] });
+  const scroll = $("main-scroll");
+  scroll.className = "pane main-scroll flush";
+  scroll.replaceChildren(el("div", { className: "inbox", id: "inbox-body" }));
+  await Promise.all([refreshInbox(), refreshHandoffs()]);
+  renderInboxBody();
 }
 
 function renderInboxBody() {
   const v = document.getElementById("inbox-body");
   if (!v) return;
-  const section = (title, count, kids, emptyText) => el("section", { className: "stack" }, [
-    el("h2", { className: "section-title" }, [title, el("span", { className: "n", text: String(count) })]),
-    ...(kids.length ? kids : [el("div", { className: "empty", text: emptyText })]),
-  ]);
-  const approvals = state.approvals.map((a) => {
-    const card = approvalCardNode(a);
-    return card;
-  });
-  const drafts = state.drafts.map((d) => el("div", { className: "card" }, [
-    el("div", { className: "card-head" }, [el("strong", { text: d.title || d.kind }), el("span", { className: "tag", text: d.kind }), el("span", { className: "spacer faint", text: fmtTime(d.created_at) })]),
-    el("pre", { className: "block", text: d.body || d.action_payload_json || "" }),
-    el("div", { className: "actions", attrs: { style: "display:flex;gap:8px" } }, [
-      btn("Mark executed", "btn-primary", () => executeDraft(d.id)),
-      btn("Discard", "btn-quiet", () => discardDraft(d.id)),
+  const all = inboxItems();
+  const isAudit = inboxUi.tab === "audit";
+  const visible = isAudit ? auditItems() : all.filter((i) => inboxUi.tab === "all" || `${i.type}s` === inboxUi.tab);
+  const sel = visible.find((i) => i.key === inboxUi.selected) || visible[0] || null;
+  const selKey = sel ? sel.key : null;
+  const prevList = v.querySelector(".inbox-rows");
+  const prevScroll = prevList ? prevList.scrollTop : 0;
+  const prevKey = v.dataset.sel || null;
+  inboxUi.selected = selKey;
+  if (inboxUi.editing && (!sel || sel.type !== "draft" || sel.ref.id !== inboxUi.editing.id)) inboxUi.editing = null;
+
+  const tabs = el("div", { className: "inbox-tabs", attrs: { role: "group", "aria-label": "Filter" } }, INBOX_TABS.map(([key, label]) => {
+    const n = key === "audit" ? "" : ` ${all.filter((i) => key === "all" || `${i.type}s` === key).length}`;
+    return el("button", { type: "button", className: "sel tab", text: `${label}${n}`, attrs: { "aria-pressed": inboxUi.tab === key ? "true" : "false" }, onClick: () => { inboxUi.tab = key; inboxUi.selected = null; renderInboxBody(); } });
+  }));
+  const rows = el("ul", { className: "inbox-rows pane" }, visible.map((i) => el("li", {}, [
+    el("button", { type: "button", className: "sel inbox-row", attrs: { "aria-current": i.key === selKey ? "true" : "false" }, onClick: () => { inboxUi.selected = i.key; renderInboxBody(); } }, [
+      el("span", { className: "r1" }, [el("span", { className: `kind${i.type === "audit" ? " mono" : i.type === "draft" ? "" : " warn"}`, text: i.kind }), el("span", { className: "faint", text: fmtAgo(i.at) })]),
+      i.type === "audit" ? null : el("span", { className: "t", text: i.title }),
+      el("span", { className: "src mono", text: i.source }),
     ]),
-    el("div", { className: "note faint", text: "Executing a draft records it as executed; it does not run anything." }),
+  ])));
+  const listEmpty = visible.length === 0
+    ? el("div", { className: "inbox-empty", text: isAudit ? "No audit entries recorded." : all.length === 0 ? "All caught up." : "Nothing in this tab." })
+    : null;
+  const list = el("section", { className: "inbox-list", attrs: { "aria-label": "Inbox items" } }, [tabs, rows, listEmpty]);
+
+  const detail = el("section", { className: "inbox-detail pane", id: "inbox-detail", attrs: { "aria-label": "Detail" } });
+  // Keep an in-progress text field alive when only the list changed underneath it.
+  const old = document.getElementById("inbox-detail");
+  const typing = old && old.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (typing && prevKey === selKey && selKey) {
+    v.replaceChildren(list, old);
+  } else {
+    if (!sel) {
+      detail.appendChild(isAudit || all.length ? el("div", { className: "inbox-clear" }, [el("div", { className: "muted", text: isAudit ? "No audit entries yet." : "Pick an item to review it." })])
+        : el("div", { className: "inbox-clear" }, [icon("arrow", 28), el("div", { className: "strong", text: "Nothing needs you right now." }), el("div", { className: "muted", text: "Bots will show up here when they need a decision." })]));
+    } else {
+      detail.appendChild(inboxDetailNode(sel));
+    }
+    v.replaceChildren(list, detail);
+  }
+  v.dataset.sel = selKey || "";
+  const newRows = v.querySelector(".inbox-rows");
+  if (newRows) newRows.scrollTop = prevScroll;
+}
+
+function ibKicker(text, warn) {
+  return el("div", { className: `ib-kicker${warn ? " warn" : ""}` }, [warn ? el("span", { className: "dot", attrs: { "aria-hidden": "true" } }) : null, text]);
+}
+function ibBlock(label, ...kids) {
+  return el("div", { className: "ib-block" }, [el("div", { className: "ib-label", text: label }), el("div", { className: "ib-text" }, kids.flat())]);
+}
+const ibCode = (t) => el("code", { className: "inline", text: t });
+function ibGrid(pairs) {
+  return el("div", { className: "ib-grid" }, pairs.filter((p) => p[1]).map(([k, val]) => el("div", { className: "ib-cell" }, [el("div", { className: "ib-label", text: k }), el("div", { className: "mono small", text: val })])));
+}
+
+function inboxDetailNode(item) {
+  const wrap = el("div", { className: "ib-inner" });
+  if (item.type === "approval") wrap.append(...approvalDetailNodes(item.ref));
+  else if (item.type === "draft") wrap.append(...draftDetailNodes(item.ref));
+  else if (item.type === "handoff") wrap.append(...handoffDetailNodes(item.ref));
+  else wrap.append(...auditDetailNodes(item.ref));
+  return wrap;
+}
+
+function approvalDetailNodes(a) {
+  const who = botLabel(a.bot_id);
+  const rc = roleChangeInfo(a);
+  const args = parseJsonSafe(a.args || a.args_json);
+  const hasArgs = args && typeof args === "object" && Object.keys(args).length > 0;
+  const bot = a.bot_id ? getBotById(a.bot_id) : null;
+  const out = [ibKicker(`Approval · ${approvalContext(a)}`, true), el("h2", { className: "ib-title", text: approvalTitle(a, false) })];
+  out.push(el("code", { className: "ib-cmd", text: rc ? `set_role ${JSON.stringify(args)}` : approvalCommand(a) }));
+  if (!rc && hasArgs && !(Object.keys(args).length === 1 && typeof args.command === "string")) out.push(ibBlock("Arguments", el("pre", { className: "block", text: JSON.stringify(args, null, 2) })));
+  if (rc && rc.reason) out.push(ibBlock("Reason given", rc.reason));
+  if (rc) {
+    const where = rc.scope === "room" && rc.room ? `In #${rc.room.name} only, ` : rc.scope === "room" ? "In that room only, " : "Everywhere, ";
+    out.push(ibBlock("What changes", `${where}${who} goes from `, ibCode(rc.prev || "?"), " to ", ibCode(rc.role),
+      rc.toolset ? [" and its toolset becomes ", ibCode(rc.toolset), " from the next turn."] : ". Its toolset is left as it is.",
+      ` ${rc.scope === "room" ? "The bot's own role is unchanged. " : ""}Its model does not change. To revert, set the role again.`));
+  }
+  out.push(ibBlock("Why you are asked", ibCode(a.tool_name), " has risk tier ", ibCode(a.risk_tier || "ask"),
+    bot && bot.approval_policy ? [` under ${who}'s `, ibCode(bot.approval_policy), " approval policy."] : "."));
+  out.push(ibGrid([["bot", a.bot_id ? who : ""], ["room", roomLabel(a.room_id)], ["thread", a.thread_id ? shortId(a.thread_id) : ""], ["requested", fmtAgo(a.created_at)]]));
+  const actions = el("div", { className: "ib-actions" });
+  const mk = (label, cls, approved, scope) => el("button", { type: "button", className: cls, text: label, onClick: () => { for (const b of actions.querySelectorAll("button")) b.disabled = true; resolveApproval(a, approved, scope); } });
+  actions.append(mk("Approve once", "btn btn-primary lg", true, "once"), mk("Allow for this thread", "btn lg", true, "thread"), mk(`Allow for ${who}`, "btn lg", true, "bot"), mk("Deny", "btn btn-quiet lg", false, "once"));
+  out.push(actions);
+  if (rc) out.push(el("div", { className: "ib-foot" }, ["Approving applies the role and records ", el("code", { className: "inline", text: "bot_role_updated" }), "."]));
+  return out;
+}
+
+function draftDetailNodes(d) {
+  const out = [ibKicker(`Draft · ${d.kind} · ${itemSource(d.room_id, d.bot_id)}`, false)];
+  const edit = inboxUi.editing && inboxUi.editing.id === d.id ? inboxUi.editing : null;
+  if (edit) {
+    const title = el("input", { type: "text", value: edit.title, attrs: { "aria-label": "Draft title" } });
+    const body = el("textarea", { className: "field code", value: edit.body, attrs: { rows: 14, "aria-label": "Draft body" } });
+    title.addEventListener("input", () => { edit.title = title.value; });
+    body.addEventListener("input", () => { edit.body = body.value; });
+    out.push(fieldRow("Title", title), fieldRow("Body", body, "Markdown. Saved with PATCH /v1/drafts/:id."));
+    out.push(el("div", { className: "ib-actions" }, [
+      btn("Save", "btn-primary lg", () => saveDraftEdit(d)),
+      btn("Cancel", "btn-quiet lg", () => { inboxUi.editing = null; renderInboxBody(); }),
+    ]));
+    return out;
+  }
+  out.push(el("h2", { className: "ib-title", text: d.title || d.kind }));
+  out.push(el("div", { className: "ib-doc" }, [d.body ? renderMarkdown(d.body) : el("div", { className: "faint", text: "This draft has no body." })]));
+  const payload = d.action_payload_json && d.action_payload_json.trim() !== "{}" ? parseJsonSafe(d.action_payload_json) : null;
+  if (payload && Object.keys(payload).length) out.push(ibBlock("Action payload", el("pre", { className: "block", text: JSON.stringify(payload, null, 2) })));
+  out.push(ibGrid([["bot", d.bot_id ? botLabel(d.bot_id) : ""], ["room", roomLabel(d.room_id)], ["thread", d.thread_id ? shortId(d.thread_id) : ""], ["created", fmtAgo(d.created_at)]]));
+  out.push(el("div", { className: "ib-actions" }, [
+    btn("Approve & execute", "btn-primary lg", () => executeDraft(d.id)),
+    btn("Edit", "lg", () => { inboxUi.editing = { id: d.id, title: d.title || "", body: d.body || "" }; renderInboxBody(); }),
+    btn("Discard", "btn-quiet lg", () => discardDraft(d.id)),
   ]));
-  const audit = state.auditLog.map((row) => el("div", { className: "card" }, [
-    el("div", { className: "card-head" }, [el("strong", { className: "mono", text: row.event_type }), el("span", { className: "faint", text: `${row.actor}` }), el("span", { className: "spacer faint", text: row.created_at || "" })]),
-    el("pre", { className: "block", text: row.detail_json || "{}" }),
-  ]));
-  v.replaceChildren(
-    section("Approvals", state.approvals.length, approvals, "No pending approvals."),
-    section("Drafts", state.drafts.length, drafts, "No pending drafts."),
-    section("Audit log", state.auditLog.length, audit, "No audit entries recorded."),
-  );
+  out.push(el("div", { className: "ib-foot" }, ["Approve & execute marks the draft ", el("code", { className: "inline", text: "executed" }), " and emits ", el("code", { className: "inline", text: "draft_executed" }), ". Flora does not run it for you."]));
+  return out;
+}
+
+function handoffDetailNodes(t) {
+  const who = botLabel(t.bot_id);
+  const note = el("textarea", { className: "field", value: inboxUi.notes.get(t.id) || "", attrs: { rows: 3, id: `ho-note-${t.id}`, placeholder: "Optional note sent with the resume" } });
+  note.addEventListener("input", () => inboxUi.notes.set(t.id, note.value));
+  const resume = el("button", { type: "button", className: "btn btn-primary lg", text: "Resume" });
+  resume.addEventListener("click", () => resumeThread(t, note.value.trim(), resume));
+  const room = t.room_id ? getRoomById(t.room_id) : null;
+  return [
+    ibKicker(`Handoff · ${itemSource(t.room_id, t.bot_id)}`, true),
+    el("h2", { className: "ib-title", text: `${who} is paused` }),
+    el("div", { className: "ib-text" }, ["Thread status ", ibCode("handoff_required"), t.handoff_note ? `. Handoff note: ${t.handoff_note}` : ". The bot paused and asked for a human to take over."]),
+    ibGrid([["thread", shortId(t.id)], ["title", t.title], ["paused", fmtAgo(t.updated_at)]]),
+    el("div", { className: "ib-block" }, [el("label", { className: "ib-label", text: `Note for ${who} (optional)`, attrs: { for: note.id } }), note]),
+    el("div", { className: "ib-actions" }, [resume, room ? el("a", { className: "btn lg sel", text: `Open #${room.name}`, attrs: { href: `#/room/${encodeURIComponent(room.id)}` } }) : null]),
+  ];
+}
+
+function auditDetailNodes(r) {
+  const detail = r.detail && typeof r.detail === "object" ? r.detail : parseJsonSafe(r.detail_json) || {};
+  return [
+    el("div", { className: "ib-kicker" }, ["Audit · read-only"]),
+    el("h2", { className: "ib-title mono", text: r.event_type }),
+    el("div", { className: "ib-grid" }, [
+      el("div", { className: "ib-cell" }, [el("div", { className: "ib-label", text: "actor" }), el("div", { className: "mono small", text: r.actor })]),
+      el("div", { className: "ib-cell" }, [el("div", { className: "ib-label", text: "when" }), el("div", { text: fmtFull(r.created_at) || r.created_at })]),
+      r.bot_id ? el("div", { className: "ib-cell" }, [el("div", { className: "ib-label", text: "bot" }), el("div", { className: "mono small", text: botLabel(r.bot_id) })]) : null,
+      r.room_id ? el("div", { className: "ib-cell" }, [el("div", { className: "ib-label", text: "room" }), el("div", { className: "mono small", text: roomLabel(r.room_id) || r.room_id })]) : null,
+    ]),
+    ibBlock("detail", el("pre", { className: "block", text: JSON.stringify(detail, null, 2) })),
+    el("div", { className: "ib-foot" }, ["From ", el("code", { className: "inline", text: "GET /v1/audit" }), ". Entries are never edited from here."]),
+  ];
+}
+
+async function resumeThread(t, note, btnEl) {
+  btnEl.disabled = true;
+  try {
+    await apiRequest(`/v1/threads/${encodeURIComponent(t.id)}/resume`, { method: "POST", body: note ? { note } : {} });
+    inboxUi.notes.delete(t.id);
+    showToast(`${botLabel(t.bot_id)} resumed`);
+    state.handoffs = state.handoffs.filter((x) => x.id !== t.id);
+    state.handoffCount = state.handoffs.length;
+    paintInboxBadge();
+    renderInboxBody();
+    swallow(refreshHandoffs());
+  } catch (err) {
+    btnEl.disabled = false;
+    showToast(err.message, "error");
+  }
+}
+
+async function saveDraftEdit(d) {
+  const e = inboxUi.editing;
+  if (!e || e.id !== d.id) return;
+  try {
+    await apiRequest(`/v1/drafts/${encodeURIComponent(d.id)}`, { method: "PATCH", body: { title: e.title, body: e.body } });
+    inboxUi.editing = null;
+    showToast("Draft saved");
+    await refreshInbox();
+  } catch (err) { showToast(err.message, "error"); }
 }
 
 async function executeDraft(id) {
@@ -1685,15 +1929,40 @@ async function discardDraft(id) {
 }
 
 // ============================================================ Tasks
+const tasksUi = { view: "board", room: "all", drawerId: null, diff: null, confirmRemove: false };
+const STATUS_LABEL = { backlog: "To Do", in_progress: "In Progress", in_review: "In Review", blocked: "Blocked", done: "Done" };
+const taskById = (id) => state.tasks.find((t) => t.id === id) || null;
+const isStale = (t) => state.staleNudged.get(t.id) === t.updated_at;
+
 async function viewTasks() {
-  const sel = groupSelect(() => swallow(refreshTasks()));
-  setHead("Tasks", { actions: [sel, btn("Refresh", "sel btn-quiet", () => swallow(refreshTasks())), btn("New task", "btn-primary", () => toggleNewTask())] });
+  const sel = groupSelect(() => { tasksUi.room = "all"; closeModalsSilently(); swallow(refreshTasks()); });
+  const seg = el("div", { className: "seg", attrs: { role: "group", "aria-label": "View" } }, [["board", "Board"], ["deps", "Dependencies"]].map(([k, label]) =>
+    el("button", { type: "button", className: "sel", text: label, attrs: { "aria-pressed": tasksUi.view === k ? "true" : "false" }, onClick: () => { tasksUi.view = k; renderTasks(); } })));
+  setHead("Tasks", { ruled: true, actions: [sel, seg, btn("New task", "btn-primary", () => toggleNewTask())] });
   const v = mountView();
   v.appendChild(el("div", { id: "new-task-slot" }));
-  v.appendChild(el("div", { className: "kanban", id: "kanban" }));
+  v.appendChild(el("div", { id: "tasks-body", className: "stack" }));
   if (!state.groups.length) { v.appendChild(el("div", { className: "empty", text: "Create or spawn a group to start a task board." })); return; }
   await refreshTasks();
 }
+
+function renderTasks() {
+  const host = document.getElementById("tasks-body");
+  if (!host) return;
+  for (const b of document.querySelectorAll('.head-actions .seg button')) b.setAttribute("aria-pressed", String((b.textContent === "Board") === (tasksUi.view === "board")));
+  const rooms = state.rooms.filter((r) => r.group_id === state.selectedGroupId);
+  const hasNoRoom = state.tasks.some((t) => !t.room_id);
+  const chips = [["all", "All"], ...rooms.map((r) => [r.id, `#${r.name}`]), ...(hasNoRoom ? [["none", "No room"]] : [])];
+  if (!chips.some((c) => c[0] === tasksUi.room)) tasksUi.room = "all";
+  const filters = el("div", { className: "chips", attrs: { role: "group", "aria-label": "Filter by room" } }, [
+    el("span", { className: "ib-label chips-label", text: "Room" }),
+    ...chips.map(([k, label]) => el("button", { type: "button", className: "sel chip", text: label, attrs: { "aria-pressed": tasksUi.room === k ? "true" : "false" }, onClick: () => { tasksUi.room = k; renderTasks(); } })),
+  ]);
+  const visible = state.tasks.filter((t) => tasksUi.room === "all" || (tasksUi.room === "none" ? !t.room_id : t.room_id === tasksUi.room));
+  host.replaceChildren(filters, tasksUi.view === "board" ? kanbanNode(visible) : depsNode(visible));
+  if (tasksUi.drawerId) renderTaskDrawer();
+}
+const renderKanban = renderTasks;
 
 function toggleNewTask() {
   const slot = document.getElementById("new-task-slot");
@@ -1701,12 +1970,22 @@ function toggleNewTask() {
   if (slot.firstChild) { clearEl(slot); return; }
   if (!state.selectedGroupId) { showToast("Create or select a group first", "warn"); return; }
   const title = el("input", { type: "text", attrs: { placeholder: "Title", required: true } });
-  const desc = el("input", { type: "text", attrs: { placeholder: "Description (optional)" } });
-  const assignee = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(Unassigned)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` }))]);
-  const room = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(No room)" }), ...state.rooms.filter((r) => r.group_id === state.selectedGroupId).map((r) => el("option", { value: r.id, text: `#${r.name}` }))]);
-  const status = el("select", { className: "sel-input" }, KANBAN_COLUMNS.map((c) => el("option", { value: c.apiStatus, text: c.label })));
+  const desc = el("textarea", { className: "field", attrs: { rows: 2, placeholder: "Description (optional)" } });
+  const assignee = el("select", { className: "sel-input", attrs: { "aria-label": "Assignee" } }, [el("option", { value: "", text: "(Unassigned)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` }))]);
+  const room = el("select", { className: "sel-input", attrs: { "aria-label": "Room" } }, [el("option", { value: "", text: "(No room)" }), ...state.rooms.filter((r) => r.group_id === state.selectedGroupId).map((r) => el("option", { value: r.id, text: `#${r.name}` }))]);
+  const status = el("select", { className: "sel-input", attrs: { "aria-label": "Status" } }, KANBAN_COLUMNS.map((c) => el("option", { value: c.apiStatus, text: c.label })));
+  const picked = new Set();
+  const depChips = state.tasks.map((t) => el("button", { type: "button", className: "sel chip", text: truncate(t.title, 40), attrs: { "aria-pressed": "false" }, onClick: (e) => {
+    if (picked.has(t.id)) picked.delete(t.id); else picked.add(t.id);
+    e.currentTarget.setAttribute("aria-pressed", picked.has(t.id) ? "true" : "false");
+  } }));
   const form = el("form", { className: "card" }, [
-    el("div", { className: "form-grid" }, [fieldRow("Title", title), fieldRow("Description", desc), el("div", { className: "toolbar" }, [assignee, room, status])]),
+    el("div", { className: "form-grid" }, [
+      fieldRow("Title", title),
+      fieldRow("Description", desc),
+      el("div", { className: "toolbar" }, [assignee, room, status]),
+      depChips.length ? el("div", { className: "field-row" }, [el("label", { text: "Depends on" }), el("div", { className: "chips" }, depChips), el("div", { className: "hint", text: "Prerequisite tasks. This task unlocks when all of them are done." })]) : null,
+    ]),
     el("div", { className: "form-actions" }, [btn("Cancel", "btn-quiet", () => clearEl(slot)), el("button", { type: "submit", className: "btn btn-primary", text: "Create task" })]),
   ]);
   form.addEventListener("submit", async (e) => {
@@ -1715,46 +1994,196 @@ function toggleNewTask() {
     if (assignee.value) payload.assignee = assignee.value;
     if (room.value) payload.room = room.value;
     try {
-      await apiRequest("/v1/tasks", { method: "POST", body: payload });
+      const res = await apiRequest("/v1/tasks", { method: "POST", body: payload });
+      const newId = res && res.task && res.task.id;
+      let failed = 0;
+      for (const dep of picked) {
+        try { await apiRequest(`/v1/tasks/${encodeURIComponent(newId)}/deps`, { method: "POST", body: { depends_on: dep } }); } catch (err) { failed += 1; showToast(err.message, "error"); }
+      }
       clearEl(slot);
       await refreshTasks();
-      showToast("Task created");
+      showToast(failed ? "Task created, some dependencies failed" : "Task created", failed ? "warn" : "info");
     } catch (err) { showToast(err.message, "error"); }
   });
   slot.appendChild(form);
   title.focus();
 }
 
-function renderKanban() {
-  const board = document.getElementById("kanban");
-  if (!board) return;
-  board.replaceChildren(...KANBAN_COLUMNS.map((col) => {
-    const tasks = state.tasks.filter((t) => normalizeTaskColumnKey(t.status) === col.key);
-    const cards = tasks.map((t) => {
-      const assignee = t.assignee_bot_id ? getBotById(t.assignee_bot_id) : null;
-      const deps = Array.isArray(t.depends_on) ? t.depends_on.length : 0;
-      const actions = [];
-      if (col.next) actions.push(btn(`${col.nextLabel} →`, "btn-sm", () => advanceTask(t.id, col.next)));
-      if (col.key !== "blocked" && col.key !== "done") actions.push(btn("Block", "btn-sm btn-quiet", () => advanceTask(t.id, "blocked")));
-      return el("article", { className: "task-card" }, [
-        el("div", { className: "t", text: t.title }),
-        t.description ? el("div", { className: "d", text: t.description }) : null,
-        el("div", { className: "m" }, [el("span", { text: assignee ? `@${assignee.name}` : "unassigned" }), deps ? el("span", { text: `deps:${deps}` }) : null, t.git_branch ? el("span", { text: t.git_branch }) : null]),
-        actions.length ? el("div", { className: "a" }, actions) : null,
-      ]);
-    });
-    return el("section", { className: "kanban-col" }, [
-      el("div", { className: "kanban-head" }, [el("span", { text: col.label }), el("span", { text: String(tasks.length) })]),
-      ...cards,
+function taskCardNode(t) {
+  const col = KANBAN_COLUMNS.find((c) => c.key === normalizeTaskColumnKey(t.status)) || KANBAN_COLUMNS[0];
+  const assignee = t.assignee_bot_id ? getBotById(t.assignee_bot_id) : null;
+  const reviewer = t.reviewer_bot_id ? getBotById(t.reviewer_bot_id) : null;
+  const room = t.room_id ? getRoomById(t.room_id) : null;
+  const deps = (t.depends_on || []).map((id) => taskById(id) || { id, title: shortId(id), status: "unknown" });
+  const waiting = t.status === "done" ? [] : deps.filter((d) => d.status !== "done");
+  const unblocks = t.status === "done" ? [] : state.tasks.filter((x) => (x.depends_on || []).includes(t.id));
+  const actions = [];
+  if (col.next) actions.push(btn(`${col.nextLabel} →`, "sel btn-sm", () => advanceTask(t.id, col.next)));
+  if (col.key !== "blocked" && col.key !== "done") actions.push(btn("Block", "sel btn-sm btn-quiet", () => advanceTask(t.id, "blocked")));
+  actions.push(btn("Details", "sel btn-sm btn-quiet", () => openTaskDrawer(t.id)));
+  return el("article", { className: "task-card", attrs: { "data-task-id": t.id } }, [
+    el("div", { className: "tc-top" }, [el("span", { className: "mono faint small", text: shortId(t.id) }), el("span", { className: "muted small", text: room ? `#${room.name}` : "" })]),
+    el("button", { type: "button", className: "tc-title", text: t.title, onClick: () => openTaskDrawer(t.id) }),
+    el("div", { className: "tc-who" }, [el("span", { className: "avatar sm", attrs: { "aria-hidden": "true" }, text: assignee ? botInitial(assignee.name) : "?" }), assignee ? `@${assignee.name}` : "unassigned"]),
+    waiting.length ? el("div", { className: "tc-warn", text: `waits on ${waiting.map((d) => truncate(d.title, 30)).join(", ")}` }) : null,
+    unblocks.length ? el("div", { className: "tc-note", text: `unblocks ${unblocks.map((d) => truncate(d.title, 30)).join(", ")}` }) : null,
+    reviewer ? el("div", { className: "tc-note", text: `reviewer @${reviewer.name}` }) : null,
+    t.git_branch ? el("div", { className: "tc-path", text: t.git_branch }) : null,
+    t.worktree_path ? el("div", { className: "tc-path", text: t.worktree_path }) : null,
+    isStale(t) ? el("div", { className: "tc-stale" }, [el("span", { className: "mono", text: "stale · nudged" }), el("span", { text: `${STATUS_LABEL[t.status] || t.status} for over 4h with no update, so the watcher emitted stale_task_nudge. Any change clears it.` })]) : null,
+    el("div", { className: "a" }, actions),
+  ]);
+}
+
+function kanbanNode(tasks) {
+  return el("div", { className: "kanban", id: "kanban" }, KANBAN_COLUMNS.map((col) => {
+    const colTasks = tasks.filter((t) => normalizeTaskColumnKey(t.status) === col.key);
+    return el("section", { className: "kanban-col", attrs: { "aria-label": col.label } }, [
+      el("div", { className: `kanban-head${col.key === "blocked" ? " warn" : ""}` }, [el("span", { text: col.label }), el("span", { text: String(colTasks.length) })]),
+      ...(colTasks.length ? colTasks.map(taskCardNode) : [el("div", { className: "kanban-empty", text: "No tasks" })]),
     ]);
   }));
 }
 
+function depsNode(tasks) {
+  const ids = new Set(tasks.map((t) => t.id));
+  const level = new Map();
+  const visiting = new Set();
+  const lvl = (t) => {
+    if (level.has(t.id)) return level.get(t.id);
+    if (visiting.has(t.id)) return 0;
+    visiting.add(t.id);
+    let n = 0;
+    for (const d of t.depends_on || []) { const dt = taskById(d); if (dt) n = Math.max(n, lvl(dt) + 1); }
+    visiting.delete(t.id);
+    level.set(t.id, n);
+    return n;
+  };
+  const linked = tasks.filter((t) => (t.depends_on || []).length || state.tasks.some((x) => (x.depends_on || []).includes(t.id)));
+  if (!linked.length) return el("div", { className: "empty", text: "No task has dependencies yet. Add some with Depends on in the New task form." });
+  linked.sort((a, b) => lvl(a) - lvl(b) || String(a.created_at).localeCompare(String(b.created_at)));
+  return el("div", { className: "deps" }, [
+    el("p", { className: "muted", text: "A task unlocks (task_unlocked) when every task it depends on is done. Blocked tasks then return to To Do." }),
+    el("ol", { className: "dep-list" }, linked.map((t, i) => {
+      const assignee = t.assignee_bot_id ? getBotById(t.assignee_bot_id) : null;
+      const room = t.room_id ? getRoomById(t.room_id) : null;
+      return el("li", { className: "dep-item" }, [
+        el("div", { className: "dep-rail", attrs: { "aria-hidden": "true" } }, [el("span", { className: `dep-dot ${t.status}` }), i < linked.length - 1 ? el("span", { className: "dep-line" }) : null]),
+        el("div", { className: "dep-body" }, [
+          el("div", { className: "dep-h" }, [el("span", { className: "mono faint small", text: shortId(t.id) }), el("button", { type: "button", className: "tc-title", text: t.title, onClick: () => openTaskDrawer(t.id) })]),
+          el("div", { className: "dep-m" }, [
+            el("span", { className: t.status === "blocked" ? "warn-text" : t.status === "backlog" ? "faint" : "accent-text", text: (STATUS_LABEL[t.status] || t.status).toLowerCase() }),
+            room ? el("span", { text: `#${room.name}` }) : null,
+            el("span", { text: assignee ? `@${assignee.name}` : "unassigned" }),
+            (t.depends_on || []).length ? el("span", { className: "mono faint", text: `depends_on: ${(t.depends_on || []).map((d) => { const dt = taskById(d); return dt ? truncate(dt.title, 28) : shortId(d); }).join(", ")}` }) : null,
+          ]),
+        ]),
+      ]);
+    })),
+  ]);
+}
+
 async function advanceTask(id, status) {
   try {
-    await apiRequest(`/v1/tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: { status } });
+    const res = await apiRequest(`/v1/tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: { status } });
     await refreshTasks();
-    showToast(`Task moved to ${status.replace(/_/g, " ")}`);
+    const n = (res.unlocked || []).length;
+    showToast(`Task moved to ${status.replace(/_/g, " ")}${n ? `, unlocked ${n}` : ""}`);
+  } catch (err) { showToast(err.message, "error"); }
+}
+
+// ---- task drawer: details, worktree, diff
+function openTaskDrawer(id) {
+  tasksUi.drawerId = id;
+  tasksUi.diff = null;
+  tasksUi.confirmRemove = false;
+  modalReturnFocus = document.activeElement;
+  renderTaskDrawer();
+}
+
+function closeTaskDrawer() {
+  tasksUi.drawerId = null;
+  tasksUi.diff = null;
+  closeModalsSilently();
+}
+
+function renderTaskDrawer() {
+  const t = tasksUi.drawerId ? taskById(tasksUi.drawerId) : null;
+  if (!t) { if (tasksUi.drawerId) closeTaskDrawer(); return; }
+  const assignee = t.assignee_bot_id ? getBotById(t.assignee_bot_id) : null;
+  const reviewer = t.reviewer_bot_id ? getBotById(t.reviewer_bot_id) : null;
+  const room = t.room_id ? getRoomById(t.room_id) : null;
+  const deps = (t.depends_on || []).map((id) => taskById(id) || { id, title: shortId(id), status: "unknown" });
+  const unlocks = state.tasks.filter((x) => (x.depends_on || []).includes(t.id));
+  const status = el("select", { className: "sel-input", attrs: { "aria-label": "Status" } }, KANBAN_COLUMNS.map((c) => el("option", { value: c.apiStatus, text: c.label })));
+  status.value = t.status;
+  status.addEventListener("change", () => advanceTask(t.id, status.value));
+  const depLine = (d) => el("div", { className: "dep-row" }, [el("span", { className: `dep-dot ${d.status}`, attrs: { "aria-hidden": "true" } }), el("button", { type: "button", className: "tc-title", text: d.title, onClick: () => { if (taskById(d.id)) openTaskDrawer(d.id); } }), el("span", { className: "faint small", text: (STATUS_LABEL[d.status] || d.status).toLowerCase() })]);
+  const wt = [];
+  if (t.worktree_path) {
+    const diffBox = el("div", { className: "drawer-diff" });
+    if (tasksUi.diff) diffBox.appendChild(diffNode(tasksUi.diff));
+    wt.push(
+      el("div", { className: "tc-path", text: t.worktree_path }),
+      el("div", { className: "toolbar" }, [
+        btn(tasksUi.diff ? "Reload diff" : "View diff", "", () => loadTaskDiff(t.id)),
+        tasksUi.confirmRemove
+          ? el("span", { className: "toolbar" }, [btn("Remove worktree", "btn-primary", () => removeTaskWorktree(t.id)), btn("Cancel", "btn-quiet", () => { tasksUi.confirmRemove = false; renderTaskDrawer(); })])
+          : btn("Remove worktree", "btn-quiet", () => { tasksUi.confirmRemove = true; renderTaskDrawer(); }),
+      ]),
+      diffBox,
+    );
+  } else {
+    wt.push(el("div", { className: "note faint", text: "No worktree yet. Creating one checks out a branch for this task in the group's repo." }), el("div", { className: "toolbar" }, [btn("Create worktree", "", () => createTaskWorktree(t.id))]));
+  }
+  const body = el("div", { className: "drawer-body" }, [
+    el("div", { className: "mono faint small", text: t.id }),
+    el("h2", { className: "ib-title", id: "drawer-title", text: t.title }),
+    el("div", { className: "toolbar" }, [status, isStale(t) ? el("span", { className: "tag warn", text: "stale · nudged" }) : null]),
+    t.description ? el("div", { className: "ib-text", text: t.description }) : null,
+    ibGrid([["room", room ? `#${room.name}` : ""], ["assignee", assignee ? `@${assignee.name}` : "unassigned"], ["reviewer", reviewer ? `@${reviewer.name}` : ""], ["created by", t.created_by || ""], ["created", fmtAgo(t.created_at)], ["updated", fmtAgo(t.updated_at)]]),
+    deps.length ? el("div", { className: "ib-block" }, [el("div", { className: "ib-label", text: "Depends on" }), ...deps.map(depLine)]) : null,
+    unlocks.length ? el("div", { className: "ib-block" }, [el("div", { className: "ib-label", text: "Unlocks" }), ...unlocks.map(depLine)]) : null,
+    el("div", { className: "ib-block" }, [el("div", { className: "ib-label", text: "Git" }), t.git_branch ? el("div", { className: "tc-path", text: `branch ${t.git_branch}` }) : el("div", { className: "faint small", text: "No branch recorded." }), ...wt]),
+  ]);
+  const closeBtn = el("button", { type: "button", className: "sel icon-btn", attrs: { "aria-label": "Close" }, title: "Close", onClick: closeTaskDrawer }, [icon("close")]);
+  const drawer = el("aside", { className: "drawer", attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": "drawer-title" } }, [el("div", { className: "drawer-head" }, [el("span", { className: "faint small", text: "Task" }), closeBtn]), body]);
+  const scrim = el("div", { className: "scrim drawer-scrim" }, [drawer]);
+  scrim.addEventListener("mousedown", (e) => { if (e.target === scrim) closeTaskDrawer(); });
+  const prevScroll = document.querySelector(".drawer-body") ? document.querySelector(".drawer-body").scrollTop : 0;
+  $("modal-root").replaceChildren(scrim);
+  body.scrollTop = prevScroll;
+}
+
+function diffNode(text) {
+  if (!String(text).trim()) return el("div", { className: "faint small", text: "No uncommitted changes in the worktree." });
+  const lines = String(text).split("\n").map((ln) => el("div", { className: ln.startsWith("+") && !ln.startsWith("+++") ? "dl add" : ln.startsWith("-") && !ln.startsWith("---") ? "dl del" : ln.startsWith("@@") ? "dl hunk" : "dl", text: ln || " " }));
+  return el("div", { className: "diff", attrs: { role: "region", "aria-label": "Task diff" } }, lines);
+}
+
+async function loadTaskDiff(id) {
+  try {
+    const res = await apiRequest(`/v1/tasks/${encodeURIComponent(id)}/diff`);
+    tasksUi.diff = res.diff || "";
+    renderTaskDrawer();
+  } catch (err) { showToast(err.message, "error"); }
+}
+
+async function createTaskWorktree(id) {
+  try {
+    await apiRequest(`/v1/tasks/${encodeURIComponent(id)}/worktree`, { method: "POST" });
+    showToast("Worktree created");
+    await refreshTasks();
+  } catch (err) { showToast(err.message, "error"); }
+}
+
+async function removeTaskWorktree(id) {
+  try {
+    await apiRequest(`/v1/tasks/${encodeURIComponent(id)}/worktree`, { method: "DELETE" });
+    tasksUi.confirmRemove = false;
+    tasksUi.diff = null;
+    showToast("Worktree removed");
+    await refreshTasks();
   } catch (err) { showToast(err.message, "error"); }
 }
 
@@ -1804,7 +2233,7 @@ function roomCard(r) {
     ]),
     r.purpose ? el("p", { className: "rc-purpose", text: r.purpose }) : null,
     el("div", { className: "rc-people" }, [
-      el("span", { className: "avatars" }, members.map((m) => { const b = getBotById(m.bot_id); return el("span", { className: "avatar sm", title: b ? `@${b.name}` : "", text: (b ? b.name : "?").charAt(0).toUpperCase() }); })),
+      el("span", { className: "avatars" }, members.map((m) => { const b = getBotById(m.bot_id); return el("span", { className: "avatar sm", title: b ? `@${b.name}` : "", text: botInitial(b ? b.name : "?") }); })),
       lead ? el("span", { className: "faint small" }, ["lead ", el("span", { className: "mono", text: `@${lead.name}` })]) : el("span", { className: "faint small", text: members.length ? "no lead" : "" }),
     ]),
     ...overrides.map(({ m, bot }) => el("div", { className: "rc-override small muted" }, [el("span", { className: "mono", text: `@${bot.name} ${m.role}` }), el("span", { className: "faint-tag", text: "room override" }), el("span", { className: "faint", text: `bot role ${bot.role}` })])),
@@ -2246,7 +2675,7 @@ function openNewRoomDialog(initialMode = "blank") {
     }
     const rm = iconButton("close", `Remove @${bot.name}`, () => { f.members = f.members.filter((x) => x !== m); if (f.lead === m.botId) f.lead = (f.members[0] || {}).botId || ""; render(); }, "dim");
     return el("div", { className: "nr-member" }, [
-      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: bot.name.charAt(0).toUpperCase() }),
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(bot.name) }),
       el("span", { className: "nm", text: `@${bot.name}` }), wrap,
       el("span", { className: "eng", text: memberEngine(bot) }), rm,
     ]);
