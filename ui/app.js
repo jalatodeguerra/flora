@@ -498,8 +498,6 @@ function paintConnection() {
   dot.className = `dot ${state.connection === "connected" ? "ok" : state.connection === "auth" ? "warn" : "err"}`;
   $("conn-label").textContent = connectionHost();
   $("conn").title = state.connection === "connected" ? "Connected" : state.connection === "auth" ? "Token required" : "Daemon unreachable";
-  const mobileDot = document.querySelector("#nav-settings");
-  if (mobileDot) mobileDot.title = $("conn").title;
   const chipDot = $("appbar-dot");
   if (chipDot) {
     chipDot.className = dot.className;
