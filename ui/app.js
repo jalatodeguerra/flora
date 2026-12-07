@@ -91,6 +91,25 @@ const state = {
 // ============================================================ DOM helpers
 const $ = (id) => document.getElementById(id);
 
+// Layout tiers: phone (<=640) gets the app bar, drawer and sheets; compact (<=900) drops the
+// right aside and turns two-pane views into list -> detail.
+const phoneMQ = window.matchMedia("(max-width: 640px)");
+const compactMQ = window.matchMedia("(max-width: 900px)");
+const isPhone = () => phoneMQ.matches;
+const isCompact = () => compactMQ.matches;
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+// Keeps Tab inside `root` (dialogs, the phone drawer, aside sheets).
+function trapTab(e, root) {
+  if (e.key !== "Tab" || !root) return;
+  const items = [...root.querySelectorAll(FOCUSABLE)].filter((n) => n.getClientRects().length > 0);
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1], cur = document.activeElement;
+  if (!root.contains(cur)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && cur === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && cur === last) { e.preventDefault(); first.focus(); }
+}
+
 function clearEl(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
@@ -130,6 +149,11 @@ const ICONS = {
   user: '<circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c0-3.5 3-6 7-6s7 2.5 7 6"></path>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"></path>',
   up: '<path d="M6 15l6-6 6 6"></path>',
+  back: '<path d="M15 6l-6 6 6 6"></path>',
+  forward: '<path d="M9 6l6 6-6 6"></path>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"></path>',
+  gear: '<circle cx="12" cy="12" r="3"></circle><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"></path>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16"></path>',
 };
 
 function icon(name, size = 16) {
@@ -450,9 +474,13 @@ function handleGlobalEvent({ event, data }) {
 
 // ============================================================ theme + connection
 function applyTheme(theme) {
+  const root = document.documentElement;
+  // Suspend every transition for two frames so surfaces do not fade through the old palette.
+  root.classList.add("theme-switching");
   state.theme = theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", state.theme);
+  root.setAttribute("data-theme", state.theme);
   localStorage.setItem(STORAGE_KEYS.theme, state.theme);
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-switching")));
 }
 
 function connectionHost() {
@@ -472,6 +500,14 @@ function paintConnection() {
   $("conn").title = state.connection === "connected" ? "Connected" : state.connection === "auth" ? "Token required" : "Daemon unreachable";
   const mobileDot = document.querySelector("#nav-settings");
   if (mobileDot) mobileDot.title = $("conn").title;
+  const chipDot = $("appbar-dot");
+  if (chipDot) {
+    chipDot.className = dot.className;
+    let label = "offline";
+    try { const u = new URL(state.baseUrl); label = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(u.hostname) ? "local" : u.host; } catch { label = state.baseUrl || "unknown"; }
+    $("appbar-conn-label").textContent = label;
+    $("appbar-conn").title = `${connectionHost()} · ${$("conn").title}`;
+  }
 }
 
 // ============================================================ lookups + data loaders
@@ -563,6 +599,9 @@ function paintInboxBadge() {
   const badge = $("inbox-badge");
   badge.textContent = String(total);
   badge.classList.toggle("hidden", total === 0);
+  const tb = $("tab-inbox-badge");
+  tb.textContent = String(total);
+  tb.classList.toggle("hidden", total === 0);
 }
 
 // Room member roles for pending set_role approvals, so the "previous role" is the room role, not the bot's own.
@@ -640,6 +679,8 @@ async function renderRoute(soft = false) {
   const prevScroll = scroll.scrollTop;
   const isChat = r.name === "chief" || r.name === "room";
   $("aside").classList.toggle("hidden", !isChat);
+  $("needs-strip").classList.toggle("hidden", r.name !== "chief" || !state.token);
+  if (!soft) closeAsideSheet(false);
   scroll.className = "pane main-scroll";
 
   if (!state.token) {
@@ -647,6 +688,7 @@ async function renderRoute(soft = false) {
     head.replaceChildren(el("h1", { text: "Flora" }));
     scroll.replaceChildren(el("div", { className: "view narrow" }, [el("p", { className: "muted", text: "Connect to a daemon with a bearer token to get started. Open Settings or use the token field above." })]));
     $("aside").classList.add("hidden");
+    $("needs-strip").classList.add("hidden");
     return;
   }
   try {
@@ -675,11 +717,121 @@ function updateNavCurrent() {
     if (current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
+  for (const a of document.querySelectorAll("[data-tab]")) {
+    const key = a.dataset.tab;
+    const current = !settingsOpen && (key === r || (key === "rooms" && r === "room"));
+    if (current) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
   for (const a of document.querySelectorAll(".nav-room")) {
     const cur = !settingsOpen && r === "room" && a.dataset.roomId === state.route.arg;
     if (cur) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
+}
+
+// ---- phone app bar + slide-over drawer (the same #nav element, restyled by CSS at <=640px)
+let drawerReturn = null;
+const drawerOpen = () => document.body.classList.contains("nav-open");
+
+function setDrawerInert(on) {
+  for (const id of ["appbar", "main", "aside", "tabbar"]) { const n = $(id); if (n) n.inert = on; }
+}
+
+function openDrawer() {
+  if (!isPhone() || drawerOpen()) return;
+  drawerReturn = document.activeElement;
+  const nav = $("nav");
+  document.body.classList.add("nav-open");
+  nav.setAttribute("role", "dialog");
+  nav.setAttribute("aria-modal", "true");
+  $("appbar-menu").setAttribute("aria-expanded", "true");
+  setDrawerInert(true);
+  const cur = nav.querySelector('[aria-current="page"]') || $("nav-close");
+  cur.focus();
+}
+
+function closeDrawer(restore = true) {
+  if (!drawerOpen()) return;
+  const nav = $("nav");
+  document.body.classList.remove("nav-open");
+  nav.removeAttribute("role");
+  nav.removeAttribute("aria-modal");
+  $("appbar-menu").setAttribute("aria-expanded", "false");
+  setDrawerInert(false);
+  if (restore && drawerReturn && document.contains(drawerReturn)) drawerReturn.focus();
+  drawerReturn = null;
+}
+
+// The app bar shows the current screen title; the (CSS-hidden on phones) h1 in #main-head is the source.
+function syncAppbarTitle() {
+  const t = $("appbar-title");
+  if (!t) return;
+  const h = $("main-head").querySelector("h1");
+  t.textContent = h ? h.textContent : "Flora";
+}
+
+function setupChrome() {
+  $("appbar-menu").addEventListener("click", () => (drawerOpen() ? closeDrawer() : openDrawer()));
+  $("nav-close").addEventListener("click", () => closeDrawer());
+  $("nav-scrim").addEventListener("click", () => closeDrawer());
+  $("nav").addEventListener("click", (e) => {
+    if (e.target.closest("a[href], #btn-new-room")) closeDrawer(false);
+  });
+  window.addEventListener("hashchange", () => { closeDrawer(false); closeAsideSheet(false); });
+  new MutationObserver(syncAppbarTitle).observe($("main-head"), { childList: true, subtree: true, characterData: true });
+  phoneMQ.addEventListener("change", () => {
+    closeDrawer(false);
+    if (parseHash().name === "settings") swallow(onRouteChange());
+  });
+  compactMQ.addEventListener("change", () => closeAsideSheet(false));
+  syncAppbarTitle();
+}
+
+// ---- list -> detail on compact screens (inbox, bots, blackboard share the .inbox container)
+function paneBar(label) {
+  const b = el("button", { type: "button", className: "sel pane-back", attrs: { "aria-label": `Back to ${label}` } }, [icon("back", 18), label]);
+  b.addEventListener("click", () => closeDetail(b.closest(".inbox")));
+  return el("div", { className: "pane-bar" }, [b]);
+}
+function openDetail(container) {
+  if (!container || !isCompact()) return;
+  container.classList.add("show-detail");
+  const pane = container.querySelector(".inbox-detail");
+  if (pane) pane.scrollTop = 0;
+  const b = container.querySelector(".pane-back");
+  if (b) b.focus();
+}
+function closeDetail(container) {
+  if (!container) return;
+  const had = container.classList.contains("show-detail");
+  container.classList.remove("show-detail");
+  if (had) {
+    const row = container.querySelector('.inbox-list [aria-current="true"]');
+    if (row) row.focus();
+  }
+}
+
+// ---- aside as a full-screen sheet on compact screens (room details)
+let asideReturn = null;
+function openAsideSheet() {
+  const a = $("aside");
+  if (!isCompact() || a.classList.contains("sheet-open")) return;
+  asideReturn = document.activeElement;
+  a.classList.add("sheet-open");
+  a.setAttribute("role", "dialog");
+  a.setAttribute("aria-modal", "true");
+  const c = a.querySelector(".aside-close");
+  if (c) c.focus();
+}
+function closeAsideSheet(restore = true) {
+  const a = $("aside");
+  if (!a.classList.contains("sheet-open")) return;
+  a.classList.remove("sheet-open");
+  a.removeAttribute("role");
+  a.removeAttribute("aria-modal");
+  if (restore && asideReturn && document.contains(asideReturn)) asideReturn.focus();
+  asideReturn = null;
 }
 
 function renderNavRooms() {
@@ -1183,7 +1335,7 @@ function setHead(title, opts = {}) {
   if (opts.sub || opts.prefix) {
     kids.push(el("div", { className: "head-title" }, [
       el("h1", {}, [opts.prefix ? el("span", { className: "dim", text: opts.prefix }) : null, title]),
-      opts.sub ? el("div", { className: "sub", text: opts.sub }) : null,
+      opts.sub ? el("div", { className: `sub${opts.subDesktopOnly ? " desktop-only" : ""}`, text: opts.sub }) : null,
     ]));
   } else {
     kids.push(el("h1", { text: title }));
@@ -1238,7 +1390,7 @@ async function viewChief(token, soft) {
   await loadThreadMessages(c);
   if (token !== state.routeToken) return;
   connectThreadStream(c);
-  composer.textarea.focus();
+  if (!isPhone()) composer.textarea.focus();
 }
 
 async function sendThreadMessage(text) {
@@ -1333,10 +1485,27 @@ function handleThreadEvent(c, event, data) {
 }
 
 // ---- Today aside (Chief)
+// Compact screens replace the aside with a one-line "Needs you" strip above the transcript.
+function paintNeedsStrip() {
+  const strip = $("needs-strip");
+  if (!strip) return;
+  const n = state.approvals.length, d = state.drafts.length, h = state.handoffCount;
+  const plural = (c, w) => `${c} ${w}${c === 1 ? "" : "s"}`;
+  const any = n + d + h > 0;
+  strip.replaceChildren(
+    el("span", { className: `dot${any ? " warn" : ""}`, attrs: { "aria-hidden": "true" } }),
+    el("span", { className: "strip-k", text: "Needs you" }),
+    el("span", { className: "strip-v", text: any ? `${plural(n, "approval")} · ${plural(d, "draft")} · ${plural(h, "handoff")}` : "Nothing waiting" }),
+    icon("forward", 16),
+  );
+  strip.setAttribute("aria-label", any ? `Needs you: ${plural(n, "approval")}, ${plural(d, "draft")}, ${plural(h, "handoff")}. Open inbox` : "Nothing needs you. Open inbox");
+}
+
 function renderAside() {
   const aside = $("aside");
   if (state.route.name !== "chief") return;
   aside.setAttribute("aria-label", "Today");
+  paintNeedsStrip();
   const link = (href, label, value, cls) => el("a", { className: "row", attrs: { href } }, [el("span", { text: label }), el("span", { className: cls, text: String(value) })]);
   const approvals = state.approvals.length;
   const secs = [
@@ -1381,14 +1550,15 @@ function renderRoomHeader() {
   c.roomName = room.name;
   const pauseBtn = el("button", { type: "button", className: "sel btn", attrs: { "aria-pressed": room.paused ? "true" : "false" } }, [icon(room.paused ? "play" : "pause", 14), room.paused ? "Resume" : "Pause"]);
   pauseBtn.addEventListener("click", () => toggleRoomPause(c));
-  setHead(`#${room.name}`, { ruled: true, prefix: grp ? `${grp.name}/` : "", sub: room.purpose || "", actions: [el("span", { className: "tag", title: "Maximum bot-to-bot hops per message", text: `max_hops ${room.max_hops}` }), pauseBtn] });
+  const detailsBtn = el("button", { type: "button", className: "sel btn only-compact", attrs: { "aria-haspopup": "dialog" } }, [icon("panel", 14), "Details"]);
+  detailsBtn.addEventListener("click", () => openAsideSheet());
+  setHead(`#${room.name}`, { ruled: true, prefix: grp ? `${grp.name}/` : "", sub: room.purpose || "", actions: [el("span", { className: "tag", title: "Maximum bot-to-bot hops per message", text: `max_hops ${room.max_hops}` }), pauseBtn, detailsBtn] });
   const slot = document.getElementById("room-paused-note");
   if (slot) slot.remove();
   if (room.paused) {
-    const note = el("div", { id: "room-paused-note", className: "card", attrs: { role: "status" } }, [
+    const note = el("div", { id: "room-paused-note", className: "card paused-note", attrs: { role: "status" } }, [
       el("div", { className: "card-head" }, [el("span", { className: "dot warn", attrs: { "aria-hidden": "true" } }), el("span", { className: "muted", text: "Room paused. Bots will not take new turns until you resume." })]),
     ]);
-    note.style.margin = "16px 32px 0";
     $("main-head").after(note);
   }
   renderRoomAside();
@@ -1430,7 +1600,10 @@ function renderRoomAside() {
       ]),
     ]);
   };
+  const closeBtn = el("button", { type: "button", className: "sel btn aside-close" }, [icon("back", 16), "Back to room"]);
+  closeBtn.addEventListener("click", () => closeAsideSheet());
   const secs = [
+    closeBtn,
     el("section", {}, [
       el("h2", { text: "Members" }),
       ...members.map(memberRow),
@@ -1570,7 +1743,7 @@ async function viewRoom(token, roomId, soft) {
   swallow(loadRoomExtras(c));
   swallow(loadRoomAudit(c));
   connectRoomStream(c);
-  composer.textarea.focus();
+  if (!isPhone()) composer.textarea.focus();
 }
 
 // `/role <bot> <role>` calls POST /v1/rooms/:id/members, the same call the CLI REPL makes
@@ -1727,7 +1900,7 @@ function auditItems() {
 }
 
 async function viewInbox() {
-  setHead("Inbox", { ruled: true, sub: "Drafts, approvals and handoffs waiting on you, plus the audit log", actions: [btn("Refresh", "sel btn-quiet", () => swallow(Promise.all([refreshInbox(), refreshHandoffs()])))] });
+  setHead("Inbox", { ruled: true, subDesktopOnly: true, sub: "Drafts, approvals and handoffs waiting on you, plus the audit log", actions: [btn("Refresh", "sel btn-quiet", () => swallow(Promise.all([refreshInbox(), refreshHandoffs()])))] });
   const scroll = $("main-scroll");
   scroll.className = "pane main-scroll flush";
   scroll.replaceChildren(el("div", { className: "inbox", id: "inbox-body" }));
@@ -1754,7 +1927,7 @@ function renderInboxBody() {
     return el("button", { type: "button", className: "sel tab", text: `${label}${n}`, attrs: { "aria-pressed": inboxUi.tab === key ? "true" : "false" }, onClick: () => { inboxUi.tab = key; inboxUi.selected = null; renderInboxBody(); } });
   }));
   const rows = el("ul", { className: "inbox-rows pane" }, visible.map((i) => el("li", {}, [
-    el("button", { type: "button", className: "sel inbox-row", attrs: { "aria-current": i.key === selKey ? "true" : "false" }, onClick: () => { inboxUi.selected = i.key; renderInboxBody(); } }, [
+    el("button", { type: "button", className: "sel inbox-row", attrs: { "aria-current": i.key === selKey ? "true" : "false" }, onClick: () => { inboxUi.selected = i.key; renderInboxBody(); openDetail(v); } }, [
       el("span", { className: "r1" }, [el("span", { className: `kind${i.type === "audit" ? " mono" : i.type === "draft" ? "" : " warn"}`, text: i.kind }), el("span", { className: "faint", text: fmtAgo(i.at) })]),
       i.type === "audit" ? null : el("span", { className: "t", text: i.title }),
       el("span", { className: "src mono", text: i.source }),
@@ -1769,8 +1942,11 @@ function renderInboxBody() {
   // Keep an in-progress text field alive when only the list changed underneath it.
   const old = document.getElementById("inbox-detail");
   const typing = old && old.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  // The item that was open is gone (approved, discarded, resumed): fall back to the list on compact screens.
+  if (prevKey && prevKey !== selKey && v.classList.contains("show-detail")) v.classList.remove("show-detail");
+  const bar = paneBar("Inbox");
   if (typing && prevKey === selKey && selKey) {
-    v.replaceChildren(list, old);
+    v.replaceChildren(bar, list, old);
   } else {
     if (!sel) {
       detail.appendChild(isAudit || all.length ? el("div", { className: "inbox-clear" }, [el("div", { className: "muted", text: isAudit ? "No audit entries yet." : "Pick an item to review it." })])
@@ -1778,7 +1954,7 @@ function renderInboxBody() {
     } else {
       detail.appendChild(inboxDetailNode(sel));
     }
-    v.replaceChildren(list, detail);
+    v.replaceChildren(bar, list, detail);
   }
   v.dataset.sel = selKey || "";
   const newRows = v.querySelector(".inbox-rows");
@@ -2370,7 +2546,8 @@ async function viewBots() {
   setHead("Bots", { ruled: true, sub: `${state.bots.length} bot${state.bots.length === 1 ? "" : "s"}`, actions: [btn("Switch models", "sel", () => openModelSwitcher("all")), btn("New bot", "btn-primary", () => openBotModal())] });
   const scroll = $("main-scroll");
   scroll.className = "pane main-scroll flush";
-  scroll.replaceChildren(el("div", { className: "inbox", id: "bots-body" }, [
+  scroll.replaceChildren(el("div", { className: `inbox${wanted && isCompact() ? " show-detail" : ""}`, id: "bots-body" }, [
+    paneBar("Bots"),
     el("section", { className: "inbox-list", attrs: { "aria-label": "Bots roster" } }, [el("div", { className: "bots-roster pane", id: "bots-roster" })]),
     el("section", { className: "inbox-detail pane", id: "bot-pane", attrs: { "aria-label": "Bot profile" } }),
   ]));
@@ -2428,7 +2605,7 @@ function renderBotsRoster() {
           el("span", { className: "eng mono", text: `${b.engine || "native"} · ${b.model}` }),
         ]),
       ]);
-      row.addEventListener("click", () => selectBot(b.id));
+      row.addEventListener("click", () => { selectBot(b.id); openDetail(document.getElementById("bots-body")); });
       kids.push(row);
     }
   }
@@ -2452,7 +2629,7 @@ function renderBotPane() {
   const host = document.getElementById("bot-pane");
   if (!host) return;
   const bot = selectedBot();
-  if (!bot) { host.replaceChildren(el("div", { className: "inbox-clear" }, [el("div", { className: "muted", text: "Pick a bot to see its profile." })])); return; }
+  if (!bot) { closeDetail(document.getElementById("bots-body")); host.replaceChildren(el("div", { className: "inbox-clear" }, [el("div", { className: "muted", text: "Pick a bot to see its profile." })])); return; }
   host.replaceChildren(el("div", { className: "ib-inner bot-inner" }, [
     el("div", { className: "bot-head", id: "bot-head" }),
     el("div", { className: "bot-tabs", id: "bot-tabs", attrs: { role: "tablist", "aria-label": "Profile sections" } }),
@@ -2771,6 +2948,7 @@ async function viewBlackboard() {
   const scroll = $("main-scroll");
   scroll.className = "pane main-scroll flush";
   scroll.replaceChildren(el("div", { className: "inbox", id: "bb-body" }, [
+    paneBar("Docs"),
     el("section", { className: "inbox-list", attrs: { "aria-label": "Documents" } }, [
       el("div", { className: "bb-list-head" }, [el("span", { id: "bb-list-title", text: "Docs" }), el("span", { className: "spacer" }), btn("+ Doc", "sel btn-sm", () => { bbUi.newOpen = !bbUi.newOpen; paintBbNew(); })]),
       el("div", { id: "bb-new" }),
@@ -2825,11 +3003,12 @@ async function loadBlackboardDocs(opts = {}) {
       el("span", { className: "src", text: `v${d.version || 1}${d.updated_by ? ` · ${d.updated_by}` : ""}` }),
     ]);
     b.addEventListener("click", () => {
-      if (d.name === state.selectedBbDoc) return;
+      if (d.name === state.selectedBbDoc) { openDetail(document.getElementById("bb-body")); return; }
       if (bbUi.dirty && !window.confirm("Discard unsaved changes to this document?")) return;
       state.selectedBbDoc = d.name; bbUi.dirty = false;
       for (const x of list.children) x.setAttribute("aria-current", x === b ? "true" : "false");
       swallow(showBlackboardDoc(gid, d.name));
+      openDetail(document.getElementById("bb-body"));
     });
     return b;
   }));
@@ -3025,11 +3204,13 @@ function closeModalsSilently() {
   modalReturnFocus = null;
 }
 
-function openDialog({ title, sub, body, onClose, narrow = true, nav = null, wide = false, footer = null }) {
-  modalReturnFocus = document.activeElement;
+function openDialog({ title, sub, body, onClose, narrow = true, nav = null, wide = false, footer = null, onBack = null, autofocus = true }) {
+  // Re-opening while a dialog is up (settings section switch) keeps the original opener as the return target.
+  if (!$("modal-root").firstChild) modalReturnFocus = document.activeElement;
   const close = () => { closeModalsSilently(); if (onClose) onClose(); };
   const closeBtn = el("button", { type: "button", className: "sel icon-btn", attrs: { "aria-label": "Close" }, title: "Close", onClick: close }, [icon("close")]);
-  const head = el("header", { className: "dialog-head" }, [el("div", {}, [el("h2", { id: "dlg-title", text: title }), sub ? el("p", { text: sub }) : null]), closeBtn]);
+  const backBtn = onBack ? el("button", { type: "button", className: "sel icon-btn dialog-back", attrs: { "aria-label": "Back" }, title: "Back", onClick: onBack }, [icon("back", 20)]) : null;
+  const head = el("header", { className: "dialog-head" }, [backBtn, el("div", {}, [el("h2", { id: "dlg-title", text: title }), sub ? el("p", { text: sub }) : null]), closeBtn]);
   const bodyEl = el("div", { className: "dialog-body" }, [body]);
   const dialog = el("div", { className: `dialog${narrow && !wide ? " narrow" : ""}${wide ? " wide" : ""}`, attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" } });
   if (nav) dialog.append(nav, el("div", { className: "dialog-col" }, [head, bodyEl]));
@@ -3038,8 +3219,9 @@ function openDialog({ title, sub, body, onClose, narrow = true, nav = null, wide
   const scrim = el("div", { className: "scrim" }, [dialog]);
   scrim.addEventListener("mousedown", (e) => { if (e.target === scrim) close(); });
   $("modal-root").replaceChildren(scrim);
-  const first = dialog.querySelector(".dialog-body input, .dialog-body select, .dialog-body textarea, .dialog-body button");
+  const first = autofocus ? dialog.querySelector(".dialog-body input, .dialog-body select, .dialog-body textarea, .dialog-body button") : null;
   if (first) first.focus();
+  else { dialog.tabIndex = -1; dialog.focus(); }
   return { close, bodyEl, head, dialog };
 }
 
@@ -3576,7 +3758,47 @@ function closeSettings() {
   if (parseHash().name === "settings") window.location.hash = state.lastViewRoute && state.lastViewRoute !== "#/settings" ? state.lastViewRoute : "#/chief";
 }
 
+const PHONE_SETTINGS_GROUPS = [
+  ["Workspace", ["general", "daemon", "providers", "models", "rules", "budgets"]],
+  ["Automation", ["routines", "connectors", "peers", "egress", "bridges"]],
+  ["System", ["memory", "doctor"]],
+];
+
+// Phone settings: grouped rows list (#/settings) -> one detail level (#/settings/<key>) with a back button.
+function openPhoneSettings(section) {
+  const sec = section ? SETTINGS_SECTIONS.find((s) => s.key === section) : null;
+  const tok = ++settingsToken;
+  if (!sec) {
+    const theme = el("div", { className: "seg", attrs: { role: "group", "aria-label": "Theme" } });
+    const paint = () => { for (const b of theme.children) b.setAttribute("aria-pressed", String(b.dataset.theme === state.theme)); };
+    for (const [v, label] of [["dark", "Dark"], ["light", "Light"]]) {
+      theme.appendChild(el("button", { type: "button", className: "sel", text: label, attrs: { "data-theme": v, "aria-pressed": "false" }, onClick: () => { applyTheme(v); paint(); } }));
+    }
+    paint();
+    const groups = [el("section", { className: "ps-group" }, [el("h3", { text: "Appearance" }), el("div", { className: "ps-list" }, [el("div", { className: "ps-row static" }, [el("span", { className: "ps-label", text: "Theme" }), theme])])])];
+    for (const [name, keys] of PHONE_SETTINGS_GROUPS) {
+      const rows = keys.map((k) => SETTINGS_SECTIONS.find((x) => x.key === k)).filter(Boolean).map((x) => {
+        const value = x.key === "daemon" ? connectionHost() : "";
+        return el("a", { className: "sel ps-row", attrs: { href: `#/settings/${x.key}` } }, [el("span", { className: "ps-label", text: x.label }), value ? el("span", { className: "ps-value mono", text: value }) : null, icon("forward", 16)]);
+      });
+      groups.push(el("section", { className: "ps-group" }, [el("h3", { text: name }), el("div", { className: "ps-list" }, rows)]));
+    }
+    openDialog({ title: "Settings", body: el("div", { className: "ps" }, groups), narrow: false, onClose: closeSettings, autofocus: false });
+    return;
+  }
+  const host = el("div", { className: "set-body" });
+  openDialog({ title: sec.label, sub: sec.sub, body: host, narrow: false, onClose: closeSettings, onBack: () => { window.location.hash = "#/settings"; } });
+  const live = () => tok === settingsToken && host.isConnected;
+  if (!sec.offline && state.connection !== "connected") {
+    host.replaceChildren(el("p", { className: "empty", text: "Connect to a daemon with a bearer token in General to use this section." }));
+    return;
+  }
+  host.replaceChildren(el("p", { className: "empty", text: "Loading..." }));
+  Promise.resolve(sec.render(host, live)).catch((err) => { if (live()) host.replaceChildren(el("p", { className: "empty", text: err.message || String(err) })); });
+}
+
 function openSettings(section) {
+  if (isPhone()) { openPhoneSettings(SETTINGS_SECTIONS.some((s) => s.key === section) ? section : null); return; }
   if (section && SETTINGS_SECTIONS.some((s) => s.key === section)) settingsSection = section;
   const sec = SETTINGS_SECTIONS.find((s) => s.key === settingsSection) || SETTINGS_SECTIONS[0];
   const nav = el("nav", { className: "dialog-nav pane", attrs: { "aria-label": "Settings sections" } }, [
@@ -4196,11 +4418,26 @@ function setupEventListeners() {
     $("input-quick-token").value = "";
     await connectAndHydrate();
   });
+  setupChrome();
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && $("modal-root").firstChild) {
-      const x = $("modal-root").querySelector('[aria-label="Close"]');
-      if (x) x.click();
+    const modal = $("modal-root").firstChild;
+    if (e.key === "Tab") {
+      if (modal) trapTab(e, modal.querySelector(".dialog") || modal);
+      else if (drawerOpen()) trapTab(e, $("nav"));
+      else if ($("aside").classList.contains("sheet-open")) trapTab(e, $("aside"));
+      return;
     }
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    if (modal) {
+      // Esc peels one layer: an open popover first (its dialog body listens for outside clicks), then the dialog.
+      if (modal.querySelector(".popover:not(.hidden)")) {
+        const content = modal.querySelector(".dialog-body > *");
+        if (content) { content.click(); return; }
+      }
+      const x = modal.querySelector('.dialog-head [aria-label="Close"]');
+      if (x) x.click();
+    } else if (drawerOpen()) closeDrawer();
+    else if ($("aside").classList.contains("sheet-open")) closeAsideSheet();
   });
 }
 

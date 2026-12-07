@@ -13,10 +13,19 @@
 </head>
 <body>
   <div class="shell" id="app">
+    <header class="appbar" id="appbar">
+      <button type="button" class="sel appbar-btn" id="appbar-menu" aria-label="Open menu" aria-expanded="false" aria-controls="nav"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg></button>
+      <svg class="ic appbar-brand" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 21V11"></path><path d="M12 11c0-4 3-7 7-7 0 4-3 7-7 7Z"></path><path d="M12 14c0-3-2.5-5.5-6-5.5 0 3.5 2.5 5.5 6 5.5Z"></path></svg>
+      <div class="appbar-title" id="appbar-title" role="heading" aria-level="1">Flora</div>
+      <a class="appbar-conn" id="appbar-conn" href="#/settings/general"><span class="chip-in"><span class="dot" id="appbar-dot" aria-hidden="true"></span><span class="mono" id="appbar-conn-label">offline</span></span></a>
+      <a class="appbar-settings" id="appbar-settings" href="#/settings" aria-label="Settings"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"></path></svg></a>
+    </header>
+    <div class="nav-scrim" id="nav-scrim" aria-hidden="true"></div>
     <nav class="nav pane" aria-label="Workspace" id="nav">
       <div class="brand">
         <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 21V11"></path><path d="M12 11c0-4 3-7 7-7 0 4-3 7-7 7Z"></path><path d="M12 14c0-3-2.5-5.5-6-5.5 0 3.5 2.5 5.5 6 5.5Z"></path></svg>
         flora
+        <button type="button" class="sel icon-btn nav-close" id="nav-close" aria-label="Close menu"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
       </div>
       <div class="nav-items">
       <a class="sel nav-item" data-route="chief" href="#/chief"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"></path></svg>Chief</a>
@@ -55,11 +64,18 @@
         </form>
       </div>
       <header class="main-head" id="main-head"></header>
+      <a class="needs-strip hidden" id="needs-strip" href="#/inbox"></a>
       <div class="pane main-scroll" id="main-scroll"></div>
       <div id="composer-slot"></div>
     </main>
 
     <aside class="aside pane hidden" aria-label="Context" id="aside"></aside>
+    <nav class="tabbar" aria-label="Primary" id="tabbar">
+      <a class="tab-item" data-tab="chief" href="#/chief"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"></path></svg>Chief</a>
+      <a class="tab-item" data-tab="rooms" href="#/rooms"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h16M4 15h16M10 3L8 21M16 3l-2 18"></path></svg>Rooms</a>
+      <a class="tab-item" data-tab="tasks" href="#/tasks"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="5" height="16" rx="1"></rect><rect x="10" y="4" width="5" height="10" rx="1"></rect><rect x="17" y="4" width="4" height="13" rx="1"></rect></svg>Tasks</a>
+      <a class="tab-item" data-tab="inbox" href="#/inbox"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13h5l1.5 3h5L16 13h5"></path><path d="M5 5h14l2 8v6H3v-6Z"></path></svg>Inbox<span class="tab-badge hidden" id="tab-inbox-badge"></span></a>
+    </nav>
   </div>
 
   <div id="modal-root"></div>
