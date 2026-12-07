@@ -15,6 +15,36 @@ const KANBAN_COLUMNS = [
 ];
 const BUILTIN_BLUEPRINTS = ["fullstack-squad", "research-desk", "security-audit"];
 const BOT_ROLES = ["lead", "implementer", "reviewer", "tester", "researcher", "observer"];
+// The 7 fixed roles. `coordinator` belongs to the coordinator bot only and cannot be assigned.
+const ALL_ROLES = ["coordinator", "lead", "implementer", "reviewer", "tester", "researcher", "observer"];
+const ASSIGNABLE_ROLES = ALL_ROLES.slice(1);
+// Mirrors tools/role_tool.colibri default_toolset_for_role.
+const ROLE_TOOLSET = { coordinator: "coordinator", researcher: "research", reviewer: "readonly", observer: "readonly", lead: "coding", implementer: "coding", tester: "coding" };
+// Mirrors the built-in TOML in orchestrator/blueprints.colibri (rooms, leads, members, blackboard).
+const BLUEPRINTS = [
+  { key: "fullstack-squad", description: "Full-stack engineering squad with #coord, #backend, #frontend, and #qa",
+    rooms: [
+      { name: "coord", lead: "chief", members: [["chief", "coordinator", "coordinator"]] },
+      { name: "backend", lead: "api-dev", members: [["api-dev", "implementer", "coding"], ["db-dev", "implementer", "coding"], ["be-reviewer", "reviewer", "readonly"]] },
+      { name: "frontend", lead: "ui-dev", members: [["ui-dev", "implementer", "coding"], ["fe-reviewer", "reviewer", "readonly"]] },
+      { name: "qa", lead: "qa-bot", members: [["qa-bot", "tester", "coding"]] },
+    ],
+    docs: [["PROJECT.md", false], ["API_CONTRACT.md", true]] },
+  { key: "research-desk", description: "Research and editorial desk with #coord, #research, and #writing",
+    rooms: [
+      { name: "coord", lead: "chief", members: [["chief", "coordinator", "coordinator"]] },
+      { name: "research", lead: "lead-researcher", members: [["lead-researcher", "researcher", "research"], ["fact-checker", "reviewer", "readonly"]] },
+      { name: "writing", lead: "writer", members: [["writer", "implementer", "coding"], ["editor", "reviewer", "readonly"]] },
+    ],
+    docs: [["BRIEF.md", false]] },
+  { key: "security-audit", description: "Security review squad with #coord, #triage, and #audit",
+    rooms: [
+      { name: "coord", lead: "chief", members: [["chief", "coordinator", "coordinator"]] },
+      { name: "triage", lead: "sec-lead", members: [["sec-lead", "lead", "coding"]] },
+      { name: "audit", lead: "code-auditor", members: [["code-auditor", "reviewer", "readonly"], ["pentest-bot", "tester", "coding"]] },
+    ],
+    docs: [["THREAT_MODEL.md", true]] },
+];
 const MODEL_SCOPE_ROLES = ["coordinator", "lead", "implementer", "reviewer", "tester", "researcher", "observer"];
 
 let composerPopAbort = null;
@@ -369,6 +399,7 @@ function handleGlobalEvent({ event, data }) {
     if (t === "group_spawned") pushRecent(p.group_name || "group", `spawned from ${p.blueprint || "blueprint"}`);
   } else if (t === "task_created" || t === "task_updated" || t === "task_unlocked") {
     if (route === "tasks") swallow(refreshTasks());
+    if (route === "room" && state.chat && state.chat.kind === "room") swallow(loadRoomExtras(state.chat));
     if (t === "task_created") pushRecent("Task", `created: ${p.title || p.task_id || ""}`);
     if (t === "task_updated") {
       const known = state.tasks.find((x) => x.id === p.task_id);
@@ -380,6 +411,7 @@ function handleGlobalEvent({ event, data }) {
     swallow(refreshInbox());
   } else if (t === "blackboard_updated") {
     if (route === "blackboard") swallow(loadBlackboardDocs());
+    if (route === "room" && state.chat && state.chat.kind === "room") swallow(loadRoomExtras(state.chat));
     pushRecent(p.name || "Blackboard", `updated, v${p.version || "?"}${p.locked ? ", locked" : ""}`);
   } else if (t === "skill_learned" || t === "skill_archived") {
     if (route === "bots") swallow(loadBotSkills());
@@ -387,12 +419,14 @@ function handleGlobalEvent({ event, data }) {
     swallow(refreshStats());
     pushRecent(p.name || "Routine", "completed");
   } else if (t === "done") {
+    if (route === "room" && state.chat && state.chat.kind === "room") swallow(loadRoomExtras(state.chat));
     swallow(refreshStats());
     swallow(refreshHandoffs());
   } else if (t === "handoff_required") {
     swallow(refreshHandoffs());
   } else if (t === "bot_role_updated") {
-    pushRecent(`@${p.name || "bot"}`, `now ${p.role || "updated"}`);
+    const rb = p.bot_id ? getBotById(p.bot_id) : null;
+    pushRecent(`@${p.name || (rb && rb.name) || "bot"}`, `now ${p.role || "updated"}`);
   }
 }
 
@@ -704,7 +738,7 @@ function assistantNode(m, opts) {
     kids.push(el("div", { className: "sender" }, [
       el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: name.charAt(0).toUpperCase() }),
       el("span", { className: "name", text: `@${name}` }),
-      el("span", { className: "meta", text: [bot ? bot.role : "", m.model_used || ""].filter(Boolean).join(" · ") }),
+      el("span", { className: "meta", text: [(opts.roleFor && m.sender_bot_id && opts.roleFor(m.sender_bot_id)) || (bot ? bot.role : ""), m.model_used || ""].filter(Boolean).join(" · ") }),
       el("span", { className: "time", text: fmtTime(m.created_at) }),
     ]));
   }
@@ -722,11 +756,39 @@ function handoffFromNode(m) {
   return el("div", { className: "handoff-from" }, [
     el("div", { className: "top" }, [
       icon("arrow", 14),
-      el("span", {}, ["Handoff from ", el("b", { text: from ? `#${from.name}` : "another room" })]),
+      el("span", {}, ["Handoff from ", el("b", { text: from ? `#${from.name}` : "another room" }), " via ", el("span", { className: "mono", text: "send_to_room" })]),
+      el("span", { className: "time", text: fmtTime(m.created_at) }),
+    ]),
+    bot ? el("div", { className: "line" }, [el("b", { text: `@${bot.name}` }), " ", el("span", { className: "meta mono", text: `${bot.engine || "native"} · ${bot.model || ""}` })]) : null,
+    el("div", { className: "muted" }, [renderMarkdown(m.content || "")]),
+  ]);
+}
+
+// Outgoing half of send_to_room, stored in the source room as "[Cross-room -> #target] text".
+function handoffToNode(m) {
+  const mt = /^\[Cross-room -> #([^\]]+)\]\s*/.exec(m.content || "");
+  const body = mt ? (m.content || "").slice(mt[0].length) : (m.content || "");
+  const bot = m.sender_bot_id ? getBotById(m.sender_bot_id) : null;
+  return el("div", { className: "handoff-from" }, [
+    el("div", { className: "top" }, [
+      icon("arrow", 14),
+      el("span", {}, ["Handoff to ", el("b", { text: mt ? `#${mt[1]}` : "another room" }), " via ", el("span", { className: "mono", text: "send_to_room" })]),
       el("span", { className: "time", text: fmtTime(m.created_at) }),
     ]),
     bot ? el("div", { className: "line" }, [el("b", { text: `@${bot.name}` })]) : null,
-    el("div", { className: "muted" }, [renderMarkdown(m.content || "")]),
+    el("div", { className: "muted" }, [renderMarkdown(body)]),
+  ]);
+}
+
+const isQuietAck = (text) => ["NO_REPLY", "ACK_SILENT"].includes(String(text || "").trim().toUpperCase());
+
+function quietLine(m) {
+  const bot = m.sender_bot_id ? getBotById(m.sender_bot_id) : null;
+  return el("div", { className: "event-line", attrs: { role: "status" } }, [
+    el("span", { className: "rule", attrs: { "aria-hidden": "true" } }),
+    el("span", { className: "ev", text: `${bot ? `@${bot.name}` : "bot"} · ${String(m.content).trim().toUpperCase()}` }),
+    el("span", { text: fmtTime(m.created_at) }),
+    el("span", { className: "rule", attrs: { "aria-hidden": "true" } }),
   ]);
 }
 
@@ -748,8 +810,13 @@ function buildMessageNodes(messages, opts) {
   const flush = () => {
     if (batch.length) { nodes.push(toolsDisclosure(batch, `h${g}`)); g += 1; batch = []; }
   };
+  const extras = (opts.extras || []).slice().sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  let ex = 0;
   for (const m of messages) {
     if (m.role === "tool") continue;
+    while (ex < extras.length && String(extras[ex].at) <= String(m.created_at)) { flush(); nodes.push(extras[ex].node); ex += 1; }
+    if (m.sender_type === "cross_room_out") { flush(); nodes.push(handoffToNode(m)); continue; }
+    if (m.from_room_id) { flush(); nodes.push(handoffFromNode(m)); continue; }
     if (m.role === "user" || m.sender_type === "user") {
       flush();
       nodes.push(el("div", { className: "msg-user", text: m.content || "" }));
@@ -760,7 +827,7 @@ function buildMessageNodes(messages, opts) {
       if (m.content) nodes.push(eventLine("system", truncate(m.content, 160)));
       continue;
     }
-    if (m.from_room_id) { flush(); nodes.push(handoffFromNode(m)); continue; }
+    if (m.sender_type === "bot" && isQuietAck(m.content)) { flush(); nodes.push(quietLine(m)); continue; }
     if ((m.content && m.content.trim()) || m.reasoning_content) {
       flush();
       nodes.push(assistantNode(m, opts));
@@ -768,6 +835,7 @@ function buildMessageNodes(messages, opts) {
     for (const tc of Array.isArray(m.tool_calls) ? m.tool_calls : []) batch.push(toolEntryFromCall(tc, results.get(tc.id)));
   }
   flush();
+  while (ex < extras.length) { nodes.push(extras[ex].node); ex += 1; }
   return nodes;
 }
 
@@ -790,8 +858,29 @@ function approvalCommand(a) {
   return a.tool_name;
 }
 
+function roomMemberRole(c, botId) {
+  const m = c && c.detail && (c.detail.members || []).find((x) => x.bot_id === botId);
+  return m ? m.role : null;
+}
+
+// set_role approvals carry {role, scope, sync_toolset, reason}; shows "implementer -> researcher (toolset research)".
+function roleChangeInfo(a) {
+  const args = parseJsonSafe(a.args || a.args_json);
+  if (a.tool_name !== "set_role" || !args || typeof args !== "object" || !args.role) return null;
+  const bot = a.bot_id ? getBotById(a.bot_id) : null;
+  const room = a.room_id ? getRoomById(a.room_id) : null;
+  const role = String(args.role).toLowerCase();
+  const scope = String(args.scope || (a.room_id ? "room" : "bot")).toLowerCase();
+  let prev = bot ? bot.role : "";
+  const c = state.chat;
+  if (scope === "room" && c && c.kind === "room" && c.roomId === a.room_id) prev = roomMemberRole(c, a.bot_id) || prev;
+  const toolset = args.sync_toolset === false ? null : ROLE_TOOLSET[role];
+  return { role, scope, prev, toolset, room, reason: typeof args.reason === "string" ? args.reason.trim() : "" };
+}
+
 function approvalCardNode(a) {
   const botName = botLabel(a.bot_id);
+  const rc = roleChangeInfo(a);
   const actions = el("div", { className: "actions" });
   const mk = (label, cls, approved, scope) => {
     const b = el("button", { type: "button", className: cls, text: label });
@@ -809,8 +898,10 @@ function approvalCardNode(a) {
   );
   return el("div", { className: "decision", attrs: { "data-approval-id": a.id } }, [
     el("div", { className: "kicker" }, [el("span", { className: "dot", attrs: { "aria-hidden": "true" } }), `Approval needed · ${approvalContext(a)}`]),
-    el("div", { className: "line" }, [el("b", { text: botName }), ` ${a.action_summary ? `wants to: ${a.action_summary}` : `wants to use ${a.tool_name}`}`]),
-    el("code", { className: "cmd", text: approvalCommand(a) }),
+    rc
+      ? el("div", { className: "line" }, [el("b", { text: botName }), ` wants to change its role${rc.scope === "room" && rc.room ? ` in #${rc.room.name}` : ""}: ${rc.prev || "?"} → ${rc.role}${rc.toolset ? ` (toolset ${rc.toolset})` : ""}`])
+      : el("div", { className: "line" }, [el("b", { text: botName }), ` ${a.action_summary ? `wants to: ${a.action_summary}` : `wants to use ${a.tool_name}`}`]),
+    rc ? el("div", { className: "result" }, [`${rc.reason ? `Reason: ${rc.reason}. ` : ""}${rc.scope === "room" ? "Room scope only; the bot's own role is unchanged." : "Applies to the bot everywhere."} No undo: set the role again to revert.`]) : el("code", { className: "cmd", text: approvalCommand(a) }),
     actions,
   ]);
 }
@@ -841,7 +932,7 @@ function renderTranscript() {
   if (!host || !c) return;
   const scroll = $("main-scroll");
   const stick = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
-  const opts = { showSender: c.kind === "room" };
+  const opts = { showSender: c.kind === "room", roleFor: c.kind === "room" ? (id) => roomMemberRole(c, id) : null, extras: c.kind === "room" ? c.auditExtras || [] : [] };
   const nodes = buildMessageNodes(c.messages, opts);
 
   for (const text of c.pending) nodes.push(el("div", { className: "msg-user", text }));
@@ -1251,7 +1342,7 @@ function renderRoomHeader() {
   c.roomName = room.name;
   const pauseBtn = el("button", { type: "button", className: "sel btn", attrs: { "aria-pressed": room.paused ? "true" : "false" } }, [icon(room.paused ? "play" : "pause", 14), room.paused ? "Resume" : "Pause"]);
   pauseBtn.addEventListener("click", () => toggleRoomPause(c));
-  setHead(`#${room.name}`, { ruled: true, prefix: grp ? `${grp.name}/` : "", sub: room.purpose || "", actions: [pauseBtn] });
+  setHead(`#${room.name}`, { ruled: true, prefix: grp ? `${grp.name}/` : "", sub: room.purpose || "", actions: [el("span", { className: "tag", title: "Maximum bot-to-bot hops per message", text: `max_hops ${room.max_hops}` }), pauseBtn] });
   const slot = document.getElementById("room-paused-note");
   if (slot) slot.remove();
   if (room.paused) {
@@ -1264,12 +1355,18 @@ function renderRoomHeader() {
   renderRoomAside();
 }
 
+function memberEngine(bot) {
+  return bot ? [bot.engine || "native", bot.model].filter(Boolean).join(" · ") : "";
+}
+
 function renderRoomAside() {
   const c = state.chat;
   const aside = $("aside");
   if (!c || c.kind !== "room" || !c.detail) return;
-  aside.setAttribute("aria-label", "Members");
+  aside.setAttribute("aria-label", "Room details");
+  const room = c.detail.room;
   const members = c.detail.members || [];
+  const x = c.extra || { loaded: false, tasks: [], docs: [], spend: null };
   const inRoom = new Set(members.map((m) => m.bot_id));
   const candidates = state.bots.filter((b) => !inRoom.has(b.id));
   const sel = el("select", { className: "sel-input", attrs: { "aria-label": "Add member" } }, candidates.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` })));
@@ -1282,24 +1379,115 @@ function renderRoomAside() {
       showToast("Member added");
     } catch (err) { showToast(err.message, "error"); }
   });
+  const memberRow = (m) => {
+    const bot = getBotById(m.bot_id);
+    const isLead = room.lead_bot_id === m.bot_id;
+    const override = bot && m.role !== bot.role && !(isLead && m.role === "lead");
+    return el("div", { className: "member-row" }, [
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: (bot ? bot.name : "?").charAt(0).toUpperCase() }),
+      el("div", { className: "who" }, [
+        el("span", {}, [el("span", { className: "n", text: `@${bot ? bot.name : m.bot_id}` }), " ", el("span", { className: "role", text: m.role }), isLead ? el("span", { className: "faint-tag", text: "lead" }) : null, override ? el("span", { className: "faint-tag", title: `The bot's own role is ${bot.role}`, text: "room override" }) : null]),
+        bot ? el("span", { className: "eng", text: memberEngine(bot) }) : null,
+      ]),
+    ]);
+  };
   const secs = [
     el("section", {}, [
       el("h2", { text: "Members" }),
-      ...members.map((m) => {
-        const bot = getBotById(m.bot_id);
-        return el("div", { className: "member-row" }, [
-          el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: (bot ? bot.name : "?").charAt(0).toUpperCase() }),
-          el("div", { className: "who" }, [
-            el("span", { className: "n", text: `@${bot ? bot.name : m.bot_id}` }),
-            el("span", { className: "role", text: c.detail.room.lead_bot_id === m.bot_id ? `${m.role} · lead` : m.role }),
-          ]),
-        ]);
-      }),
+      ...members.map(memberRow),
       members.length === 0 ? el("div", { className: "empty", text: "No members yet." }) : null,
+      candidates.length ? el("div", { className: "toolbar" }, [sel, add]) : null,
     ]),
   ];
-  if (candidates.length) secs.push(el("section", {}, [el("h2", { text: "Add member" }), el("div", { className: "toolbar" }, [sel, add])]));
+
+  // Current in-progress task(s) for this room.
+  const live = x.tasks.filter((t) => t.status === "in_progress");
+  const taskSec = el("section", {}, [el("h2", { text: "Task" })]);
+  if (!x.loaded) taskSec.appendChild(el("div", { className: "empty", text: "Loading…" }));
+  else if (!live.length) taskSec.appendChild(el("div", { className: "empty", text: room.group_id ? "No task in progress in this room." : "Tasks belong to a group." }));
+  for (const t of live.slice(0, 2)) {
+    const unblocks = x.allTasks.filter((o) => Array.isArray(o.depends_on) && o.depends_on.includes(t.id)).length;
+    taskSec.appendChild(el("a", { className: "aside-card", attrs: { href: "#/tasks" }, onClick: () => { state.selectedGroupId = room.group_id; } }, [
+      el("div", { className: "row" }, [el("span", { className: "mono small", text: shortId(t.id) }), el("span", { className: "status-pill" }, [el("span", { className: "dot ok", attrs: { "aria-hidden": "true" } }), t.status])]),
+      el("div", { text: t.title }),
+      t.git_branch || t.worktree_path ? el("div", { className: "mono small muted" }, [t.git_branch ? el("div", { text: t.git_branch }) : null, t.worktree_path ? el("div", { className: "brk", text: t.worktree_path }) : null]) : null,
+      unblocks ? el("div", { className: "small muted", text: `Unblocks ${unblocks} task${unblocks === 1 ? "" : "s"}` }) : null,
+    ]));
+  }
+  if (live.length > 2) taskSec.appendChild(el("div", { className: "small faint", text: `+${live.length - 2} more in progress` }));
+  secs.push(taskSec);
+
+  if (room.group_id) {
+    const grp = getGroupById(room.group_id);
+    const bb = el("section", {}, [el("h2", { text: "Group blackboard" })]);
+    if (!x.loaded) bb.appendChild(el("div", { className: "empty", text: "Loading…" }));
+    else if (!x.docs.length) bb.appendChild(el("div", { className: "empty", text: "No documents yet." }));
+    for (const d of x.docs) {
+      bb.appendChild(el("a", { className: "bb-row", attrs: { href: "#/blackboard" }, onClick: () => { state.selectedGroupId = room.group_id; state.selectedBbDoc = d.name; } }, [
+        el("span", { className: "mono", text: d.name }),
+        el("span", { className: "small muted" }, [d.locked ? "locked · " : "", `v${d.version || 1}`]),
+      ]));
+    }
+    if (grp) bb.appendChild(el("div", { className: "small faint", text: `Shared by every room in ${grp.name}.` }));
+    secs.push(bb);
+  }
+
+  const budget = el("section", {}, [el("h2", { text: "Room budget" })]);
+  if (typeof room.budget_usd_limit === "number") {
+    budget.appendChild(el("div", { className: "spend" }, [el("span", { className: "amt", text: fmtUsd(room.budget_usd_limit) }), el("span", { className: "of", text: "budget_usd_limit" })]));
+  } else {
+    budget.appendChild(el("div", { className: "note", text: "No budget limit set for this room." }));
+  }
+  budget.appendChild(el("div", { className: "small faint", text: "Per-room spend is not exposed by the API." }));
+  if (x.spend != null) {
+    budget.appendChild(el("div", { className: "row small" }, [el("span", { className: "muted", title: "Sum of /v1/stats?bot_id=… over this room's members, across every room they work in", text: "Members' spend, all rooms" }), el("span", { className: "mono", text: fmtUsd(x.spend) })]));
+  }
+  secs.push(budget);
   aside.replaceChildren(...secs);
+}
+
+function shortId(id) {
+  const t = String(id || "");
+  return t.length > 12 ? t.slice(-8) : t;
+}
+
+async function loadRoomExtras(c) {
+  if (!c || c.kind !== "room" || !c.detail) return;
+  const room = c.detail.room;
+  const gid = room.group_id;
+  const members = c.detail.members || [];
+  const [tasksRes, docsRes, stats] = await Promise.all([
+    gid ? apiRequest(`/v1/tasks?group=${encodeURIComponent(gid)}`).catch(() => ({ tasks: [] })) : { tasks: [] },
+    gid ? apiRequest(`/v1/groups/${encodeURIComponent(gid)}/blackboard`).catch(() => ({ docs: [] })) : { docs: [] },
+    Promise.all(members.map((m) => apiRequest(`/v1/stats?bot_id=${encodeURIComponent(m.bot_id)}`).catch(() => null))),
+  ]);
+  if (state.chat !== c) return;
+  const allTasks = tasksRes.tasks || [];
+  const got = stats.filter(Boolean);
+  c.extra = {
+    loaded: true,
+    allTasks,
+    tasks: allTasks.filter((t) => t.room_id === room.id),
+    docs: docsRes.docs || [],
+    spend: got.length ? got.reduce((n, r) => n + Number(r.estimated_usd || 0), 0) : null,
+  };
+  renderRoomAside();
+}
+
+// Persisted bot_role_updated audit rows for this room, interleaved into the transcript by time.
+async function loadRoomAudit(c) {
+  try {
+    const res = await apiRequest("/v1/audit?limit=200");
+    if (state.chat !== c) return;
+    c.auditExtras = (res.entries || [])
+      .filter((r) => r.event_type === "bot_role_updated" && r.room_id === c.roomId)
+      .map((r) => {
+        const d = r.detail || {};
+        const b = getBotById(d.bot_id || r.bot_id);
+        return { at: r.created_at, node: eventLine("bot_role_updated", `@${b ? b.name : "bot"} is now ${d.role || "updated"} in #${c.roomName}`) };
+      });
+    renderTranscript();
+  } catch { /* audit is optional context */ }
 }
 
 async function reloadRoomDetail(c) {
@@ -1340,14 +1528,39 @@ async function viewRoom(token, roomId, soft) {
   renderRoomHeader();
   await loadRoomMessages(c);
   if (token !== state.routeToken) return;
+  swallow(loadRoomExtras(c));
+  swallow(loadRoomAudit(c));
   connectRoomStream(c);
   composer.textarea.focus();
+}
+
+// `/role <bot> <role>` calls POST /v1/rooms/:id/members, the same call the CLI REPL makes
+// (a room-scoped override; the bot's own role is unchanged). Human action, no approval.
+async function roomRoleCommand(c, text) {
+  const parts = text.trim().split(/\s+/);
+  const usage = `usage: /role <bot> <role> (roles: ${ASSIGNABLE_ROLES.join(", ")})`;
+  const fail = (detail) => { c.errors.push({ title: "/role", detail }); renderTranscript(); };
+  if (parts.length !== 3) return fail(usage);
+  const name = parts[1].replace(/^@/, "");
+  const role = parts[2].toLowerCase();
+  const bot = getBotByName(name);
+  const member = bot && (c.detail.members || []).find((m) => m.bot_id === bot.id);
+  if (!bot || !member) return fail(`@${name} is not a member of #${c.roomName}. Add it from the Members panel first.`);
+  if (!ASSIGNABLE_ROLES.includes(role)) return fail(`Invalid role '${parts[2]}'. ${usage}`);
+  if (member.role === role) return fail(`@${bot.name} is already ${role} in #${c.roomName}.`);
+  try {
+    await apiRequest(`/v1/rooms/${encodeURIComponent(c.roomId)}/members`, { method: "POST", body: { bot: bot.id, role } });
+    await reloadRoomDetail(c);
+    c.events.push({ name: "bot_role_updated", text: `@${bot.name} is now ${role} in #${c.roomName} · set by you` });
+    renderTranscript();
+  } catch (err) { fail(err.message); }
 }
 
 async function sendRoomMessage(content) {
   const c = state.chat;
   if (!c || c.kind !== "room") return;
   c.errors = [];
+  if (/^\/role(\s|$)/.test(content)) { await roomRoleCommand(c, content); return; }
   c.pending.push(content);
   renderTranscript();
   try {
@@ -1383,8 +1596,7 @@ function connectRoomStream(c) {
         else if (t === "room_paused" || t === "room_resumed" || t === "room_member_added") swallow(reloadRoomDetail(c));
         else if (t === "approval_required" || t === "approval_resolved") swallow(refreshInbox());
         else if (t === "bot_role_updated") {
-          c.events.push({ name: "bot_role_updated", text: `@${p.name || "bot"} is now ${p.role || "updated"} in #${c.roomName}` });
-          renderTranscript();
+          swallow(Promise.all([reloadRoomDetail(c), loadRoomAudit(c)]));
         } else if (t === "error") {
           c.errors.push({ title: "Room turn failed", detail: p.message || "Room turn error" });
           renderTranscript();
@@ -1547,36 +1759,108 @@ async function advanceTask(id, status) {
 }
 
 // ============================================================ Rooms (groups + rooms list)
+const roomsUi = { filter: "all", query: "", members: new Map(), spend: new Map() };
+
 async function viewRooms() {
+  const search = el("input", { type: "text", className: "search", value: roomsUi.query, attrs: { placeholder: "Search rooms", "aria-label": "Search rooms" } });
+  search.addEventListener("input", () => { roomsUi.query = search.value; renderRoomsBody(); });
   setHead("Rooms", { actions: [
-    btn("Spawn blueprint", "sel", () => openSpawnModal()),
+    search,
+    btn("Spawn from blueprint", "sel", () => openNewRoomDialog("bp")),
     btn("New group", "sel", () => openGroupModal()),
-    btn("New room", "btn-primary", () => openRoomModal()),
+    btn("New room", "btn-primary", () => openNewRoomDialog("blank")),
   ] });
   await refreshGroupsAndRooms();
-  const v = mountView(true);
-  const roomLine = (r) => el("a", { className: "room-line", attrs: { href: `#/room/${encodeURIComponent(r.id)}` } }, [
-    el("span", { className: "faint", text: "#" }), el("span", { text: r.name }),
-    r.paused ? el("span", { className: "tag warn", text: "paused" }) : null,
-    el("span", { className: "purpose", text: r.purpose || "" }),
+  const v = mountView();
+  v.id = "rooms-body";
+  renderRoomsBody();
+  // Members (lead, overrides) and per-group spend need extra calls; fill in as they arrive.
+  const [mem, spend] = await Promise.all([
+    Promise.all(state.rooms.map((r) => apiRequest(`/v1/rooms/${encodeURIComponent(r.id)}`).then((d) => [r.id, d.members || []]).catch(() => null))),
+    Promise.all(state.groups.map((g) => apiRequest(`/v1/groups/${encodeURIComponent(g.id)}/standup`).then((d) => [g.id, Number(d.estimated_usd || 0)]).catch(() => null))),
   ]);
+  roomsUi.members = new Map(mem.filter(Boolean));
+  roomsUi.spend = new Map(spend.filter(Boolean));
+  renderRoomsBody();
+}
+
+function roomCard(r) {
+  const members = roomsUi.members.get(r.id) || [];
+  const lead = r.lead_bot_id ? getBotById(r.lead_bot_id) : null;
+  const overrides = members.map((m) => ({ m, bot: getBotById(m.bot_id) })).filter(({ m, bot }) => bot && m.role !== bot.role && !(m.bot_id === r.lead_bot_id && m.role === "lead"));
+  const limits = [`max_hops ${r.max_hops}`, typeof r.budget_usd_limit === "number" ? `budget ${fmtUsd(r.budget_usd_limit)}` : null].filter(Boolean).join(" · ");
+  const pause = el("button", { type: "button", className: "sel btn btn-sm btn-quiet", text: r.paused ? "Resume" : "Pause", attrs: { "aria-label": `${r.paused ? "Resume" : "Pause"} #${r.name}` } });
+  pause.addEventListener("click", async () => {
+    try {
+      await apiRequest(`/v1/rooms/${encodeURIComponent(r.id)}/pause`, { method: "POST", body: { paused: !r.paused } });
+      await refreshGroupsAndRooms();
+      renderRoomsBody();
+    } catch (err) { showToast(err.message, "error"); }
+  });
+  return el("article", { className: "room-card" }, [
+    el("div", { className: "rc-head" }, [
+      el("h3", {}, [el("span", { className: "faint", text: "#" }), r.name]),
+      el("span", { className: "rc-status" }, [el("span", { className: `dot${r.paused ? " warn" : ""}`, attrs: { "aria-hidden": "true" } }), r.paused ? "paused" : "active"]),
+    ]),
+    r.purpose ? el("p", { className: "rc-purpose", text: r.purpose }) : null,
+    el("div", { className: "rc-people" }, [
+      el("span", { className: "avatars" }, members.map((m) => { const b = getBotById(m.bot_id); return el("span", { className: "avatar sm", title: b ? `@${b.name}` : "", text: (b ? b.name : "?").charAt(0).toUpperCase() }); })),
+      lead ? el("span", { className: "faint small" }, ["lead ", el("span", { className: "mono", text: `@${lead.name}` })]) : el("span", { className: "faint small", text: members.length ? "no lead" : "" }),
+    ]),
+    ...overrides.map(({ m, bot }) => el("div", { className: "rc-override small muted" }, [el("span", { className: "mono", text: `@${bot.name} ${m.role}` }), el("span", { className: "faint-tag", text: "room override" }), el("span", { className: "faint", text: `bot role ${bot.role}` })])),
+    el("div", { className: "rc-limits", text: limits }),
+    el("div", { className: "rc-foot" }, [
+      el("span", { className: "faint small", text: `${members.length} member${members.length === 1 ? "" : "s"}` }),
+      el("span", { className: "spacer" }), pause,
+      el("a", { className: "sel btn btn-sm", attrs: { href: `#/room/${encodeURIComponent(r.id)}`, "aria-label": `Open #${r.name}` }, text: "Open" }),
+    ]),
+  ]);
+}
+
+function renderRoomsBody() {
+  const v = document.getElementById("rooms-body");
+  if (!v) return;
+  const q = roomsUi.query.trim().toLowerCase();
+  const loose = state.rooms.filter((r) => !r.group_id);
+  if (roomsUi.filter !== "all" && roomsUi.filter !== "_loose" && !getGroupById(roomsUi.filter)) roomsUi.filter = "all";
+  const chips = [["all", "All"], ...state.groups.map((g) => [g.id, g.name]), ...(loose.length ? [["_loose", "Ungrouped"]] : [])];
+  const chipRow = el("div", { className: "chips", attrs: { role: "group", "aria-label": "Filter by group" } }, chips.map(([key, label]) => {
+    const b = el("button", { type: "button", className: "sel chip", text: label, attrs: { "aria-pressed": String(roomsUi.filter === key) } });
+    b.addEventListener("click", () => { roomsUi.filter = key; renderRoomsBody(); });
+    return b;
+  }));
+  const match = (r, gname) => !q || `${r.name} ${r.purpose || ""} ${gname}`.toLowerCase().includes(q);
+  const sections = [];
   for (const g of state.groups) {
-    const rooms = state.rooms.filter((r) => r.group_id === g.id);
-    v.appendChild(el("section", { className: "card" }, [
-      el("div", { className: "card-head" }, [
-        el("strong", { text: g.name }),
-        g.blueprint ? el("span", { className: "tag", text: g.blueprint }) : null,
-        typeof g.budget_usd_limit === "number" ? el("span", { className: "tag", text: `budget ${fmtUsd(g.budget_usd_limit)}` }) : null,
-        el("a", { className: "spacer note", text: "Task board →", attrs: { href: "#/tasks" }, onClick: () => { state.selectedGroupId = g.id; } }),
+    if (roomsUi.filter !== "all" && roomsUi.filter !== g.id) continue;
+    const rooms = state.rooms.filter((r) => r.group_id === g.id && match(r, g.name));
+    if (q && !rooms.length) continue;
+    const spent = roomsUi.spend.get(g.id);
+    const limit = typeof g.budget_usd_limit === "number" ? g.budget_usd_limit : null;
+    const pct = limit && spent != null ? Math.min(100, (spent / limit) * 100) : 0;
+    sections.push(el("section", { className: "rg", attrs: { "aria-label": g.name } }, [
+      el("div", { className: "rg-head" }, [
+        el("h2", { text: g.name }),
+        g.repo_path ? el("span", { className: "mono faint small", text: g.repo_path }) : null,
+        g.blueprint ? el("span", { className: "mono faint small", text: `blueprint ${g.blueprint}` }) : null,
+        el("span", { className: "rg-budget small muted" }, [
+          limit != null ? el("span", { className: "minibar", attrs: { "aria-hidden": "true" } }, [el("span", { attrs: { style: `width:${pct}%` } })]) : null,
+          spent == null && limit == null ? "" : limit != null ? `${fmtUsd(spent || 0)} of ${fmtUsd(limit)}` : `${fmtUsd(spent)} spent`,
+        ]),
+        el("a", { className: "small muted", text: "Task board →", attrs: { href: "#/tasks" }, onClick: () => { state.selectedGroupId = g.id; } }),
+        el("a", { className: "small muted", text: "Standup →", attrs: { href: `#/standup/${encodeURIComponent(g.id)}` } }),
       ]),
       g.description ? el("div", { className: "note", text: g.description }) : null,
-      g.repo_path ? el("div", { className: "mono note", text: g.repo_path }) : null,
-      ...(rooms.length ? rooms.map(roomLine) : [el("div", { className: "empty", text: "No rooms in this group." })]),
+      rooms.length ? el("div", { className: "rg-grid" }, rooms.map(roomCard)) : el("div", { className: "empty", text: "No rooms in this group." }),
     ]));
   }
-  const loose = state.rooms.filter((r) => !r.group_id);
-  if (loose.length) v.appendChild(el("section", { className: "card" }, [el("div", { className: "card-head" }, [el("strong", { text: "Ungrouped" })]), ...loose.map(roomLine)]));
-  if (!state.groups.length && !loose.length) v.appendChild(el("div", { className: "empty", text: "No groups or rooms yet. Spawn a blueprint to start." }));
+  if (roomsUi.filter === "all" || roomsUi.filter === "_loose") {
+    const rooms = loose.filter((r) => match(r, "ungrouped"));
+    if (rooms.length) sections.push(el("section", { className: "rg", attrs: { "aria-label": "Ungrouped" } }, [el("div", { className: "rg-head" }, [el("h2", { text: "Ungrouped" })]), el("div", { className: "rg-grid" }, rooms.map(roomCard))]));
+  }
+  const kids = [chipRow, ...sections];
+  if (!sections.length) kids.push(el("p", { className: "empty", text: !state.groups.length && !loose.length ? "No groups or rooms yet. Spawn a blueprint to start." : "No rooms match." }));
+  v.replaceChildren(...kids);
 }
 
 // ============================================================ Bots
@@ -1769,27 +2053,49 @@ async function loadUserMemory() {
 }
 
 // ============================================================ Standup
+// GET /v1/standup (all groups) or /v1/groups/:id/standup. Route arg preselects a group.
 async function viewStandup() {
+  const arg = state.route.arg;
   const sel = el("select", { className: "sel-input", attrs: { "aria-label": "Standup scope" } }, [el("option", { value: "", text: "All groups" }), ...state.groups.map((g) => el("option", { value: g.id, text: g.name }))]);
+  if (arg && getGroupById(arg)) sel.value = arg;
   sel.addEventListener("change", () => swallow(loadStandup(sel.value)));
   setHead("Standup", { actions: [sel, btn("Refresh", "sel btn-quiet", () => swallow(loadStandup(sel.value)))] });
   mountView(true).id = "standup-body";
-  await loadStandup("");
+  await loadStandup(sel.value);
+}
+
+// The report's markdown is "## Section" headings, "- " bullets and "  - " sub-bullets.
+function standupSummary(md) {
+  const root = el("div", { className: "su-summary" });
+  let list = null;
+  for (const raw of String(md || "").split("\n")) {
+    if (!raw.trim() || /^#\s/.test(raw)) continue;
+    const h = /^##\s+(.*)$/.exec(raw);
+    if (h) { root.appendChild(el("h3", { text: h[1] })); list = el("ul"); root.appendChild(list); continue; }
+    const li = /^(\s*)-\s+(.*)$/.exec(raw);
+    if (li && list) list.appendChild(el("li", { className: li[1].length >= 2 ? "sub" : "", text: li[2] }));
+  }
+  return root;
 }
 
 async function loadStandup(groupId) {
   const rep = await apiRequest(groupId ? `/v1/groups/${encodeURIComponent(groupId)}/standup` : "/v1/standup");
   const v = document.getElementById("standup-body");
   if (!v) return;
-  const stat = (k, val) => el("div", { className: "stat" }, [el("span", { className: "k", text: k }), el("span", { className: "v", text: String(val) })]);
-  v.replaceChildren(
-    el("div", { className: "stats-grid" }, [
-      stat("Done", rep.tasks_done ?? 0), stat("In progress", rep.tasks_in_progress ?? 0), stat("Blocked", rep.tasks_blocked ?? 0),
-      stat("Pending approvals", rep.pending_approvals ?? 0), stat("Pending drafts", rep.pending_drafts ?? 0),
-      stat("Cache hit", `${Number(rep.cache_hit_pct || 0).toFixed(1)}%`), stat("Spend", fmtUsd(rep.estimated_usd)),
+  const metrics = [
+    ["group_name", rep.group_name || "all groups"],
+    ["tasks_done", rep.tasks_done ?? 0], ["tasks_in_progress", rep.tasks_in_progress ?? 0], ["tasks_blocked", rep.tasks_blocked ?? 0],
+    ["pending_approvals", rep.pending_approvals ?? 0], ["pending_drafts", rep.pending_drafts ?? 0],
+    ["total_tokens", fmtCount(rep.total_tokens)], ["cache_hit_pct", `${Number(rep.cache_hit_pct || 0).toFixed(0)}%`], ["estimated_usd", fmtUsd(rep.estimated_usd)],
+  ];
+  v.replaceChildren(el("section", { className: "su-card", attrs: { "aria-label": "Standup" } }, [
+    el("div", { className: "su-head" }, [
+      el("h2", { text: `Standup · ${rep.group_name || "all groups"}` }),
+      el("span", { className: "faint small" }, ["On demand: ", el("span", { className: "mono", text: groupId ? "GET /v1/groups/:id/standup" : "GET /v1/standup" })]),
     ]),
-    el("pre", { className: "block", text: rep.markdown || "" }),
-  );
+    el("div", { className: "su-metrics" }, metrics.map(([k, val]) => el("div", { className: "su-m" }, [el("span", { className: "k", text: k }), el("span", { className: "v", text: String(val) })]))),
+    standupSummary(rep.markdown),
+  ]));
 }
 
 // ============================================================ Telemetry
@@ -1829,15 +2135,16 @@ function closeModalsSilently() {
   modalReturnFocus = null;
 }
 
-function openDialog({ title, sub, body, onClose, narrow = true, nav = null }) {
+function openDialog({ title, sub, body, onClose, narrow = true, nav = null, wide = false, footer = null }) {
   modalReturnFocus = document.activeElement;
   const close = () => { closeModalsSilently(); if (onClose) onClose(); };
   const closeBtn = el("button", { type: "button", className: "sel icon-btn", attrs: { "aria-label": "Close" }, title: "Close", onClick: close }, [icon("close")]);
   const head = el("header", { className: "dialog-head" }, [el("div", {}, [el("h2", { id: "dlg-title", text: title }), sub ? el("p", { text: sub }) : null]), closeBtn]);
   const bodyEl = el("div", { className: "dialog-body" }, [body]);
-  const dialog = el("div", { className: `dialog${narrow ? " narrow" : ""}`, attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" } });
+  const dialog = el("div", { className: `dialog${narrow && !wide ? " narrow" : ""}${wide ? " wide" : ""}`, attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" } });
   if (nav) dialog.append(nav, el("div", { className: "dialog-col" }, [head, bodyEl]));
   else dialog.append(head, bodyEl);
+  if (footer) dialog.appendChild(footer);
   const scrim = el("div", { className: "scrim" }, [dialog]);
   scrim.addEventListener("mousedown", (e) => { if (e.target === scrim) close(); });
   $("modal-root").replaceChildren(scrim);
@@ -1855,27 +2162,6 @@ function formDialog({ title, sub, fields, submitLabel, onSubmit }) {
     try { await onSubmit(dlg); } catch (err) { showToast(err.message, "error"); }
   });
   return dlg;
-}
-
-function openSpawnModal() {
-  const name = el("input", { type: "text", attrs: { required: true, placeholder: "payments" } });
-  const bp = el("input", { type: "text", value: BUILTIN_BLUEPRINTS[0], attrs: { list: "bp-list", required: true } });
-  const dl = el("datalist", { id: "bp-list" }, BUILTIN_BLUEPRINTS.map((b) => el("option", { value: b })));
-  const repo = el("input", { type: "text", attrs: { placeholder: "~/code/payments (optional)" } });
-  formDialog({
-    title: "Spawn blueprint", sub: "Create a group with rooms, bots, and blackboard docs from a blueprint.", submitLabel: "Spawn",
-    fields: [fieldRow("Group name", name), el("div", {}, [fieldRow("Blueprint", bp, "Built-in: fullstack-squad, research-desk, security-audit. Custom TOML files in the Flora home blueprints folder also work."), dl]), fieldRow("Repository path", repo)],
-    onSubmit: async (dlg) => {
-      const body = { name: name.value.trim(), blueprint: bp.value.trim() };
-      if (repo.value.trim()) body.repo_path = repo.value.trim();
-      const res = await apiRequest("/v1/groups/spawn", { method: "POST", body });
-      dlg.close();
-      if (res.group && res.group.id) state.selectedGroupId = res.group.id;
-      await Promise.all([refreshBots(), refreshGroupsAndRooms()]);
-      if (state.route.name === "rooms") await renderRoute(true);
-      showToast(`Spawned ${body.blueprint} group '${body.name}'`);
-    },
-  });
 }
 
 function openGroupModal() {
@@ -1896,23 +2182,233 @@ function openGroupModal() {
   });
 }
 
-function openRoomModal() {
-  const grp = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(Ungrouped)" }), ...state.groups.map((g) => el("option", { value: g.id, text: g.name }))]);
-  if (state.selectedGroupId) grp.value = state.selectedGroupId;
-  const name = el("input", { type: "text", attrs: { required: true } });
-  const purpose = el("input", { type: "text" });
-  const lead = el("select", { className: "sel-input" }, [el("option", { value: "", text: "(None)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` }))]);
-  formDialog({
-    title: "New room", submitLabel: "Create room",
-    fields: [fieldRow("Group", grp), fieldRow("Name", name), fieldRow("Purpose", purpose), fieldRow("Lead bot", lead)],
-    onSubmit: async (dlg) => {
-      const res = await apiRequest("/v1/rooms", { method: "POST", body: { name: name.value.trim(), group_id: grp.value || null, purpose: purpose.value.trim(), lead_bot: lead.value || null } });
+// New room / spawn-from-blueprint dialog (NewRoom mockup).
+// Blank room: POST /v1/groups (optional) -> POST /v1/rooms -> POST /v1/rooms/:id/members per member (role).
+// Blueprint: POST /v1/groups/spawn {name, blueprint, repo_path}.
+function openNewRoomDialog(initialMode = "blank") {
+  const f = {
+    mode: initialMode, group: state.selectedGroupId || "", gname: "", grepo: "", roomName: "", purpose: "",
+    members: [], lead: "", hops: "12", budget: "", bp: BLUEPRINTS[0].key, bgname: "", bgrepo: "",
+    roleOpen: "", addOpen: false, addQ: "", docs: [],
+  };
+  const body = el("div", { className: "nr" });
+  const summary = el("div", { className: "nr-summary" });
+  const createBtn = el("button", { type: "button", className: "btn btn-primary" });
+  const bpDef = () => BLUEPRINTS.find((b) => b.key === f.bp);
+  const uniqueBots = (b) => new Set(b.rooms.flatMap((r) => r.members.map((m) => m[0]))).size;
+  const groupLabel = () => (f.group === "__new" ? f.gname.trim() || "new group" : f.group ? (getGroupById(f.group) || {}).name || "group" : "no group");
+  const canCreate = () => (f.mode === "bp" ? !!f.bgname.trim() : !!f.roomName.trim() && f.members.length > 0 && (f.group !== "__new" || !!f.gname.trim()));
+  const paintFoot = () => {
+    if (f.mode === "bp") {
+      const b = bpDef();
+      summary.textContent = `${b.rooms.length} rooms · ${uniqueBots(b)} bots in ${f.bgname.trim() || "new group"}`;
+      createBtn.textContent = "Spawn group";
+    } else {
+      const lead = f.lead && getBotById(f.lead);
+      summary.textContent = `#${f.roomName.trim() || "room"} in ${groupLabel()} · ${f.members.length} ${f.members.length === 1 ? "bot" : "bots"}${lead ? ` · lead @${lead.name}` : ""}`;
+      createBtn.textContent = "Create room";
+    }
+    createBtn.disabled = !canCreate();
+  };
+  let repaintPreview = null;
+  const section = (title) => el("h3", { className: "nr-h", text: title });
+  const textField = (label, key, opts = {}) => {
+    const input = el("input", { type: "text", value: f[key], className: opts.mono ? "mono" : "", attrs: { placeholder: opts.placeholder || "", "aria-label": label } });
+    input.addEventListener("input", () => { f[key] = opts.transform ? opts.transform(input.value) : input.value; if (opts.transform && input.value !== f[key]) input.value = f[key]; paintFoot(); if (opts.rerender && repaintPreview) repaintPreview(); });
+    return el("div", { className: "field-row grow" }, [el("label", { text: label }), opts.prefix ? el("div", { className: "prefixed" }, [el("span", { className: "mono faint", text: opts.prefix }), input]) : input]);
+  };
+  const seg = (items, cur, pick, aria) => el("div", { className: "nr-seg", attrs: { role: "group", "aria-label": aria } }, items.map(([key, label, mono]) => {
+    const b = el("button", { type: "button", className: `sel${mono ? " mono" : ""}`, text: label, attrs: { "aria-pressed": String(cur === key) } });
+    b.addEventListener("click", () => pick(key));
+    return b;
+  }));
+  const loadDocs = async () => {
+    f.docs = [];
+    if (f.group && f.group !== "__new") {
+      try { f.docs = (await apiRequest(`/v1/groups/${encodeURIComponent(f.group)}/blackboard`)).docs || []; } catch { /* optional */ }
+    }
+    render();
+  };
+  const closeMenus = () => { if (f.roleOpen || f.addOpen) { f.roleOpen = ""; f.addOpen = false; render(); } };
+
+  const memberRow = (m) => {
+    const bot = getBotById(m.botId);
+    const roleBtn = el("button", { type: "button", className: "sel nr-role", attrs: { "aria-haspopup": "listbox", "aria-expanded": String(f.roleOpen === m.botId), "aria-label": `Role of @${bot.name}` } }, [m.role, icon("chevron", 14)]);
+    roleBtn.addEventListener("click", (e) => { e.stopPropagation(); f.roleOpen = f.roleOpen === m.botId ? "" : m.botId; f.addOpen = false; render(); });
+    const wrap = el("div", { className: "nr-pop-wrap" }, [roleBtn]);
+    if (f.roleOpen === m.botId) {
+      wrap.appendChild(el("div", { className: "popover down narrow-pop", attrs: { role: "listbox", "aria-label": "Roles" } }, ALL_ROLES.map((r) => {
+        const locked = r === "coordinator" && !bot.is_coordinator;
+        const o = el("button", { type: "button", className: "sel opt plain", text: r, attrs: { role: "option", "aria-selected": String(r === m.role), disabled: locked || null, title: locked ? "Only the coordinator bot can hold this role" : null } });
+        o.addEventListener("click", (e) => { e.stopPropagation(); m.role = r; f.roleOpen = ""; render(); });
+        return o;
+      })));
+    }
+    const rm = iconButton("close", `Remove @${bot.name}`, () => { f.members = f.members.filter((x) => x !== m); if (f.lead === m.botId) f.lead = (f.members[0] || {}).botId || ""; render(); }, "dim");
+    return el("div", { className: "nr-member" }, [
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: bot.name.charAt(0).toUpperCase() }),
+      el("span", { className: "nm", text: `@${bot.name}` }), wrap,
+      el("span", { className: "eng", text: memberEngine(bot) }), rm,
+    ]);
+  };
+
+  const blankBody = () => {
+    const groupItems = [...state.groups.map((g) => [g.id, g.name, true]), ["", "No group"], ["__new", "New group…"]];
+    const kids = [
+      section("Basics"),
+      el("div", { className: "field-row" }, [el("label", { text: "Group" }), seg(groupItems, f.group, (k) => { f.group = k; loadDocs(); }, "Group")]),
+    ];
+    if (f.group === "__new") kids.push(el("div", { className: "nr-two" }, [textField("Group name", "gname", { placeholder: "e.g. billing" }), textField("Repo path", "grepo", { placeholder: "~/code/billing", mono: true })]));
+    kids.push(
+      textField("Room name", "roomName", { placeholder: "billing-webhooks", mono: true, prefix: "#", transform: (v) => v.replace(/\s+/g, "-").toLowerCase() }),
+      textField("Purpose", "purpose", { placeholder: "One line on what this room is for" }),
+      section("Members"),
+    );
+    const list = el("div", { className: "nr-members" }, f.members.length ? f.members.map(memberRow) : [el("div", { className: "empty", text: "No bots yet. Add at least one." })]);
+    kids.push(list);
+    // Add bot popover
+    const avail = state.bots.filter((b) => !f.members.some((m) => m.botId === b.id) && (!f.addQ || b.name.toLowerCase().includes(f.addQ.toLowerCase())));
+    const addBtn = el("button", { type: "button", className: "sel nr-add", attrs: { "aria-haspopup": "listbox", "aria-expanded": String(f.addOpen) } }, [icon("plus", 14), "Add bot"]);
+    addBtn.addEventListener("click", (e) => { e.stopPropagation(); f.addOpen = !f.addOpen; f.addQ = ""; f.roleOpen = ""; render(); });
+    const addWrap = el("div", { className: "nr-pop-wrap" }, [addBtn]);
+    if (f.addOpen) {
+      const q = el("input", { type: "text", value: f.addQ, attrs: { placeholder: "Search bots", "aria-label": "Search bots" } });
+      const listbox = el("div", { className: "nr-addlist", attrs: { role: "listbox", "aria-label": "Existing bots" } });
+      const paintList = () => {
+        const items = state.bots.filter((b) => !f.members.some((m) => m.botId === b.id) && (!q.value || b.name.toLowerCase().includes(q.value.toLowerCase())));
+        listbox.replaceChildren(...(items.length ? items.map((b) => {
+          const o = el("button", { type: "button", className: "sel opt plain", attrs: { role: "option" } }, [el("span", { text: `@${b.name}` }), el("span", { className: "eng", text: memberEngine(b) })]);
+          o.addEventListener("click", (e) => { e.stopPropagation(); f.members.push({ botId: b.id, role: b.role }); if (!f.lead) f.lead = b.id; f.addOpen = false; render(); });
+          return o;
+        }) : [el("div", { className: "note", text: "No bots to add." })]));
+      };
+      q.addEventListener("input", paintList);
+      q.addEventListener("click", (e) => e.stopPropagation());
+      paintList();
+      addWrap.appendChild(el("div", { className: "popover down add-pop" }, [q, listbox]));
+      setTimeout(() => q.focus(), 0);
+    }
+    void avail;
+    kids.push(el("div", { className: "nr-addrow" }, [addWrap, el("span", { className: "faint small", text: "New members join with the bot's own role unless you pick another." })]));
+    if (f.members.length) {
+      kids.push(el("div", { className: "nr-lead" }, [
+        el("span", { className: "muted", text: "Lead" }),
+        seg([["", "None"], ...f.members.map((m) => [m.botId, `@${getBotById(m.botId).name}`])], f.lead, (k) => { f.lead = k; render(); }, "Lead"),
+        el("span", { className: "faint small", text: "The room's lead_bot. Any member can lead." }),
+      ]));
+    }
+    kids.push(
+      section("Limits"),
+      el("div", { className: "nr-two" }, [textField("max_hops", "hops", { placeholder: "12", mono: true }), textField("budget_usd_limit (USD, optional)", "budget", { placeholder: "$3.00", mono: true })]),
+      el("div", { className: "faint small", text: "When max_hops is hit the room emits hop_budget_exceeded; repeated no-progress bounces between a pair pause the room." }),
+      section("Blackboard"),
+      el("div", { className: "note", text: "The blackboard belongs to the group. Every room in it reads the same docs." }),
+    );
+    if (f.group === "__new") kids.push(el("div", { className: "empty", text: "A new group starts with no documents." }));
+    else if (!f.group) kids.push(el("div", { className: "empty", text: "Rooms without a group have no blackboard." }));
+    else if (!f.docs.length) kids.push(el("div", { className: "empty", text: "No documents in this group yet." }));
+    for (const d of f.docs) kids.push(el("div", { className: "nr-doc" }, [el("span", { className: "mono", text: d.name }), d.locked ? el("span", { className: "tag", text: "locked" }) : null]));
+    return kids;
+  };
+
+  const bpBody = () => {
+    const b = bpDef();
+    const cards = BLUEPRINTS.map((x) => {
+      const c = el("button", { type: "button", className: "sel nr-bp", attrs: { "aria-pressed": String(x.key === f.bp) } }, [
+        el("span", { className: "nr-bp-h" }, [el("span", { className: "nm", text: x.key }), el("span", { className: "faint small", text: `${x.rooms.length} rooms · ${uniqueBots(x)} bots` })]),
+        el("span", { className: "mono small faint", text: x.rooms.map((r) => `#${r.name}`).join(" ") }),
+        el("span", { className: "mono small faint", text: `blackboard: ${x.docs.map(([n, l]) => `${n}${l ? " (locked)" : ""}`).join(", ")} · max_hops 12` }),
+      ]);
+      c.addEventListener("click", () => { f.bp = x.key; render(); });
+      return c;
+    });
+    const buildPreview = () => b.rooms.map((r) => el("div", { className: "nr-pv" }, [
+      el("div", { className: "mono nm", text: `#${r.name}` }),
+      ...r.members.map(([name, role, toolset]) => {
+        // Blueprint bots are named "<group>-<bot>"; the coordinator ("chief") is shared and reused.
+        const actual = role === "coordinator" ? (getCoordinatorBot() || { name }).name : `${f.bgname.trim() || "<group>"}-${name}`;
+        return el("div", { className: "nr-pv-m" }, [
+          el("span", { className: "bn", text: `@${actual}` }), el("span", { className: "muted rl", text: role }), el("span", { className: "mono faint ts", text: `toolset ${toolset}` }),
+          r.lead === name ? el("span", { className: "faint-tag", text: "lead" }) : null,
+          state.bots.some((x) => x.name === actual) ? el("span", { className: "faint-tag", text: "existing bot, reused" }) : null,
+        ]);
+      }),
+    ]));
+    const pvBox = el("div", { className: "nr-pvbox" }, buildPreview());
+    repaintPreview = () => pvBox.replaceChildren(...buildPreview());
+    return [
+      section("Blueprint"),
+      el("div", { className: "nr-bps", attrs: { role: "group", "aria-label": "Blueprint" } }, cards),
+      el("div", { className: "note", text: b.description }),
+      section("Group"),
+      el("div", { className: "nr-two" }, [textField("Group name", "bgname", { placeholder: "e.g. billing", rerender: true }), textField("Repo path (optional)", "bgrepo", { placeholder: "~/code/billing", mono: true })]),
+      section("Will be created"),
+      pvBox,
+      el("div", { className: "nr-pv" }, [el("div", { className: "mono nm", text: "Blackboard" }), ...b.docs.map(([n, l]) => el("div", { className: "nr-doc" }, [el("span", { className: "mono", text: n }), l ? el("span", { className: "tag", text: "locked" }) : null]))]),
+      el("div", { className: "faint small", text: "Bots missing from this install are created with models from your role defaults; existing bots are reused." }),
+    ];
+  };
+
+  function render() {
+    const modes = seg([["blank", "Blank room"], ["bp", "From blueprint"]], f.mode, (k) => { f.mode = k; f.roleOpen = ""; f.addOpen = false; render(); }, "Creation mode");
+    modes.classList.add("nr-modes");
+    body.replaceChildren(modes, ...(f.mode === "bp" ? bpBody() : blankBody()));
+    paintFoot();
+  }
+
+  const footer = el("footer", { className: "dialog-foot" }, [summary]);
+  const dlg = openDialog({
+    title: "New room",
+    sub: "Rooms are where bots work on one slice of a group. A blueprint spawns a whole group of rooms and bots.",
+    body, wide: true, footer,
+  });
+  footer.append(btn("Cancel", "sel", dlg.close), createBtn);
+  body.addEventListener("click", closeMenus);
+  createBtn.addEventListener("click", async () => {
+    if (!canCreate()) return;
+    createBtn.disabled = true;
+    try {
+      if (f.mode === "bp") {
+        const req = { name: f.bgname.trim(), blueprint: f.bp };
+        if (f.bgrepo.trim()) req.repo_path = f.bgrepo.trim();
+        const res = await apiRequest("/v1/groups/spawn", { method: "POST", body: req });
+        dlg.close();
+        if (res.group && res.group.id) state.selectedGroupId = res.group.id;
+        await Promise.all([refreshBots(), refreshGroupsAndRooms()]);
+        showToast(`Spawned ${req.blueprint} as '${req.name}': ${(res.rooms || []).length} rooms, ${(res.bots_created || []).length} new bots`);
+        if (state.route.name === "rooms") await renderRoute(true); else window.location.hash = "#/rooms";
+        return;
+      }
+      const hops = Number.parseInt(f.hops, 10);
+      if (!(hops > 0)) throw new Error("max_hops must be a positive integer");
+      const budgetRaw = f.budget.replace(/^\s*\$/, "").trim();
+      const budget = budgetRaw === "" ? null : Number(budgetRaw);
+      if (budget !== null && !(budget >= 0)) throw new Error("budget_usd_limit must be a non-negative number");
+      let groupId = f.group || null;
+      if (f.group === "__new") {
+        const g = await apiRequest("/v1/groups", { method: "POST", body: { name: f.gname.trim(), repo_path: f.grepo.trim() || null } });
+        groupId = g.group.id;
+      }
+      const reqBody = { name: f.roomName.trim(), group_id: groupId, purpose: f.purpose.trim(), lead_bot: f.lead || null, max_hops: hops };
+      if (budget !== null) reqBody.budget_usd_limit = budget;
+      const res = await apiRequest("/v1/rooms", { method: "POST", body: reqBody });
+      const failed = [];
+      for (const m of f.members) {
+        try { await apiRequest(`/v1/rooms/${encodeURIComponent(res.room.id)}/members`, { method: "POST", body: { bot: m.botId, role: m.role } }); }
+        catch (err) { failed.push(`@${getBotById(m.botId).name}: ${err.message}`); }
+      }
       dlg.close();
       await refreshGroupsAndRooms();
-      showToast(`Created room #${name.value.trim()}`);
-      if (res.room && res.room.id) window.location.hash = `#/room/${encodeURIComponent(res.room.id)}`;
-    },
+      if (groupId) state.selectedGroupId = groupId;
+      showToast(failed.length ? `Created #${res.room.name}; could not add ${failed.join("; ")}` : `Created room #${res.room.name}`, failed.length ? "warn" : "info");
+      window.location.hash = `#/room/${encodeURIComponent(res.room.id)}`;
+    } catch (err) {
+      createBtn.disabled = !canCreate();
+      showToast(err.message, "error");
+    }
   });
+  render();
+  if (f.group && f.group !== "__new") loadDocs();
 }
 
 function openBotModal() {
@@ -2090,7 +2586,7 @@ async function connectAndHydrate() {
 
 function setupEventListeners() {
   window.addEventListener("hashchange", () => swallow(onRouteChange()));
-  $("btn-new-room").addEventListener("click", () => { if (state.token) openRoomModal(); });
+  $("btn-new-room").addEventListener("click", () => { if (state.token) openNewRoomDialog("blank"); });
   $("form-quick-auth").addEventListener("submit", async (e) => {
     e.preventDefault();
     const tok = $("input-quick-token").value.trim();
