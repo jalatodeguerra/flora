@@ -12,7 +12,35 @@ import harness.harness
 import harness.native_loop
 import storage.db
 
-fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
+/// `[{name, value}, ...]` from a JSON map of strings (the ACP shape of `env` and `headers`).
+/// A value that already is a list is kept as it is.
+fn name_value_pairs(val: json.Value?) -> List[json.Value] {
+    let out: List[json.Value] = []
+    let v = match val {
+        some(x) => x
+        none    => return out
+    }
+    if let some(xs) = v.as_list() {
+        return xs
+    }
+    if let some(m) = v.as_map() {
+        for key in m.keys().sorted() {
+            if let some(text) = (m.get(key) or json.Value.null()).as_str() {
+                let p = json_util.obj()
+                p.set_str("name", key)
+                p.set_str("value", text)
+                out.push(p.build())
+            }
+        }
+    }
+    return out
+}
+
+/// Turns the bot's `mcp_servers_json` (Flora's own shape: `transport`, `env` / `headers` as
+/// maps, `enabled`, `allowlist`) into the `mcpServers` of ACP `session/new`: stdio entries
+/// `{name, command, args, env: [{name, value}]}`, HTTP entries `{type: "http", name, url,
+/// headers: [{name, value}]}`. Disabled and incomplete entries are left out.
+pub fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         return []
@@ -21,7 +49,52 @@ fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
         ok(v)  => v
         err(_) => return []
     }
-    return parsed.as_list() or []
+    let out: List[json.Value] = []
+    for item in parsed.as_list() or [] {
+        if json_util.get_bool(item, "enabled") == some(false) {
+            continue
+        }
+        let name = (json_util.get_str(item, "name") or "").trim()
+        if name.is_empty() {
+            continue
+        }
+        let explicit = (
+            json_util.get_str(item, "transport") or json_util.get_str(item, "type") or ""
+        )
+            .trim()
+            .to_lower()
+        let kind = if !explicit.is_empty() {
+            explicit
+        } else if item.get("url").is_some() {
+            "http"
+        } else {
+            "stdio"
+        }
+        let o = json_util.obj()
+        o.set_str("name", name)
+        if kind == "stdio" {
+            let cmd = (json_util.get_str(item, "command") or "").trim()
+            if cmd.is_empty() {
+                continue
+            }
+            o.set_str("command", cmd)
+            o.set_list("args", json_util.get_list(item, "args") or [])
+            o.set_list("env", name_value_pairs(item.get("env")))
+        } else if kind == "http" || kind == "streamable_http" {
+            let url = (json_util.get_str(item, "url") or "").trim()
+            if url.is_empty() {
+                continue
+            }
+            o.set_str("type", "http")
+            o.set_str("url", url)
+            o.set_list("headers", name_value_pairs(item.get("headers")))
+        } else {
+            // SSE and anything else: not offered to the harness
+            continue
+        }
+        out.push(o.build())
+    }
+    return out
 }
 
 fn emit_done_event(

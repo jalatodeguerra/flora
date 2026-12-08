@@ -1,6 +1,6 @@
 /// Agent Client Protocol (ACP v1/v2) JSON-RPC 2.0 client bridge over `flora_native.PipeChild`.
 ///
-/// Supports spawning external ACP harnesses (OpenCode, Claude Code, Command Code, Codex),
+/// Supports spawning external ACP harnesses (OpenCode, Claude Code, Command Code, Codex, mora),
 /// session lifecycle (`initialize`, `session/resume`/`session/load`/`session/new`,
 /// `session/set_config_option`), streaming `session/update` notifications onto `EventBus`,
 /// bridging `session/request_permission` and `fs/*` callbacks through `ApprovalGatekeeper`,
@@ -46,13 +46,22 @@ pub fn preset_codex() -> AcpHarnessConfig {
     return AcpHarnessConfig { name: "codex", command: "codex-acp", args: [] }
 }
 
-/// Looks up a built-in ACP preset by harness name (`opencode`, `claude`, `commandcode`, `codex`).
+/// Built-in ACP preset for mora (`mora acp`). Providers, API keys and the default model come from
+/// mora's own `$MORA_HOME/config.json` and environment; Flora selects the model per session with
+/// `session/set_config_option`.
+pub fn preset_mora() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "mora", command: "mora", args: ["acp"] }
+}
+
+/// Looks up a built-in ACP preset by harness name (`opencode`, `claude`, `commandcode`, `codex`,
+/// `mora`).
 pub fn preset_by_name(name: str) -> AcpHarnessConfig? {
     return match name.trim().to_lower() {
         "opencode"                             => some(preset_opencode())
         "claude" | "claude-code"               => some(preset_claude())
         "commandcode" | "command-code" | "cmd" => some(preset_commandcode())
         "codex"                                => some(preset_codex())
+        "mora"                                 => some(preset_mora())
         _                                      => none
     }
 }
@@ -876,11 +885,13 @@ impl AcpSession {
                 )?
                 if !approved {
                     let _ = gatekeeper.db.update_thread_status(thread_id, "running", none)
-                    return send_json_rpc_result(
-                        self.child,
-                        id_val,
-                        build_cancelled_permission_result(),
-                    )
+                    // A user's "no" is a rejection of this call (`selected` + a reject option):
+                    // the ACP `cancelled` outcome means the prompt turn itself was cancelled.
+                    let denied_val = match find_reject_option_id(options) {
+                        some(rid) => build_selected_permission_result(rid)
+                        none      => build_cancelled_permission_result()
+                    }
+                    return send_json_rpc_result(self.child, id_val, denied_val)
                 }
                 let resp_val = match find_allow_option_id(options) {
                     some(aid) => build_selected_permission_result(aid)
