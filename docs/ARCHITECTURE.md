@@ -339,9 +339,20 @@ args = []
 [harnesses.commandcode]
 command = "cmd"
 args = ["acp"]
+
+# Built-in presets (no entry needed): opencode, claude, commandcode, codex, mora.
+# `acp_harness = "mora"` runs `mora acp`; an entry with the same name overrides the preset,
+# e.g. to set MORA_HOME or a provider key:
+[harnesses.mora]
+command = "mora"
+args = ["acp"]
+
+[harnesses.mora.env]
+MORA_HOME = "/srv/flora/mora"
 ```
 
 - **Lifecycle:** `initialize` → optional `authenticate` → `session/new` (with bot workspace/worktree `cwd` & `mcpServers`) or `session/load`/`session/resume` → optional `session/set_config_option` (model) → `session/prompt` → streaming `session/update` notifications → `session/cancel`.
+- **mora (`mora acp`):** providers, keys and the default model come from mora's own `$MORA_HOME/config.json` and environment; Flora picks the model per turn with `session/set_config_option {configId: "model", value: "provider/model"}` (the id format of Flora's model ids, e.g. `opencode-go/deepseek-v4.1-flash`) and keeps one ACP session per thread (`session/resume`, mora advertises `sessionCapabilities.resume`). mora asks `session/request_permission` before `write`, `edit` and `bash`; Flora's gatekeeper answers (a user's "no" is sent as a `reject` option, not as `cancelled`). The bot's `mcp_servers` are converted to the ACP `mcpServers` shape (`env`/`headers` as `[{name, value}]`, HTTP entries with `type: "http"`).
 - **Unified Approvals & Rooms:** `session/request_permission` routes into Flora's **Approval Gatekeeper**, and ACP bot replies stream straight into the shared Room feed & Task Board just like Native bots.
 
 ---
@@ -488,6 +499,7 @@ Each milestone produces a clean, tested, runnable slice — no big-bang rewrites
   - `acp_client.colibri` (JSON-RPC 2.0 over `PipeChild`, session lifecycle, model config forwarding, unified permission bridging, mixed-engine rooms).
   - `mcp_client.colibri` (stdio + Streamable HTTP tool discovery & MCP allowlist filtering).
   - Integration tests with mock ACP harness & mock MCP server.
+  - `tests/m5_mora_acp.colibri`: the real ACP client against the real `mora acp` and mora's mock LLM server (text, session reuse, fs callbacks, approvals, cancel, MCP). Needs `MORA_BIN` (or `mora` on PATH) and `MORA_SRC` (a mora checkout) or `MORA_MOCK_SERVER`, plus `python3`; skips with a `SKIPPED:` line otherwise.
 - **Milestone 6 — Quiet Routines, Event Webhooks & Remote Cloud Deployment**
   - Cron/interval scheduler coroutine (`read_only` / `draft_first` / `act` modes + `NO_REPLY` suppression) + `POST /v1/hooks/:name` HMAC-verified webhook triggers.
   - `flora remote` profile management, `Dockerfile` / `docker-compose.yml`, and remote VPS/Tailscale deployment guide.
