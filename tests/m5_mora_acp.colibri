@@ -468,3 +468,87 @@ test "mora over ACP: the bot's MCP server is connected by mora and its tool work
     assert_eq(o.finish_reason, "end_turn")
     assert_eq(o.text, "mcp said: echo: via mcp")
 }
+
+test "ACP tool identity: explicit _meta names win, kinds map to Flora's native tool names" {
+    let id = fn(raw: str) => acp_client.acp_tool_identity(json.parse(raw).expect("json"))
+    // explicit names (either key) are aliased to the native name; unknown names are kept
+    assert_eq(
+        id(r#"{"title":"Run: echo hi","kind":"execute","_meta":{"toolName":"bash"}}"#),
+        "run_shell",
+    )
+    assert_eq(
+        id(r#"{"title":"Write a.txt","kind":"edit","_meta":{"mora/tool":"write"}}"#),
+        "write_file",
+    )
+    assert_eq(
+        id(r#"{"title":"Edit a.txt","kind":"edit","_meta":{"mora/tool":"edit"}}"#),
+        "edit_file",
+    )
+    assert_eq(
+        id(r#"{"title":"x","kind":"other","_meta":{"toolName":"mcp__fx__lookup"}}"#),
+        "mcp__fx__lookup",
+    )
+    // no name: the kind decides, the title never does
+    assert_eq(id(r#"{"title":"Run: echo hi","kind":"execute"}"#), "run_shell")
+    assert_eq(id(r#"{"title":"Whatever","kind":"edit"}"#), "edit_file")
+    assert_eq(id(r#"{"title":"Whatever","kind":"read"}"#), "read_file")
+    assert_eq(id(r#"{"title":"Whatever","kind":"search"}"#), "grep")
+    assert_eq(id(r#"{"title":"Whatever","kind":"fetch"}"#), "web_fetch")
+    assert_eq(id(r#"{"title":"Whatever","kind":"delete"}"#), "acp_delete")
+    assert_eq(id(r#"{"title":"Whatever"}"#), "acp_other")
+}
+
+fn grant_for(r: Rig, tool: str) {
+    let _ = r.fdb
+        .create_approval_grant(
+            db.ApprovalGrantRow { scope_type: "bot", scope_id: r.bot.id, tool_name: tool },
+        )
+        .expect("create grant")
+}
+
+test "mora over ACP: a bot grant for the mapped tool auto-approves its bash request" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    // strict: without a grant every bash call asks
+    let r = make_rig(tooling, "flora_mora_acp_grant_", "strict")
+    defer teardown(r)
+    grant_for(r, "run_shell")
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(obs_sub)
+
+    let o = turn(r, "run it", "mock/bashrun", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "end_turn")
+    assert(o.text.contains("flora-bash-ok"), o.text)
+    let types_seen = drain_types(obs_ch).map(fn(e) => e.event_type)
+    assert(!types_seen.contains("approval_required"), "the grant must auto-approve")
+}
+
+test "mora over ACP: a grant for another tool does not approve bash; it still asks" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let r = make_rig(tooling, "flora_mora_acp_nogrant_", "strict")
+    defer teardown(r)
+    grant_for(r, "write_file")
+    let (res_sub, res_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(res_sub)
+    let seen: List[str] = []
+    let resolver = go approval_resolver(r, res_ch, [true], seen)
+
+    let o = turn(r, "run it", "mock/bashrun", harness.CancelFlag.new())
+    resolver.join()
+    assert_eq(o.finish_reason, "end_turn")
+    assert_eq(seen.len(), 1)
+    // the approval is filed under the stable identity, the title stays in the summary/args
+    assert(seen[0].starts_with("run_shell|"), seen[0])
+    assert(seen[0].contains("echo flora-bash-ok"), seen[0])
+}
