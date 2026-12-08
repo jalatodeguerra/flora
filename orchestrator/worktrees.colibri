@@ -49,6 +49,7 @@ fn run_git(args: List[str]) -> Result[process.Output] {
             env: {"GIT_TERMINAL_PROMPT": "0"},
             input: none,
             group: false,
+            piped: false,
         },
     )
 }
