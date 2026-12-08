@@ -122,7 +122,13 @@ class Rig {
     workspace: str
 }
 
-fn make_rig(tooling: Tooling, prefix: str, policy: str, mcp_servers_json: str = "[]") -> Rig {
+fn make_rig(
+    tooling: Tooling,
+    prefix: str,
+    policy: str,
+    mcp_servers_json: str = "[]",
+    mcp_allowlist_json: str = "[]",
+) -> Rig {
     let tmp = fs.make_temp_dir(prefix).expect("make temp dir")
     let mock = start_mock(tooling, tmp)
 
@@ -178,6 +184,7 @@ fn make_rig(tooling: Tooling, prefix: str, policy: str, mcp_servers_json: str = 
             workspace_path: some(workspace),
             approval_policy: policy,
             mcp_servers_json: mcp_servers_json,
+            mcp_allowlist_json: mcp_allowlist_json,
         },
     )
         .expect("create bot")
@@ -551,4 +558,98 @@ test "mora over ACP: a grant for another tool does not approve bash; it still as
     // the approval is filed under the stable identity, the title stays in the summary/args
     assert(seen[0].starts_with("run_shell|"), seen[0])
     assert(seen[0].contains("echo flora-bash-ok"), seen[0])
+}
+
+fn server_names(servers: List[json.Value]) -> List[str] {
+    return servers.map(fn(s) => json_util.get_str(s, "name") or "")
+}
+
+test "ACP mcpServers honour the bot mcp_allowlist at server level" {
+    let servers = r#"[{"name":"alpha","command":"a"},{"name":"beta","command":"b"},
+        {"name":"off","command":"c","enabled":false},
+        {"name":"gamma","url":"http://h/mcp"}]"#
+    // empty allowlist: everything enabled is offered
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, "[]")),
+        ["alpha", "beta", "gamma"],
+    )
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers)), ["alpha", "beta", "gamma"])
+    // a bare server name, `server/*` and `mcp__server__*` select that server
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers, r#"["alpha"]"#)), ["alpha"])
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["beta/*","gamma"]"#)),
+        ["beta", "gamma"],
+    )
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["mcp__gamma__*"]"#)),
+        ["gamma"],
+    )
+    // a tool-scoped entry keeps only its own server
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["mcp__beta__lookup"]"#)),
+        ["beta"],
+    )
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["alpha/lookup"]"#)),
+        ["alpha"],
+    )
+    // `*` allows all; a disabled server stays out even when listed
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["*"]"#)),
+        ["alpha", "beta", "gamma"],
+    )
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers, r#"["off"]"#)).len(), 0)
+    // a bare entry that is no server's name may be a raw tool name: servers stay (per-tool
+    // filtering is not possible here)
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["lookup_ticket"]"#)),
+        ["alpha", "beta", "gamma"],
+    )
+    // a server's own allowlist decides its tools, so the server is kept despite the bot list
+    let own_list = r#"[{"name":"alpha","command":"a","allowlist":["only_this"]},{"name":"beta","command":"b"}]"#
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(own_list, r#"["beta"]"#)),
+        ["alpha", "beta"],
+    )
+    // garbage allowlists do not hide servers
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, "not json")),
+        ["alpha", "beta", "gamma"],
+    )
+}
+
+test "mora over ACP: a server outside the bot's mcp_allowlist is not given to mora" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let fixture = mcp_fixture(tooling)
+    if !fs.is_file(fixture) {
+        print("SKIPPED: the MCP fixture does not exist: {fixture}")
+        return
+    }
+    let entry = json_util.obj()
+    entry.set_str("name", "fx")
+    entry.set_str("transport", "stdio")
+    entry.set_str("command", "python3")
+    entry.set_list(
+        "args",
+        [
+            json.Value.str("-I"),
+            json.Value.str("-X"),
+            json.Value.str("utf8"),
+            json.Value.str(fixture),
+            json.Value.str("stdio"),
+        ],
+    )
+    let servers_json = json_util.stable_encode(json.Value.list([entry.build()]))
+    let r = make_rig(tooling, "flora_mora_acp_allow_", "balanced", servers_json, r#"["other/*"]"#)
+    defer teardown(r)
+    let o = turn(r, "use the tool", "mock/mcp", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "end_turn")
+    // the allowed run answers "mcp said: echo: via mcp"; without the server mora has no such tool
+    assert(!o.text.contains("echo: via mcp"), o.text)
 }
