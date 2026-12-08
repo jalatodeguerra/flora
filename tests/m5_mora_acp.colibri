@@ -1,0 +1,655 @@
+/// Integration tests: Flora's real ACP client (`harness/acp_client.colibri`, through
+/// `harness.dispatch.run_bot_turn`) against the real `mora acp` process, with mora pointed at
+/// mora's own mock LLM server (`tests/e2e/mock_server.py`). No network, no API key.
+///
+/// The tests need three things and skip (print `SKIPPED: ...`, pass) when one is missing:
+///   - the mora binary: `MORA_BIN=/path/to/mora`, else `mora` on PATH
+///     (`colibri build <mora checkout> -o mora` builds one);
+///   - the mock server: `MORA_MOCK_SERVER=/path/to/mora/tests/e2e/mock_server.py`, or
+///     `MORA_SRC=/path/to/mora` (the checkout);
+///   - `python3` on PATH.
+///
+///   MORA_BIN=/tmp/mora MORA_SRC=~/mora colibri test .
+import fs
+import json
+import os
+import path
+import process
+import core.approvals
+import core.config
+import core.drafts
+import core.events
+import core.json_util
+import core.memory
+import harness.acp_client
+import harness.dispatch
+import harness.harness
+import storage.db
+
+/// What a test needs from the outside world, or why it cannot run.
+struct Tooling {
+    mora: str
+    mock_server: str
+}
+
+fn find_tooling() -> Result[Tooling] {
+    let mut mora = os.env("MORA_BIN") or ""
+    if mora.trim().is_empty() {
+        let found = process.run("sh", ["-c", "command -v mora"])
+        match found {
+            ok(o) => {
+                if o.status == 0 {
+                    mora = o.stdout.trim()
+                }
+            }
+            err(_) => {}
+        }
+    }
+    if mora.trim().is_empty() {
+        return err("mora is not on PATH and MORA_BIN is not set")
+    }
+    if !fs.is_file(mora) {
+        return err("MORA_BIN does not exist: {mora}")
+    }
+    let mut mock = os.env("MORA_MOCK_SERVER") or ""
+    if mock.trim().is_empty() {
+        if let some(src) = os.env("MORA_SRC") {
+            mock = path.join(path.join(path.join(src, "tests"), "e2e"), "mock_server.py")
+        }
+    }
+    if mock.trim().is_empty() {
+        return err("neither MORA_MOCK_SERVER nor MORA_SRC is set")
+    }
+    if !fs.is_file(mock) {
+        return err("the mock server does not exist: {mock}")
+    }
+    let probe = process.run("python3", ["-I", "-c", "print(1)"])
+    if probe.is_err() {
+        return err("python3 is not on PATH")
+    }
+    return ok(Tooling { mora: mora, mock_server: mock })
+}
+
+/// The MCP stdio fixture of the mora checkout, next to the mock server.
+fn mcp_fixture(tooling: Tooling) -> str {
+    let e2e = path.parent(tooling.mock_server) or "."
+    let tests_dir = path.parent(e2e) or "."
+    return path.join(path.join(tests_dir, "fixtures"), "mcp_server.py")
+}
+
+/// A running mock LLM server; `stop` ends it.
+struct Mock {
+    child: process.Child
+    base_url: str
+}
+
+fn start_mock(tooling: Tooling, dir: str) -> Mock {
+    let portfile = path.join(dir, "mock.port")
+    let logfile = path.join(dir, "mock.log")
+    let child = process.spawn(
+        "python3",
+        ["-I", "-X", "utf8", tooling.mock_server, portfile, logfile],
+    )
+        .expect("start the mock server")
+    let mut port = ""
+    let mut waited = 0.0
+    while waited < 10.0 {
+        if fs.is_file(portfile) {
+            port = (fs.read(portfile) or "").trim()
+            if !port.is_empty() {
+                break
+            }
+        }
+        wait(0.05)
+        waited += 0.05
+    }
+    assert(!port.is_empty(), "the mock server did not report a port")
+    return Mock { child: child, base_url: "http://127.0.0.1:{port}/v1" }
+}
+
+/// Everything one test runs on: mora's home with a `mock` provider, Flora's home, a bot with
+/// `engine = "acp"` on the `mora` harness (configured through `[harnesses.mora]`, which
+/// overrides the built-in preset so the command can be `MORA_BIN` and the environment is set).
+class Rig {
+    tmp: str
+    mock: Mock
+    fdb: db.FloraDb
+    bus: events.EventBus
+    gk: approvals.ApprovalGatekeeper
+    lctx: harness.LoopContext
+    bot: db.BotRecord
+    thread: db.ThreadRecord
+    workspace: str
+}
+
+fn make_rig(
+    tooling: Tooling,
+    prefix: str,
+    policy: str,
+    mcp_servers_json: str = "[]",
+    mcp_allowlist_json: str = "[]",
+) -> Rig {
+    let tmp = fs.make_temp_dir(prefix).expect("make temp dir")
+    let mock = start_mock(tooling, tmp)
+
+    let mora_home = path.join(tmp, "mora_home")
+    fs.create_dir(mora_home).expect("create mora home")
+    let cfg_json = r#"{"default_model":"mock/default","providers":[{"id":"mock","wire":"openai","base_url":"__BASE__","api_key_env":"MOCK_KEY"}]}"#
+    fs.write(path.join(mora_home, "config.json"), cfg_json.replace("__BASE__", mock.base_url))
+        .expect("write mora config")
+
+    let flora_home = path.join(tmp, "flora_home")
+    fs.create_dir(flora_home).expect("create flora home")
+    memory.ensure_home_files(flora_home).expect("ensure home files")
+    let profile_dir = memory.ensure_bot_profile(flora_home, "mora-coder", "implementer", false)
+        .expect("ensure bot profile")
+    let workspace = path.join(profile_dir, "workspace")
+    fs.create_dir(workspace).expect("create workspace")
+    fs.write(path.join(workspace, "hello.txt"), "hello from mora\n").expect("write hello.txt")
+
+    let cfg = config.FloraConfig.default()
+    cfg.harnesses["mora"] = config.HarnessEntry {
+        name: "mora",
+        command: tooling.mora,
+        args: ["acp"],
+        env: {
+            "MORA_HOME": mora_home,
+            "HOME": mora_home,
+            "USERPROFILE": mora_home,
+            "MOCK_KEY": "not-a-real-key",
+        },
+    }
+
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    let bus = events.EventBus.new(capacity: 256)
+    let gk = approvals.ApprovalGatekeeper.new(flora_home, fdb, bus)
+    let lctx = harness.LoopContext {
+        home: flora_home,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+    }
+    let bot = fdb.create_bot(
+        db.BotRecord {
+            name: "mora-coder",
+            display_name: "Mora Coder",
+            role: "implementer",
+            profile_dir: profile_dir,
+            engine: "acp",
+            provider_id: "mock",
+            model: "mock/plain",
+            acp_harness: some("mora"),
+            workspace_path: some(workspace),
+            approval_policy: policy,
+            mcp_servers_json: mcp_servers_json,
+            mcp_allowlist_json: mcp_allowlist_json,
+        },
+    )
+        .expect("create bot")
+    let thread = fdb.create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "mora over ACP" })
+        .expect("create thread")
+    return Rig {
+        tmp: tmp,
+        mock: mock,
+        fdb: fdb,
+        bus: bus,
+        gk: gk,
+        lctx: lctx,
+        bot: bot,
+        thread: thread,
+        workspace: workspace,
+    }
+}
+
+fn teardown(r: Rig) {
+    let _ = r.mock.child.kill()
+    let _ = r.fdb.close()
+    let _ = fs.remove_tree(r.tmp)
+}
+
+fn turn(r: Rig, text: str, model: str, cancel: harness.CancelFlag) -> harness.TurnOutcome {
+    return dispatch.run_bot_turn(r.lctx, r.bot, r.thread.id, text, some(model), cancel)
+        .expect("run_bot_turn")
+}
+
+fn session_id(r: Rig) -> str {
+    let t = r.fdb.get_thread(r.thread.id).expect("get thread").expect("thread exists")
+    return t.acp_session_id or ""
+}
+
+/// Resolves every approval of the thread as it arrives: `decisions[i]` for the i-th request,
+/// recording the tool name and arguments it saw. Ends after `decisions.len()` requests.
+fn approval_resolver(
+    r: Rig,
+    ch: Channel[events.DaemonEvent],
+    decisions: List[bool],
+    seen: List[str],
+) {
+    let mut handled = 0
+    while handled < decisions.len() {
+        match task.select([ch], timeout: 20.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "approval_required" {
+                    let payload = json.parse(ev.payload_json).expect("parse approval_required")
+                    let aid = json_util.get_str(payload, "approval_id").expect("approval_id")
+                    seen.push(
+                        "{json_util.get_str(payload, "tool_name") or ""}|{json_util.get_str(payload, "args_json") or ""}",
+                    )
+                    r.gk
+                        .resolve(
+                            aid,
+                            approved: decisions[handled],
+                            scope: "once",
+                            resolved_by: "alice",
+                        )
+                        .expect("resolve approval")
+                    handled += 1
+                }
+            }
+            _ => panic("timed out waiting for approval_required")
+        }
+    }
+}
+
+fn cancel_on_first_text(ch: Channel[events.DaemonEvent], cancel: harness.CancelFlag) {
+    while true {
+        match task.select([ch], timeout: 20.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "text_delta" {
+                    cancel.cancel()
+                    break
+                }
+            }
+            _ => panic("timed out waiting for the first text_delta before cancel")
+        }
+    }
+}
+
+/// Event types of `ch` seen so far.
+fn drain_types(ch: Channel[events.DaemonEvent]) -> List[events.DaemonEvent] {
+    let out: List[events.DaemonEvent] = []
+    while true {
+        match ch.try_recv() {
+            some(ev) => out.push(ev)
+            none     => break
+        }
+    }
+    return out
+}
+
+test "mora preset: `mora acp`, resolvable by name and overridable in [harnesses]" {
+    let p = acp_client.preset_mora()
+    assert_eq(p.name, "mora")
+    assert_eq(p.command, "mora")
+    assert_eq(p.args, ["acp"])
+    let by_name = acp_client.preset_by_name(" Mora ").expect("mora preset")
+    assert_eq(by_name.command, "mora")
+    assert_eq(by_name.args, ["acp"])
+    let cfg = config.FloraConfig.default()
+    let resolved = dispatch.resolve_acp_config(cfg, "mora").expect("resolve")
+    assert_eq(resolved.command, "mora")
+    assert_eq(resolved.args, ["acp"])
+}
+
+test "mora over ACP: text turn, session reuse across turns, client fs/read and fs/write" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let r = make_rig(tooling, "flora_mora_acp1_", "balanced")
+    defer teardown(r)
+    let (sub_id, ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(sub_id)
+
+    // 1. a plain text turn on the model Flora selects with session/set_config_option
+    let o1 = turn(r, "hello", "mock/plain", harness.CancelFlag.new())
+    assert_eq(o1.finish_reason, "end_turn")
+    assert_eq(o1.text, "plain answers (user messages: 1)")
+    let sid1 = session_id(r)
+    assert(!sid1.is_empty(), "the ACP session id is stored on the thread")
+
+    // 2. a second turn of the same thread: a new mora process resumes the stored session (the
+    //    model sees both user messages), under a model chosen for this turn only
+    let o2 = turn(r, "and again", "mock/plain2", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "end_turn")
+    assert_eq(o2.text, "plain2 answers (user messages: 2)")
+    assert_eq(session_id(r), sid1)
+
+    // 3. fs/read_text_file: mora's `read` tool asks Flora, which serves the workspace file
+    let o3 = turn(r, "read hello.txt", "mock/default", harness.CancelFlag.new())
+    assert_eq(o3.finish_reason, "end_turn")
+    assert(o3.text.contains("hello from mora"), o3.text)
+    assert(o3.steps >= 1)
+    assert_eq(session_id(r), sid1)
+
+    // 4. fs/write_text_file: mora asks permission for `write` (an edit: allowed by Flora's
+    //    balanced policy), then writes through Flora
+    let o4 = turn(r, "write a file", "mock/acpwrite", harness.CancelFlag.new())
+    assert_eq(o4.finish_reason, "end_turn")
+    assert(o4.text.contains("write finished"), o4.text)
+    assert_eq(fs.read(path.join(r.workspace, "acp_out.txt")).expect("acp_out.txt"), "from acp\n")
+
+    let evs = drain_types(ch)
+    let types_seen = evs.map(fn(e) => e.event_type)
+    assert(types_seen.contains("text_delta"))
+    assert(types_seen.contains("tool_call"))
+    assert(types_seen.contains("tool_result"))
+    assert(types_seen.contains("done"))
+    assert(!types_seen.contains("approval_required"), "reads and edits need no approval")
+}
+
+test "mora over ACP: a bash call goes through Flora's approval path (approve and deny)" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let r = make_rig(tooling, "flora_mora_acp2_", "balanced")
+    defer teardown(r)
+    let (res_sub, res_ch) = r.bus.subscribe()
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer {
+        r.bus.unsubscribe(res_sub)
+        r.bus.unsubscribe(obs_sub)
+    }
+
+    let seen: List[str] = []
+    let resolver = go approval_resolver(r, res_ch, [true, false], seen)
+
+    // approved: the command runs and its output reaches the model
+    let ok_turn = turn(r, "run it", "mock/bashrun", harness.CancelFlag.new())
+    assert_eq(ok_turn.finish_reason, "end_turn")
+    assert(ok_turn.text.contains("flora-bash-ok"), ok_turn.text)
+
+    // denied: Flora answers the permission request with a rejection; the command does not run,
+    // the model is told, and the turn still ends normally
+    let denied = turn(r, "run it again", "mock/bashrun", harness.CancelFlag.new())
+    assert_eq(denied.finish_reason, "end_turn")
+    assert(!denied.text.contains("flora-bash-ok"), denied.text)
+    assert(denied.text.contains("rejected"), denied.text)
+    resolver.join()
+
+    assert_eq(seen.len(), 2)
+    assert(seen[0].contains("echo flora-bash-ok"), seen[0])
+
+    let evs = drain_types(obs_ch)
+    let types_seen = evs.map(fn(e) => e.event_type)
+    assert(types_seen.contains("approval_required"))
+    assert(types_seen.contains("approval_resolved"))
+    let failed = evs.filter(
+        fn(e) => e.event_type == "tool_result" && e.payload_json.contains("\"is_error\":true"),
+    )
+    assert(!failed.is_empty(), "the rejected call is reported as failed")
+}
+
+test "mora over ACP: Flora's cancel flag sends session/cancel and the turn ends cancelled" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let r = make_rig(tooling, "flora_mora_acp3_", "balanced")
+    defer teardown(r)
+    let (sub_id, ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(sub_id)
+
+    let cancel = harness.CancelFlag.new()
+    let canceller = go cancel_on_first_text(ch, cancel)
+    // the mock model streams one word and then stalls for a minute
+    let o = turn(r, "take your time", "mock/hang", cancel)
+    canceller.join()
+    assert_eq(o.finish_reason, "cancelled")
+    assert_eq(o.text, "partial ")
+
+    // the thread is usable afterwards: the session is resumed and answers
+    let o2 = turn(r, "are you there", "mock/plain", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "end_turn")
+    assert(o2.text.contains("plain answers"), o2.text)
+}
+
+test "bot MCP servers reach mora in the ACP shape (stdio env as name/value pairs)" {
+    let servers = dispatch.parse_mcp_servers_list(
+        r#"[{"name":"fx","transport":"stdio","command":"py","args":["a"],"env":{"B":"2","A":"1"}},
+            {"name":"web","url":"http://h/mcp","headers":{"X-K":"v"}},
+            {"name":"off","command":"x","enabled":false},
+            {"name":"sse","transport":"sse","url":"http://h/sse"},
+            {"name":"bad","transport":"stdio"}]"#,
+    )
+    assert_eq(servers.len(), 2)
+    assert_eq(
+        json_util.stable_encode(servers[0]),
+        r#"{"args":["a"],"command":"py","env":[{"name":"A","value":"1"},{"name":"B","value":"2"}],"name":"fx"}"#,
+    )
+    assert_eq(
+        json_util.stable_encode(servers[1]),
+        r#"{"headers":[{"name":"X-K","value":"v"}],"name":"web","type":"http","url":"http://h/mcp"}"#,
+    )
+    assert_eq(dispatch.parse_mcp_servers_list("").len(), 0)
+    assert_eq(dispatch.parse_mcp_servers_list("not json").len(), 0)
+}
+
+test "mora over ACP: the bot's MCP server is connected by mora and its tool works" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let fixture = mcp_fixture(tooling)
+    if !fs.is_file(fixture) {
+        print("SKIPPED: the MCP fixture does not exist: {fixture}")
+        return
+    }
+    let entry = json_util.obj()
+    entry.set_str("name", "fx")
+    entry.set_str("transport", "stdio")
+    entry.set_str("command", "python3")
+    entry.set_list(
+        "args",
+        [
+            json.Value.str("-I"),
+            json.Value.str("-X"),
+            json.Value.str("utf8"),
+            json.Value.str(fixture),
+            json.Value.str("stdio"),
+        ],
+    )
+    let env = json_util.obj()
+    env.set_str("FX_NOTE", "from flora")
+    entry.set_val("env", env.build())
+    let servers_json = json_util.stable_encode(json.Value.list([entry.build()]))
+
+    let r = make_rig(tooling, "flora_mora_acp4_", "balanced", servers_json)
+    defer teardown(r)
+    let o = turn(r, "use the tool", "mock/mcp", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "end_turn")
+    assert_eq(o.text, "mcp said: echo: via mcp")
+}
+
+test "ACP tool identity: explicit _meta names win, kinds map to Flora's native tool names" {
+    let id = fn(raw: str) => acp_client.acp_tool_identity(json.parse(raw).expect("json"))
+    // explicit names (either key) are aliased to the native name; unknown names are kept
+    assert_eq(
+        id(r#"{"title":"Run: echo hi","kind":"execute","_meta":{"toolName":"bash"}}"#),
+        "run_shell",
+    )
+    assert_eq(
+        id(r#"{"title":"Write a.txt","kind":"edit","_meta":{"mora/tool":"write"}}"#),
+        "write_file",
+    )
+    assert_eq(
+        id(r#"{"title":"Edit a.txt","kind":"edit","_meta":{"mora/tool":"edit"}}"#),
+        "edit_file",
+    )
+    assert_eq(
+        id(r#"{"title":"x","kind":"other","_meta":{"toolName":"mcp__fx__lookup"}}"#),
+        "mcp__fx__lookup",
+    )
+    // no name: the kind decides, the title never does
+    assert_eq(id(r#"{"title":"Run: echo hi","kind":"execute"}"#), "run_shell")
+    assert_eq(id(r#"{"title":"Whatever","kind":"edit"}"#), "edit_file")
+    assert_eq(id(r#"{"title":"Whatever","kind":"read"}"#), "read_file")
+    assert_eq(id(r#"{"title":"Whatever","kind":"search"}"#), "grep")
+    assert_eq(id(r#"{"title":"Whatever","kind":"fetch"}"#), "web_fetch")
+    assert_eq(id(r#"{"title":"Whatever","kind":"delete"}"#), "acp_delete")
+    assert_eq(id(r#"{"title":"Whatever"}"#), "acp_other")
+}
+
+fn grant_for(r: Rig, tool: str) {
+    let _ = r.fdb
+        .create_approval_grant(
+            db.ApprovalGrantRow { scope_type: "bot", scope_id: r.bot.id, tool_name: tool },
+        )
+        .expect("create grant")
+}
+
+test "mora over ACP: a bot grant for the mapped tool auto-approves its bash request" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    // strict: without a grant every bash call asks
+    let r = make_rig(tooling, "flora_mora_acp_grant_", "strict")
+    defer teardown(r)
+    grant_for(r, "run_shell")
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(obs_sub)
+
+    let o = turn(r, "run it", "mock/bashrun", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "end_turn")
+    assert(o.text.contains("flora-bash-ok"), o.text)
+    let types_seen = drain_types(obs_ch).map(fn(e) => e.event_type)
+    assert(!types_seen.contains("approval_required"), "the grant must auto-approve")
+}
+
+test "mora over ACP: a grant for another tool does not approve bash; it still asks" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let r = make_rig(tooling, "flora_mora_acp_nogrant_", "strict")
+    defer teardown(r)
+    grant_for(r, "write_file")
+    let (res_sub, res_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(res_sub)
+    let seen: List[str] = []
+    let resolver = go approval_resolver(r, res_ch, [true], seen)
+
+    let o = turn(r, "run it", "mock/bashrun", harness.CancelFlag.new())
+    resolver.join()
+    assert_eq(o.finish_reason, "end_turn")
+    assert_eq(seen.len(), 1)
+    // the approval is filed under the stable identity, the title stays in the summary/args
+    assert(seen[0].starts_with("run_shell|"), seen[0])
+    assert(seen[0].contains("echo flora-bash-ok"), seen[0])
+}
+
+fn server_names(servers: List[json.Value]) -> List[str] {
+    return servers.map(fn(s) => json_util.get_str(s, "name") or "")
+}
+
+test "ACP mcpServers honour the bot mcp_allowlist at server level" {
+    let servers = r#"[{"name":"alpha","command":"a"},{"name":"beta","command":"b"},
+        {"name":"off","command":"c","enabled":false},
+        {"name":"gamma","url":"http://h/mcp"}]"#
+    // empty allowlist: everything enabled is offered
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, "[]")),
+        ["alpha", "beta", "gamma"],
+    )
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers)), ["alpha", "beta", "gamma"])
+    // a bare server name, `server/*` and `mcp__server__*` select that server
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers, r#"["alpha"]"#)), ["alpha"])
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["beta/*","gamma"]"#)),
+        ["beta", "gamma"],
+    )
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["mcp__gamma__*"]"#)),
+        ["gamma"],
+    )
+    // a tool-scoped entry keeps only its own server
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["mcp__beta__lookup"]"#)),
+        ["beta"],
+    )
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["alpha/lookup"]"#)),
+        ["alpha"],
+    )
+    // `*` allows all; a disabled server stays out even when listed
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["*"]"#)),
+        ["alpha", "beta", "gamma"],
+    )
+    assert_eq(server_names(dispatch.parse_mcp_servers_list(servers, r#"["off"]"#)).len(), 0)
+    // a bare entry that is no server's name may be a raw tool name: servers stay (per-tool
+    // filtering is not possible here)
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, r#"["lookup_ticket"]"#)),
+        ["alpha", "beta", "gamma"],
+    )
+    // a server's own allowlist decides its tools, so the server is kept despite the bot list
+    let own_list = r#"[{"name":"alpha","command":"a","allowlist":["only_this"]},{"name":"beta","command":"b"}]"#
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(own_list, r#"["beta"]"#)),
+        ["alpha", "beta"],
+    )
+    // garbage allowlists do not hide servers
+    assert_eq(
+        server_names(dispatch.parse_mcp_servers_list(servers, "not json")),
+        ["alpha", "beta", "gamma"],
+    )
+}
+
+test "mora over ACP: a server outside the bot's mcp_allowlist is not given to mora" {
+    let tooling = match find_tooling() {
+        ok(t) => t
+        err(e) => {
+            print("SKIPPED: {e.message()}")
+            return
+        }
+    }
+    let fixture = mcp_fixture(tooling)
+    if !fs.is_file(fixture) {
+        print("SKIPPED: the MCP fixture does not exist: {fixture}")
+        return
+    }
+    let entry = json_util.obj()
+    entry.set_str("name", "fx")
+    entry.set_str("transport", "stdio")
+    entry.set_str("command", "python3")
+    entry.set_list(
+        "args",
+        [
+            json.Value.str("-I"),
+            json.Value.str("-X"),
+            json.Value.str("utf8"),
+            json.Value.str(fixture),
+            json.Value.str("stdio"),
+        ],
+    )
+    let servers_json = json_util.stable_encode(json.Value.list([entry.build()]))
+    let r = make_rig(tooling, "flora_mora_acp_allow_", "balanced", servers_json, r#"["other/*"]"#)
+    defer teardown(r)
+    let o = turn(r, "use the tool", "mock/mcp", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "end_turn")
+    // the allowed run answers "mcp said: echo: via mcp"; without the server mora has no such tool
+    assert(!o.text.contains("echo: via mcp"), o.text)
+}

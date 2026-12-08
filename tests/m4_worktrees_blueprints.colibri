@@ -36,6 +36,7 @@ fn run_git(repo_dir: str, args: List[str]) -> process.Output {
                 env: {"GIT_TERMINAL_PROMPT": "0"},
                 input: none,
                 group: false,
+                piped: false,
             },
         )
         .expect("run git")

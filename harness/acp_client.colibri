@@ -1,6 +1,6 @@
 /// Agent Client Protocol (ACP v1/v2) JSON-RPC 2.0 client bridge over `flora_native.PipeChild`.
 ///
-/// Supports spawning external ACP harnesses (OpenCode, Claude Code, Command Code, Codex),
+/// Supports spawning external ACP harnesses (OpenCode, Claude Code, Command Code, Codex, mora),
 /// session lifecycle (`initialize`, `session/resume`/`session/load`/`session/new`,
 /// `session/set_config_option`), streaming `session/update` notifications onto `EventBus`,
 /// bridging `session/request_permission` and `fs/*` callbacks through `ApprovalGatekeeper`,
@@ -46,13 +46,22 @@ pub fn preset_codex() -> AcpHarnessConfig {
     return AcpHarnessConfig { name: "codex", command: "codex-acp", args: [] }
 }
 
-/// Looks up a built-in ACP preset by harness name (`opencode`, `claude`, `commandcode`, `codex`).
+/// Built-in ACP preset for mora (`mora acp`). Providers, API keys and the default model come from
+/// mora's own `$MORA_HOME/config.json` and environment; Flora selects the model per session with
+/// `session/set_config_option`.
+pub fn preset_mora() -> AcpHarnessConfig {
+    return AcpHarnessConfig { name: "mora", command: "mora", args: ["acp"] }
+}
+
+/// Looks up a built-in ACP preset by harness name (`opencode`, `claude`, `commandcode`, `codex`,
+/// `mora`).
 pub fn preset_by_name(name: str) -> AcpHarnessConfig? {
     return match name.trim().to_lower() {
         "opencode"                             => some(preset_opencode())
         "claude" | "claude-code"               => some(preset_claude())
         "commandcode" | "command-code" | "cmd" => some(preset_commandcode())
         "codex"                                => some(preset_codex())
+        "mora"                                 => some(preset_mora())
         _                                      => none
     }
 }
@@ -308,6 +317,60 @@ fn map_acp_kind_to_risk(kind: str) -> str {
         "edit" | "delete" | "move" | "write" => "write"
         "execute"                            => "shell"
         _                                    => "external"
+    }
+}
+
+/// Native Flora tool name for an agent-supplied tool name (mora and most coding agents call
+/// them `bash` / `write` / `edit` / `read`); any other name (e.g. `mcp__srv__tool`) is kept.
+fn canonical_tool_name(raw: str) -> str {
+    return match raw.trim() {
+        "bash" | "shell" | "run_shell"         => "run_shell"
+        "write" | "write_file"                 => "write_file"
+        "edit" | "hashline_edit" | "edit_file" => "edit_file"
+        "read" | "read_file"                   => "read_file"
+        other                                  => other
+    }
+}
+
+/// The tool name an ACP agent states itself: `_meta.toolName` or `_meta["mora/tool"]` of the
+/// toolCall (`_meta` is ACP's extension point), else the non-standard `name` field.
+pub fn explicit_acp_tool_name(tool_call: json.Value) -> str? {
+    if let some(meta) = tool_call.get("_meta") {
+        for key in ["toolName", "mora/tool"] {
+            if let some(n) = json_util.get_str(meta, key) {
+                if !n.trim().is_empty() {
+                    return some(n.trim())
+                }
+            }
+        }
+    }
+    if let some(n) = json_util.get_str(tool_call, "name") {
+        if !n.trim().is_empty() {
+            return some(n.trim())
+        }
+    }
+    return none
+}
+
+/// Stable identity of an ACP tool call for grants, policy and audit, in Flora's native tool
+/// naming (`run_shell`, `write_file`, `edit_file`, ...). An explicit agent-supplied name wins
+/// (aliased to the native name); otherwise the `kind` is mapped. The human `title` is never
+/// part of the identity.
+pub fn acp_tool_identity(tool_call: json.Value) -> str {
+    if let some(n) = explicit_acp_tool_name(tool_call) {
+        return canonical_tool_name(n)
+    }
+    let kind = (json_util.get_str(tool_call, "kind") or "other").trim().to_lower()
+    return match kind {
+        "execute" => "run_shell"
+        "edit"    => "edit_file"
+        "read"    => "read_file"
+        "search"  => "grep"
+        "fetch"   => "web_fetch"
+        "think"   => "think"
+        "delete"  => "acp_delete"
+        "move"    => "acp_move"
+        _         => "acp_other"
     }
 }
 
@@ -809,14 +872,14 @@ impl AcpSession {
             or json_util.get_str(tool_call, "name")
             or "acp_tool"
         let kind = json_util.get_str(tool_call, "kind") or "other"
-        let tool_name = json_util.get_str(tool_call, "name") or title
+        let tool_name = acp_tool_identity(tool_call)
         let risk_level = map_acp_kind_to_risk(kind)
 
         let target_path = extract_target_path(params, tool_call)
         let command = extract_command(params, tool_call, kind, title)
         let options = json_util.get_list(params, "options") or []
 
-        let dec = gatekeeper.evaluate_static(
+        let mut dec = gatekeeper.evaluate_static(
             bot_policy,
             rules,
             bot_id,
@@ -827,6 +890,27 @@ impl AcpSession {
             command,
             self.tainted,
         )?
+        // A grant made for the agent's own spelling of the tool (`bash`) also counts.
+        if dec.tier != types.ActionTier.Allow && dec.tier != types.ActionTier.Never {
+            if let some(raw_name) = explicit_acp_tool_name(tool_call) {
+                if raw_name != tool_name {
+                    let alt = gatekeeper.evaluate_static(
+                        bot_policy,
+                        rules,
+                        bot_id,
+                        thread_id,
+                        raw_name,
+                        risk_level,
+                        target_path,
+                        command,
+                        self.tainted,
+                    )?
+                    if alt.tier == types.ActionTier.Allow {
+                        dec = alt
+                    }
+                }
+            }
+        }
 
         let args_b = json_util.obj()
         args_b.set_str("title", title)
@@ -876,11 +960,13 @@ impl AcpSession {
                 )?
                 if !approved {
                     let _ = gatekeeper.db.update_thread_status(thread_id, "running", none)
-                    return send_json_rpc_result(
-                        self.child,
-                        id_val,
-                        build_cancelled_permission_result(),
-                    )
+                    // A user's "no" is a rejection of this call (`selected` + a reject option):
+                    // the ACP `cancelled` outcome means the prompt turn itself was cancelled.
+                    let denied_val = match find_reject_option_id(options) {
+                        some(rid) => build_selected_permission_result(rid)
+                        none      => build_cancelled_permission_result()
+                    }
+                    return send_json_rpc_result(self.child, id_val, denied_val)
                 }
                 let resp_val = match find_allow_option_id(options) {
                     some(aid) => build_selected_permission_result(aid)

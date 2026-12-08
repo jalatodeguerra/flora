@@ -12,7 +12,95 @@ import harness.harness
 import harness.native_loop
 import storage.db
 
-fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
+/// `[{name, value}, ...]` from a JSON map of strings (the ACP shape of `env` and `headers`).
+/// A value that already is a list is kept as it is.
+fn name_value_pairs(val: json.Value?) -> List[json.Value] {
+    let out: List[json.Value] = []
+    let v = match val {
+        some(x) => x
+        none    => return out
+    }
+    if let some(xs) = v.as_list() {
+        return xs
+    }
+    if let some(m) = v.as_map() {
+        for key in m.keys().sorted() {
+            if let some(text) = (m.get(key) or json.Value.null()).as_str() {
+                let p = json_util.obj()
+                p.set_str("name", key)
+                p.set_str("value", text)
+                out.push(p.build())
+            }
+        }
+    }
+    return out
+}
+
+fn trimmed_strs(items: List[json.Value]) -> List[str] {
+    let out: List[str] = []
+    for it in items {
+        let t = (it.as_str() or "").trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+fn str_list_of_json(raw: str) -> List[str] {
+    let t = raw.trim()
+    if t.is_empty() {
+        return []
+    }
+    return match json.parse(t) {
+        ok(v)  => trimmed_strs(v.as_list() or [])
+        err(_) => []
+    }
+}
+
+/// Whether the bot may use MCP server `name` at all, by the rules of the native loop: a
+/// server's own non-empty `allowlist` decides its tools (the server stays); otherwise the bot's
+/// `mcp_allowlist` applies, where an empty list allows everything and a bare entry equal to a
+/// server name means `server/*`. The server is kept if any entry can match one of its tools: `*`,
+/// the server name, `name/...` or `mcp__name__...`; a bare entry that is another configured
+/// server's name, or is scoped to another server (`other/x`, `mcp__other__x`), does not.
+/// Any other bare entry may be a raw tool name of this server, so the server is kept.
+pub fn mcp_server_allowed(
+    name: str,
+    server_list: List[str],
+    bot_allowlist: List[str],
+    all_server_names: List[str],
+) -> bool {
+    if !server_list.is_empty() || bot_allowlist.is_empty() {
+        return true
+    }
+    for entry in bot_allowlist {
+        if entry == "*" || entry == name {
+            return true
+        }
+        if entry.starts_with("{name}/") || entry.starts_with("mcp__{name}__") {
+            return true
+        }
+        if entry.starts_with("mcp__") || entry.contains("/") {
+            continue
+        }
+        if !all_server_names.contains(entry) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Turns the bot's `mcp_servers_json` (Flora's own shape: `transport`, `env` / `headers` as
+/// maps, `enabled`, `allowlist`) into the `mcpServers` of ACP `session/new`: stdio entries
+/// `{name, command, args, env: [{name, value}]}`, HTTP entries `{type: "http", name, url,
+/// headers: [{name, value}]}`. Disabled and incomplete entries are left out, and so are servers
+/// the bot may not use (see `mcp_server_allowed`). `bot_allowlist_raw` is the bot's
+/// `mcp_allowlist_json`.
+///
+/// Only whole servers can be filtered here: a per-tool allowlist (a server's own `allowlist`, or
+/// `server/tool` entries) cannot be enforced by handing config to an external agent.
+pub fn parse_mcp_servers_list(raw: str, bot_allowlist_raw: str = "[]") -> List[json.Value] {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         return []
@@ -21,7 +109,61 @@ fn parse_mcp_servers_list(raw: str) -> List[json.Value] {
         ok(v)  => v
         err(_) => return []
     }
-    return parsed.as_list() or []
+    let bot_allowlist = str_list_of_json(bot_allowlist_raw)
+    let all_names: List[str] = []
+    for item in parsed.as_list() or [] {
+        all_names.push((json_util.get_str(item, "name") or "").trim())
+    }
+    let out: List[json.Value] = []
+    for item in parsed.as_list() or [] {
+        if json_util.get_bool(item, "enabled") == some(false) {
+            continue
+        }
+        let name = (json_util.get_str(item, "name") or "").trim()
+        if name.is_empty() {
+            continue
+        }
+        let server_own = trimmed_strs(json_util.get_list(item, "allowlist") or [])
+        if !mcp_server_allowed(name, server_own, bot_allowlist, all_names) {
+            continue
+        }
+        let explicit = (
+            json_util.get_str(item, "transport") or json_util.get_str(item, "type") or ""
+        )
+            .trim()
+            .to_lower()
+        let kind = if !explicit.is_empty() {
+            explicit
+        } else if item.get("url").is_some() {
+            "http"
+        } else {
+            "stdio"
+        }
+        let o = json_util.obj()
+        o.set_str("name", name)
+        if kind == "stdio" {
+            let cmd = (json_util.get_str(item, "command") or "").trim()
+            if cmd.is_empty() {
+                continue
+            }
+            o.set_str("command", cmd)
+            o.set_list("args", json_util.get_list(item, "args") or [])
+            o.set_list("env", name_value_pairs(item.get("env")))
+        } else if kind == "http" || kind == "streamable_http" {
+            let url = (json_util.get_str(item, "url") or "").trim()
+            if url.is_empty() {
+                continue
+            }
+            o.set_str("type", "http")
+            o.set_str("url", url)
+            o.set_list("headers", name_value_pairs(item.get("headers")))
+        } else {
+            // SSE and anything else: not offered to the harness
+            continue
+        }
+        out.push(o.build())
+    }
+    return out
 }
 
 fn emit_done_event(
@@ -194,7 +336,7 @@ pub fn run_bot_turn(
     defer sess.close()
 
     // 4. Ensure ACP session and persist acp_session_id on the thread.
-    let mcp_servers = parse_mcp_servers_list(bot.mcp_servers_json)
+    let mcp_servers = parse_mcp_servers_list(bot.mcp_servers_json, bot.mcp_allowlist_json)
     let acp_sid = match sess.ensure_session(initial_thread.acp_session_id, mcp_servers, model_opt) {
         ok(sid) => sid
         err(e) => {
