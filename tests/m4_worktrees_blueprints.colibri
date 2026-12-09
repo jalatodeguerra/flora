@@ -37,6 +37,7 @@ fn run_git(repo_dir: str, args: List[str]) -> process.Output {
                 input: none,
                 group: false,
                 piped: false,
+                terminal: false,
             },
         )
         .expect("run git")

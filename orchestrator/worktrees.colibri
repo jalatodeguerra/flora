@@ -50,6 +50,7 @@ fn run_git(args: List[str]) -> Result[process.Output] {
             input: none,
             group: false,
             piped: false,
+            terminal: false,
         },
     )
 }
