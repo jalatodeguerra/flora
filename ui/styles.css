@@ -109,9 +109,14 @@ svg.ic { flex: none; }
 .nav-room.drop-over, .members-drop.drop-over { background: var(--raised); color: var(--text); outline: 1px dashed var(--muted); outline-offset: -1px; }
 .members-drop { border-radius: 8px; }
 .members-drop.drop-over { outline-offset: 4px; }
-body.dragging-bot .nav-room, body.dragging-bot .members-drop { outline: 1px dashed var(--line); outline-offset: -1px; }
-body.dragging-bot .nav-room.drop-over, body.dragging-bot .members-drop.drop-over { outline-color: var(--muted); }
+body.dragging-bot .nav-room, body.dragging-bot .members-drop, body.dragging-bot .nav-bot:not(.drag-src) { outline: 1px dashed var(--line); outline-offset: -1px; }
+body.dragging-bot .nav-room.drop-over, body.dragging-bot .members-drop.drop-over, body.dragging-bot .nav-bot.drop-over { outline-color: var(--muted); }
 body.dragging-bot .members-drop { outline-offset: 4px; }
+.nav-bot.drop-over { background: var(--raised); color: var(--text); }
+.nav-bot.drag-src { opacity: .5; }
+.nav-new-bots { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 4px; font-size: 12px; }
+.nav-new-chip { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.nav-new-chip .avatar { width: 16px; height: 16px; border-radius: 8px; font-size: 9.5px; background: var(--line); }
 .nav-bottom { margin-top: auto; }
 .nav-icons { display: flex; align-items: center; gap: 2px; padding: 0 2px; }
 .nav-icon { width: 36px; height: 36px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }

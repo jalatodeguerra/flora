@@ -836,8 +836,8 @@ function closeAsideSheet(restore = true) {
 // Inline "new room" row in the nav. navNew = null | { where: "top" | "group", group: id | null, text, busy }.
 let navNew = null;
 
-function openNavNewRoom(groupId, where = "group") {
-  navNew = { where, group: groupId || null, text: navNew ? navNew.text : "", busy: false };
+function openNavNewRoom(groupId, where = "group", bots = null, text = null) {
+  navNew = { where, group: groupId || null, text: text != null ? text : navNew ? navNew.text : "", busy: false, bots: bots || null };
   renderNavRooms();
   const inp = document.querySelector(".nav-new-room input");
   if (inp) inp.focus();
@@ -857,9 +857,17 @@ async function createNavRoom() {
   try {
     const res = await apiRequest("/v1/rooms", { method: "POST", body: { name, group_id: groupId } });
     const room = res.room || {};
+    const bots = navNew.bots || [];
     navNew = null;
+    const failed = [];
+    for (const id of bots) {
+      try { await apiRequest(`/v1/rooms/${encodeURIComponent(room.id)}/members`, { method: "POST", body: { bot: id } }); }
+      catch (err) { const b = getBotById(id); failed.push(`@${b ? b.name : id}: ${err.message}`); }
+    }
     await refreshGroupsAndRooms();
-    showToast(`Created room #${room.name || name}`);
+    const who = bots.map((id) => { const b = getBotById(id); return `@${b ? b.name : id}`; }).join(" and ");
+    if (failed.length) showToast(`Created #${room.name || name}; could not add ${failed.join("; ")}`, "warn");
+    else showToast(bots.length ? `Created #${room.name || name} with ${who}` : `Created room #${room.name || name}`);
     if (room.id) window.location.hash = `#/room/${encodeURIComponent(room.id)}`;
     if (state.route.name === "rooms") await renderRoute(true);
   } catch (err) {
@@ -891,8 +899,10 @@ function buildNavNewRow() {
     closeNavNewRoom();
     openNewRoomDialog("blank");
   });
+  const pair = (navNew.bots || []).map((id) => getBotById(id)).filter(Boolean);
   return el("div", { className: "nav-new-room" }, [
     input,
+    pair.length ? el("div", { className: "nav-new-bots" }, [el("span", { className: "faint", text: "with" }), ...pair.map((b) => el("span", { className: "nav-new-chip" }, [el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(b.name) }), el("span", { text: `@${b.name}` })]))]) : null,
     el("div", { className: "nav-new-foot" }, [el("span", { className: "nav-new-target", text: g ? `in ${g.name}` : "ungrouped" }), more]),
   ]);
 }
@@ -905,7 +915,7 @@ function renderNavBots() {
   if (!host) return;
   clearEl(host);
   for (const b of state.bots) {
-    const row = el("a", { className: "sel nav-bot", title: "Drag into a room to add", attrs: { href: `#/bots/${encodeURIComponent(b.id)}`, draggable: "true", "data-bot-id": b.id } }, [
+    const row = el("a", { className: "sel nav-bot", title: "Drag into a room to add, or onto another bot to start a room with both", attrs: { href: `#/bots/${encodeURIComponent(b.id)}`, draggable: "true", "data-bot-id": b.id } }, [
       el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(b.name) }),
       el("span", { className: "nav-bot-name", text: `@${b.name}` }),
       b.role ? el("span", { className: "meta", text: b.role }) : null,
@@ -915,7 +925,10 @@ function renderNavBots() {
       e.dataTransfer.setData(BOT_DND, b.id);
       e.dataTransfer.setData("text/plain", `@${b.name}`);
       document.body.classList.add("dragging-bot");
+      row.classList.add("drag-src");
     });
+    row.addEventListener("dragend", () => row.classList.remove("drag-src"));
+    wireBotOnBotDrop(row, b);
     host.appendChild(row);
   }
   if (!state.bots.length) host.appendChild(el("div", { className: "nav-empty", text: "No bots yet" }));
@@ -949,6 +962,34 @@ function wireBotDrop(node, getRoomId) {
     clearBotDropHighlights();
     const botId = e.dataTransfer.getData(BOT_DND);
     if (botId) swallow(addBotToRoom(botId, getRoomId()));
+  });
+}
+
+// Drop a bot onto another bot: open the inline new-room row prefilled with both bots.
+// Enter creates the room (POST /v1/rooms) and adds both with their own roles (POST /v1/rooms/:id/members).
+function wireBotOnBotDrop(row, target) {
+  const isBot = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes(BOT_DND);
+  row.addEventListener("dragover", (e) => {
+    if (!isBot(e) || row.classList.contains("drag-src")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    row.classList.add("drop-over");
+  });
+  row.addEventListener("dragleave", (e) => {
+    if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+    row.classList.remove("drop-over");
+  });
+  row.addEventListener("drop", (e) => {
+    if (!isBot(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearBotDropHighlights();
+    const srcId = e.dataTransfer.getData(BOT_DND);
+    const src = getBotById(srcId);
+    if (!src || src.id === target.id) return;
+    openNavNewRoom(state.selectedGroupId || null, "top", [target.id, src.id], `${target.name}-${src.name}`);
+    const inp = document.querySelector(".nav-new-room input");
+    if (inp) inp.select();
   });
 }
 
