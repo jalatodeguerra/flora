@@ -50,6 +50,7 @@ test "M1 migrations create full v1 schema and are idempotent" {
         "room_members",
         "rooms",
         "review_decisions",
+        "review_groups",
         "review_outcomes",
         "routines",
         "schema_migrations",

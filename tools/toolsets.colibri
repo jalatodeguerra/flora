@@ -234,7 +234,7 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
         tool.ToolSpec {
             def: provider.ToolDef {
                 name: "task_update",
-                description: "Update a shared DAG task status, assignee, reviewer, or git metadata; completing a task auto-unlocks and wakes dependent tasks.",
+                description: "Update a shared DAG task status, assignee or reviewer (git metadata is managed by Flora); completing a task auto-unlocks and wakes dependent tasks.",
                 input_schema: tool.object_schema(
                     {
                         "task_id": tool.str_prop("Task ID to update"),
@@ -247,8 +247,6 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
                         "reviewer_bot_id": tool.str_prop(
                             "Optional reviewer bot ID or name",
                         ),
-                        "git_branch": tool.str_prop("Optional git branch name"),
-                        "worktree_path": tool.str_prop("Optional git worktree path"),
                     },
                     ["task_id"],
                 ),
@@ -341,7 +339,7 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
                 input_schema: tool.object_schema(
                     {
                         "action": tool.str_prop(
-                            "Action: create, list, get, assign, add_dependency, set_status, set_git",
+                            "Action: create, list, get, assign, add_dependency, set_status",
                         ),
                         "task_id": tool.str_prop("Task ID"),
                         "group_id": tool.str_prop("Room group ID or name"),
@@ -355,10 +353,6 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
                         ),
                         "depends_on_id": tool.str_prop(
                             "Prerequisite task ID (for add_dependency)",
-                        ),
-                        "git_branch": tool.str_prop("Git branch name (for set_git)"),
-                        "worktree_path": tool.str_prop(
-                            "Git worktree path (for set_git)",
                         ),
                     },
                     ["action"],

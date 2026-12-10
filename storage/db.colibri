@@ -158,6 +158,8 @@ pub struct ReviewDecisionRow {
     pub task_id: str
     pub group_id: str
     pub diff_hash: str = ""
+    /// Tip of the task branch the decision covers (with `diff_hash`, the exact content).
+    pub commit_sha: str = ""
     pub tier: str = "high"
     pub needs_human: bool = true
     pub reasons_json: str = "[]"
@@ -183,6 +185,7 @@ pub struct ReviewOutcomeRow {
     pub id: int = 0
     pub decision_id: str
     pub task_id: str
+    pub group_id: str = ""
     pub outcome: str
     pub note: str = ""
     pub recorded_by: str = "user"
@@ -540,6 +543,7 @@ fn row_to_review_decision(row: sqlite.Row) -> Result[ReviewDecisionRow] {
             task_id: row.get_str("task_id")?,
             group_id: row.get_str("group_id")?,
             diff_hash: row.get_str("diff_hash")?,
+            commit_sha: row.get_str("commit_sha")?,
             tier: row.get_str("tier")?,
             needs_human: row.get_int("needs_human")? != 0,
             reasons_json: row.get_str("reasons_json")?,
@@ -568,6 +572,7 @@ fn row_to_review_outcome(row: sqlite.Row) -> Result[ReviewOutcomeRow] {
             id: row.get_int("id")?,
             decision_id: row.get_str("decision_id")?,
             task_id: row.get_str("task_id")?,
+            group_id: row.get_str("group_id")?,
             outcome: row.get_str("outcome")?,
             note: row.get_str("note")?,
             recorded_by: row.get_str("recorded_by")?,
@@ -679,6 +684,11 @@ impl FloraDb {
 
     /// Inserts a new bot record and returns the persisted record.
     pub fn create_bot(self, bot: BotRecord) -> Result[BotRecord] {
+        let lname = bot.name.trim().to_lower()
+        if lname == "user" || lname == "system" || lname == "auto" || lname == "review-policy"
+            || lname == "human" {
+            return err("'{bot.name}' is a reserved name and cannot be a bot name")
+        }
         let now = now_iso()
         let id = if bot.id.is_empty() { gen_id("bot") } else { bot.id }
         let created_at = if bot.created_at.is_empty() { now } else { bot.created_at }
@@ -1331,7 +1341,7 @@ impl FloraDb {
             """
                 UPDATE approvals
                 SET status = ?, decision_scope = ?, resolved_by = ?, resolved_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
             [
                 .Str(status),
@@ -1567,6 +1577,7 @@ impl FloraDb {
             task_id: d.task_id,
             group_id: d.group_id,
             diff_hash: d.diff_hash,
+            commit_sha: d.commit_sha,
             tier: d.tier,
             needs_human: d.needs_human,
             reasons_json: d.reasons_json,
@@ -1589,17 +1600,18 @@ impl FloraDb {
         self.db.execute(
             """
                 INSERT INTO review_decisions (
-                    id, task_id, group_id, diff_hash, tier, needs_human, reasons_json,
+                    id, task_id, group_id, diff_hash, commit_sha, tier, needs_human, reasons_json,
                     categories_json, source, classifier_model, files_json, lines_changed,
                     policy_sources_json, auto_land, route, status, reviewer_approved_by,
                     approval_id, approved_by, landed_by, created_at, resolved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             [
                 .Str(stored.id),
                 .Str(stored.task_id),
                 .Str(stored.group_id),
                 .Str(stored.diff_hash),
+                .Str(stored.commit_sha),
                 .Str(stored.tier),
                 .Int(if stored.needs_human { 1 } else { 0 }),
                 .Str(stored.reasons_json),
@@ -1685,31 +1697,42 @@ impl FloraDb {
         return ok(out)
     }
 
-    /// Sets the status of a decision (stamping `resolved_at` for terminal statuses) together with
-    /// who approved it and how it landed.
-    pub fn update_review_decision_status(
+    /// Moves a decision to `status` only if it is currently in one of `from` (compare-and-set), and
+    /// stamps `resolved_at` for terminal statuses together with who approved it and how it landed.
+    /// `false` when the decision was in another status (somebody else got there first).
+    pub fn transition_review_decision(
         self,
         id: str,
+        from: List[str],
         status: str,
         approved_by: str?,
         landed_by: str?,
     ) -> Result[bool] {
+        if from.is_empty() {
+            return ok(false)
+        }
         let terminal = status == "approved" || status == "denied" || status == "superseded"
         let resolved: str? = if terminal { some(now_iso()) } else { none }
+        let marks: List[str] = []
+        let params: List[sqlite.Value] = [
+            .Str(status),
+            opt_str_val(approved_by),
+            opt_str_val(landed_by),
+            opt_str_val(resolved),
+            .Str(id),
+        ]
+        for f in from {
+            marks.push("?")
+            params.push(.Str(f))
+        }
         let changed = self.db.execute(
             """
                 UPDATE review_decisions
                 SET status = ?, approved_by = COALESCE(?, approved_by),
                     landed_by = COALESCE(?, landed_by), resolved_at = COALESCE(?, resolved_at)
-                WHERE id = ?
+                WHERE id = ? AND status IN ({marks.join(", ")})
                 """,
-            [
-                .Str(status),
-                opt_str_val(approved_by),
-                opt_str_val(landed_by),
-                opt_str_val(resolved),
-                .Str(id),
-            ],
+            params,
         )?
         return ok(changed > 0)
     }
@@ -1732,21 +1755,28 @@ impl FloraDb {
         status: str,
     ) -> Result[bool] {
         let changed = self.db.execute(
-            "UPDATE review_decisions SET approval_id = ?, route = ?, status = ? WHERE id = ?",
+            "UPDATE review_decisions SET approval_id = ?, route = ?, status = ? WHERE id = ? AND status IN ('pending_reviewer', 'pending_human')",
             [.Str(approval_id), .Str(route), .Str(status), .Str(id)],
         )?
         return ok(changed > 0)
     }
 
-    /// Marks every still-open decision of a task as superseded (except `keep_id`) and returns
-    /// them as they were, so the caller can close their approval requests.
-    pub fn supersede_open_review_decisions(
+    /// Marks every decision of a task that could still let it land (open ones and, with
+    /// `include_approved`, approved ones) as superseded, except `keep_id`, and returns them as they
+    /// were so the caller can close their approval requests.
+    pub fn supersede_review_decisions(
         self,
         task_id: str,
         keep_id: str?,
+        include_approved: bool,
     ) -> Result[List[ReviewDecisionRow]] {
+        let statuses = if include_approved {
+            "'pending_reviewer', 'pending_human', 'approved'"
+        } else {
+            "'pending_reviewer', 'pending_human'"
+        }
         let rows = self.db.query(
-            "SELECT * FROM review_decisions WHERE task_id = ? AND status IN ('pending_reviewer', 'pending_human')",
+            "SELECT * FROM review_decisions WHERE task_id = ? AND status IN ({statuses})",
             [.Str(task_id)],
         )?
         let out: List[ReviewDecisionRow] = []
@@ -1757,10 +1787,44 @@ impl FloraDb {
                     continue
                 }
             }
-            let _ = self.update_review_decision_status(d.id, "superseded", none, none)?
-            out.push(d)
+            if self.transition_review_decision(d.id, [d.status], "superseded", none, none)? {
+                out.push(d)
+            }
         }
         return ok(out)
+    }
+
+    /// Marks every still-open decision of a task as superseded (except `keep_id`).
+    pub fn supersede_open_review_decisions(
+        self,
+        task_id: str,
+        keep_id: str?,
+    ) -> Result[List[ReviewDecisionRow]] {
+        return self.supersede_review_decisions(task_id, keep_id, false)
+    }
+
+    /// Remembers that review was in force for a group (a `review.toml` took part). Idempotent.
+    pub fn mark_group_review_active(self, group_id: str) -> Result[()] {
+        let _ = self.db.execute(
+            "INSERT OR IGNORE INTO review_groups (group_id, first_seen_at) VALUES (?, ?)",
+            [.Str(group_id), .Str(now_iso())],
+        )?
+        return ok(())
+    }
+
+    /// Whether a `review.toml` was ever seen for this group.
+    pub fn group_review_active(self, group_id: str) -> Result[bool] {
+        let row = self.db.query_one(
+            "SELECT group_id FROM review_groups WHERE group_id = ?",
+            [.Str(group_id)],
+        )?
+        return ok(row.is_some())
+    }
+
+    /// Forgets that review was in force for a group (a human deliberately turning review off).
+    pub fn clear_group_review_active(self, group_id: str) -> Result[()] {
+        let _ = self.db.execute("DELETE FROM review_groups WHERE group_id = ?", [.Str(group_id)])?
+        return ok(())
     }
 
     /// Appends a later outcome for a decision.
@@ -1768,19 +1832,22 @@ impl FloraDb {
         let created_at = if o.created_at.is_empty() { now_iso() } else { o.created_at }
         self.db.execute(
             """
-                INSERT INTO review_outcomes (decision_id, task_id, outcome, note, recorded_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO review_outcomes (decision_id, task_id, group_id, outcome, note, recorded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
             [
                 .Str(o.decision_id),
                 .Str(o.task_id),
+                .Str(o.group_id),
                 .Str(o.outcome),
                 .Str(o.note),
                 .Str(o.recorded_by),
                 .Str(created_at),
             ],
         )?
-        let row = self.db.query_one("SELECT * FROM review_outcomes ORDER BY id DESC LIMIT 1")?
+        let row = self.db.query_one(
+            "SELECT * FROM review_outcomes WHERE id = last_insert_rowid()",
+        )?
         return match row {
             some(r) => ok(row_to_review_outcome(r)?)
             none    => err("review outcome disappeared after insert")

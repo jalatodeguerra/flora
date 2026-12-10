@@ -19,6 +19,7 @@ import fs
 import json
 import path
 import toml
+import core.glob
 
 /// Largest value `humans_required.*` can take. Flora is a single-human workspace, so asking for
 /// more than one approval means one.
@@ -141,6 +142,9 @@ pub struct PolicyLayer {
     pub suspend_after_bad: int? = none
     pub paths: List[str] = []
     pub categories: List[str] = []
+    /// The workspace file (`<home>/review.toml`): its scalars are ceilings that no nearer file can
+    /// loosen (see `merge_layers`).
+    pub ceiling: bool = false
 }
 
 /// A changed file in a task's diff.
@@ -148,6 +152,12 @@ pub struct FileChange {
     pub path: str
     pub added: int = 0
     pub removed: int = 0
+    /// Not text (git reports no line counts), unreadable or too large to review.
+    pub binary: bool = false
+    /// A symbolic link, a submodule or another entry that is not a plain file.
+    pub special: bool = false
+    /// A new file that is executable, or a file that became executable.
+    pub executable: bool = false
 }
 
 /// Result of the deterministic checks that run before any model is asked.
@@ -158,36 +168,6 @@ pub struct PreCheck {
 }
 
 // ---- Globs ----
-
-/// Matches one path segment against a pattern with `*` (any run) and `?` (one character).
-fn segment_match(pat: str, text: str) -> bool {
-    let p = pat.chars().to_list()
-    let t = text.chars().to_list()
-    let mut pi = 0
-    let mut ti = 0
-    let mut star = -1
-    let mut mark = 0
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' {
-            pi += 1
-            ti += 1
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi
-            mark = ti
-            pi += 1
-        } else if star >= 0 {
-            pi = star + 1
-            mark += 1
-            ti = mark
-        } else {
-            return false
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1
-    }
-    return pi == p.len()
-}
 
 fn segments_match(pat: List[str], pi: int, segs: List[str], si: int) -> bool {
     if pi == pat.len() {
@@ -207,7 +187,7 @@ fn segments_match(pat: List[str], pi: int, segs: List[str], si: int) -> bool {
     if si >= segs.len() {
         return false
     }
-    if !segment_match(pat[pi], segs[si]) {
+    if !glob.segment_match(pat[pi], segs[si]) {
         return false
     }
     return segments_match(pat, pi + 1, segs, si + 1)
@@ -215,9 +195,10 @@ fn segments_match(pat: List[str], pi: int, segs: List[str], si: int) -> bool {
 
 /// Matches a repo-relative path against a glob. `*` and `?` stay inside one path segment, `**`
 /// spans folders. A pattern with no `/` matches at any depth (`*.sql` is `**/*.sql`), and one
-/// ending in `/` matches everything below that folder.
+/// ending in `/` matches everything below that folder. Matching ignores case (a policy on
+/// `Billing/` also covers `billing/`).
 pub fn glob_match(pattern: str, file_path: str) -> bool {
-    let mut pat = pattern.trim()
+    let mut pat = pattern.trim().to_lower()
     if pat.is_empty() {
         return false
     }
@@ -234,7 +215,7 @@ pub fn glob_match(pattern: str, file_path: str) -> bool {
         pat = "**/{pat}"
     }
     let pat_segs = pat.split("/").filter(fn(s) => !s.is_empty())
-    let segs = file_path.split("/").filter(fn(s) => !s.is_empty())
+    let segs = file_path.to_lower().split("/").filter(fn(s) => !s.is_empty())
     return segments_match(pat_segs, 0, segs, 0)
 }
 
@@ -407,6 +388,10 @@ fn push_unique(into: List[str], items: List[str]) {
 }
 
 /// Applies layers least specific first: nearer scalars win, lists grow, descriptions concatenate.
+/// The workspace file (`ceiling`) is a ceiling for every nearer file: a nearer file cannot turn
+/// `auto_land` on when the workspace turned it off, can only raise `humans_required.*`, can only
+/// lower `max_auto_lines`, and cannot disable (0) or raise `suspend_after_bad_outcomes` when the
+/// workspace sets it.
 pub fn merge_layers(layers: List[PolicyLayer]) -> ReviewPolicy {
     let base = default_policy()
     let descs: List[str] = []
@@ -419,28 +404,70 @@ pub fn merge_layers(layers: List[PolicyLayer]) -> ReviewPolicy {
     let mut high = base.humans_high
     let mut model = base.classifier_model
     let mut suspend = base.suspend_after_bad
+    let mut ws_auto: bool? = none
+    let mut ws_lines: int? = none
+    let mut ws_low: int? = none
+    let mut ws_high: int? = none
+    let mut ws_suspend: int? = none
     for l in layers {
         sources.push(l.source)
         if let some(d) = l.risk_description {
             descs.push(d)
         }
+        if l.ceiling {
+            ws_auto = l.auto_land
+            ws_lines = l.max_auto_lines
+            ws_low = l.humans_low
+            ws_high = l.humans_high
+            ws_suspend = l.suspend_after_bad
+        }
         if let some(a) = l.auto_land {
-            auto_land = a
+            if !(ws_auto == some(false) && !l.ceiling) {
+                auto_land = a
+            }
         }
         if let some(n) = l.max_auto_lines {
             max_lines = n
+            if !l.ceiling {
+                if let some(c) = ws_lines {
+                    if n > c {
+                        max_lines = c
+                    }
+                }
+            }
         }
         if let some(n) = l.humans_low {
             low = n
+            if !l.ceiling {
+                if let some(c) = ws_low {
+                    if n < c {
+                        low = c
+                    }
+                }
+            }
         }
         if let some(n) = l.humans_high {
             high = n
+            if !l.ceiling {
+                if let some(c) = ws_high {
+                    if n < c {
+                        high = c
+                    }
+                }
+            }
         }
         if let some(m) = l.classifier_model {
             model = m
         }
         if let some(n) = l.suspend_after_bad {
             suspend = n
+            if !l.ceiling {
+                if let some(c) = ws_suspend {
+                    if c > 0 && (n == 0 || n > c) {
+                        suspend = c
+                    }
+                }
+            }
         }
         push_unique(paths, l.paths)
         push_unique(cats, l.categories)
@@ -515,9 +542,14 @@ fn merge_for(
     rel_path: str?,
 ) -> Result[ReviewPolicy] {
     let layers: List[PolicyLayer] = []
+    let ws_file = path.join(home, "review.toml")
     for (file, prefix) in candidate_files(home, group_name, repo_path, rel_path) {
         if let some(l) = load_cached(cache, file, prefix)? {
-            layers.push(l)
+            if file == ws_file {
+                layers.push(PolicyLayer { ceiling: true, ..l })
+            } else {
+                layers.push(l)
+            }
         }
     }
     return ok(merge_layers(layers))
@@ -619,9 +651,9 @@ pub fn humans_needed(p: ReviewPolicy, tier: str) -> int {
 
 // ---- Pre-checks ----
 
-/// Whether a path is one of the policy files (or sits in a `.flora` folder).
+/// Whether a path is one of the policy files (or sits in a `.flora` folder), ignoring case.
 pub fn is_policy_file(file_path: str) -> bool {
-    let segs = file_path.split("/").filter(fn(s) => !s.is_empty())
+    let segs = file_path.to_lower().split("/").filter(fn(s) => !s.is_empty())
     if segs.is_empty() {
         return false
     }
@@ -636,9 +668,107 @@ pub fn is_policy_file(file_path: str) -> bool {
     return false
 }
 
+/// File names (lower case) of CI configuration, build scripts and dependency manifests or
+/// lockfiles: changing them changes what runs or what is installed, so a human looks.
+fn sensitive_names() -> List[str] {
+    return [
+        "jenkinsfile",
+        "azure-pipelines.yml",
+        "azure-pipelines.yaml",
+        "bitbucket-pipelines.yml",
+        "appveyor.yml",
+        ".travis.yml",
+        ".drone.yml",
+        ".gitlab-ci.yml",
+        "cloudbuild.yaml",
+        "cloudbuild.yml",
+        "buildkite.yml",
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "cargo.toml",
+        "cargo.lock",
+        "build.rs",
+        "go.mod",
+        "go.sum",
+        "requirements.txt",
+        "pipfile",
+        "pipfile.lock",
+        "poetry.lock",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "tox.ini",
+        "gemfile",
+        "gemfile.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "gradle.properties",
+        "composer.json",
+        "composer.lock",
+        "makefile",
+        "gnumakefile",
+        "cmakelists.txt",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        ".gitmodules",
+        ".gitattributes",
+        "colibri.toml",
+        "colibri.lock",
+        "colibri.rust.lock",
+        "rules.toml",
+        "flora.db",
+        "daemon.token",
+        "config.toml",
+        ".env",
+    ]
+}
+
+/// Why a path is sensitive regardless of its content (CI config, build and dependency files,
+/// Flora and policy config), or none.
+pub fn sensitive_path_reason(file_path: str) -> str? {
+    let lower = file_path.to_lower()
+    let segs = lower.split("/").filter(fn(s) => !s.is_empty())
+    if segs.is_empty() {
+        return none
+    }
+    let base = segs[segs.len() - 1]
+    let mut i = 0
+    while i + 1 < segs.len() {
+        let d = segs[i]
+        if d == ".github" || d == ".circleci" || d == ".buildkite" || d == ".husky" || d == ".githooks"
+            || d == ".gitlab" || d == ".flora" {
+            return some("{file_path} is CI, hook or Flora configuration")
+        }
+        i += 1
+    }
+    if base.starts_with(".gitlab-ci") || base.starts_with("dockerfile") || base.starts_with(".env")
+        || base.starts_with("requirements") && base.ends_with(".txt")
+        || base.ends_with(".csproj") || base.ends_with(".sln") || base.ends_with(".gemspec")
+        || base.starts_with("docker-compose") {
+        return some("{file_path} is a build, dependency or environment file")
+    }
+    if sensitive_names().contains(base) {
+        return some("{file_path} is a build, dependency, lockfile or Flora config file")
+    }
+    return none
+}
+
 /// Deterministic checks that mark a change `high` without asking a model: it touches the policy
-/// files, matches an `always_human` glob or category keyword, carries a secret, or is larger than
-/// `max_auto_lines`. `secret_kinds` lists what the diff scrubber found in the patch.
+/// files, CI, build or dependency manifests, matches an `always_human` glob or category keyword,
+/// carries a secret, adds binaries, symlinks or executables, or is larger than `max_auto_lines`.
+/// `secret_kinds` lists what the diff scrubber found in the patch.
 pub fn pre_check(policy: ReviewPolicy, files: List[FileChange], secret_kinds: List[str]) -> PreCheck {
     let reasons: List[str] = []
     let cats: List[str] = []
@@ -649,6 +779,32 @@ pub fn pre_check(policy: ReviewPolicy, files: List[FileChange], secret_kinds: Li
             reasons.push("touches review policy file {f.path}")
             if !cats.contains("policy") {
                 cats.push("policy")
+            }
+        }
+        if let some(why) = sensitive_path_reason(f.path) {
+            if !is_policy_file(f.path) {
+                reasons.push(why)
+            }
+            if !cats.contains("config") {
+                cats.push("config")
+            }
+        }
+        if f.binary {
+            reasons.push("{f.path} is binary, unreadable or too large to review")
+            if !cats.contains("binary") {
+                cats.push("binary")
+            }
+        }
+        if f.special {
+            reasons.push("{f.path} is a symlink or submodule")
+            if !cats.contains("symlink") {
+                cats.push("symlink")
+            }
+        }
+        if f.executable {
+            reasons.push("{f.path} is a new or newly executable file")
+            if !cats.contains("executable") {
+                cats.push("executable")
             }
         }
         for g in policy.always_human_paths {

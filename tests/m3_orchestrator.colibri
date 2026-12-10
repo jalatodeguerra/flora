@@ -449,7 +449,7 @@ test "M3 tasks: DAG cycle rejection and completing #backend task auto-unlocks an
     assert(!orch.tasks.are_dependencies_satisfied(t_ui.id).expect("sat ui"))
 
     // Complete t_schema -> unlocks t_api (not t_ui)
-    let (_s_done, unl1) = orch.tasks.set_status(t_schema.id, "done", "be-dev").expect("schema done")
+    let (_s_done, unl1) = orch.tasks.set_status(t_schema.id, "done", .Bot(name: "be-dev")).expect("schema done")
     assert_eq(unl1.len(), 1)
     assert_eq(unl1[0].id, t_api.id)
     assert(orch.tasks.are_dependencies_satisfied(t_api.id).expect("api sat now"))
@@ -492,9 +492,9 @@ test "M3 tasks: DAG cycle rejection and completing #backend task auto-unlocks an
     orch.tasks.add_dependency(t_final.id, t_p1.id).expect("dep p1")
     orch.tasks.add_dependency(t_final.id, t_p2.id).expect("dep p2")
 
-    let (_p1_done, unl_p1) = orch.tasks.set_status(t_p1.id, "done", "be-dev").expect("p1 done")
+    let (_p1_done, unl_p1) = orch.tasks.set_status(t_p1.id, "done", .Bot(name: "be-dev")).expect("p1 done")
     assert_eq(unl_p1.len(), 0)
-    let (_p2_done, unl_p2) = orch.tasks.set_status(t_p2.id, "done", "be-dev").expect("p2 done")
+    let (_p2_done, unl_p2) = orch.tasks.set_status(t_p2.id, "done", .Bot(name: "be-dev")).expect("p2 done")
     assert_eq(unl_p2.len(), 1)
     assert_eq(unl_p2[0].id, t_final.id)
 }

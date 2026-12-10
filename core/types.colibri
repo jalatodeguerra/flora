@@ -347,3 +347,29 @@ test "ToolCall and StreamEvent construct cleanly" {
         _ => panic("unexpected variant")
     }
 }
+
+/// Who is changing something that needs authority (landing a task, answering an approval).
+/// `Human` is only ever built by code that authenticated the workspace owner (the HTTP routes
+/// behind the bearer token); every bot tool call is `Bot(name)`, whatever the bot is called.
+pub enum Actor {
+    Human
+    Bot(name: str)
+}
+
+impl Actor {
+    /// Whether this is the authenticated workspace owner.
+    pub fn is_human(self) -> bool {
+        return match self {
+            Human  => true
+            Bot(_) => false
+        }
+    }
+
+    /// Display name for audit logs and events (`user` for the owner).
+    pub fn label(self) -> str {
+        return match self {
+            Human   => "user"
+            Bot(n)  => n
+        }
+    }
+}

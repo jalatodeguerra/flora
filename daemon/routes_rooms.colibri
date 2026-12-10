@@ -1114,7 +1114,7 @@ fn handle_patch_task(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         let (updated, unl) = match ctx.orchestrator.tasks.set_status(
             task_id,
             new_status,
-            "user",
+            .Human,
         ) {
             ok(pair) => pair
             err(e)   => return err(httpd.fail(400, e.message()))

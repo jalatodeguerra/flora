@@ -10,6 +10,7 @@ import toml
 import core.events
 import core.json_util
 import core.types
+import core.glob
 import storage.db
 
 /// Plain-English Auto-Review rule loaded from `[[auto_review]]` in `rules.toml`.
@@ -236,7 +237,78 @@ fn escape_regex_literal(s: str) -> str {
     return special.replace_all(s, r"\$1")
 }
 
+
+/// Review policy files are hard-protected regardless of `rules.toml`: the workspace, group and
+/// repo `review.toml` files and any `.flora/review.toml`, matched case-insensitively.
+fn is_review_policy_path(home: str, raw: str) -> bool {
+    let norm = path.normalize(path.from_native(raw.trim())).to_lower()
+    let segs = norm.split("/").filter(fn(s) => !s.is_empty())
+    if segs.is_empty() || segs[segs.len() - 1] != "review.toml" {
+        return false
+    }
+    for sg in segs {
+        if sg == ".flora" {
+            return true
+        }
+    }
+    let h = path.normalize(path.from_native(home.trim())).to_lower()
+    if h.is_empty() {
+        return false
+    }
+    if norm == "{h}/review.toml" {
+        return true
+    }
+    return norm.starts_with("{h}/groups/")
+}
+
+fn protected_names(rules: PolicyRules) -> List[str] {
+    let names: List[str] = ["review.toml", "rules.toml", "flora.db", "daemon.token"]
+    for pf in rules.protected_files {
+        let b = (path.file_name(path.normalize(path.from_native(pf.trim()))) or "").to_lower()
+        if !b.is_empty() && !names.contains(b) {
+            names.push(b)
+        }
+    }
+    return names
+}
+
+/// Whether a shell-style token with glob characters could expand to a protected file name
+/// (`daemon.t*`, `*.token`, `flora.d?`). Patterns with fewer than three literal characters
+/// (`*`, `*.?`) are too broad to judge and are left alone.
+fn glob_hits_protected(rules: PolicyRules, token: str) -> str? {
+    let t = token.trim().to_lower()
+    if !(t.contains("*") || t.contains("?") || t.contains("[")) {
+        return none
+    }
+    let segs = t.split("/").filter(fn(s) => !s.is_empty())
+    if segs.is_empty() {
+        return none
+    }
+    let last = segs[segs.len() - 1]
+    let mut literal = 0
+    for c in last.chars() {
+        if c != '*' && c != '?' && c != '[' && c != ']' {
+            literal += 1
+        }
+    }
+    if literal < 3 {
+        return none
+    }
+    for name in protected_names(rules) {
+        if glob.segment_match(last, name) {
+            return some(name)
+        }
+    }
+    return none
+}
+
+fn command_tokens(cmd: str) -> List[str] {
+    let sep = regex.compile("[\\s\"'`;&|<>()=]+").expect("token regex")
+    return sep.split(cmd)
+}
+
 fn check_hard_never(
+    home: str,
     rules: PolicyRules,
     target_path: str?,
     command: str?,
@@ -253,6 +325,13 @@ fn check_hard_never(
                 || path_matches_prefix(exp_norm, np_raw) {
                 return some("Hard [never] path blocked: {np}")
             }
+        }
+
+        if is_review_policy_path(home, raw_tp) || is_review_policy_path(home, exp_norm) {
+            return some("Hard [never] protected file blocked: review.toml")
+        }
+        if let some(hit) = glob_hits_protected(rules, raw_tp) {
+            return some("Hard [never] protected file blocked by glob: {hit}")
         }
 
         for pf in rules.protected_files {
@@ -311,6 +390,15 @@ fn check_hard_never(
                         return some("Hard [never] path referenced in command: {np}")
                     }
                 }
+            }
+        }
+
+        if normalize_ws(raw_cmd).to_lower().contains("review.toml") {
+            return some("Hard [never] protected file referenced in command: review.toml")
+        }
+        for tok in command_tokens(raw_cmd) {
+            if let some(hit) = glob_hits_protected(rules, tok) {
+                return some("Hard [never] protected file referenced by glob in command: {hit}")
             }
         }
 
@@ -381,7 +469,7 @@ impl ApprovalGatekeeper {
         tainted: bool,
     ) -> Result[ApprovalDecision] {
         // 1. Hard [never] rules ALWAYS win regardless of policy, grants, or taint.
-        if let some(never_reason) = check_hard_never(rules, target_path, command) {
+        if let some(never_reason) = check_hard_never(self.home, rules, target_path, command) {
             return ok(ApprovalDecision { tier: types.ActionTier.Never, reason: never_reason })
         }
 
@@ -602,13 +690,33 @@ impl ApprovalGatekeeper {
             none      => return err("approval not found: {approval_id}")
         }
 
+        if existing.status != "pending" {
+            return err("approval {approval_id} is already {existing.status}")
+        }
+
+        // validate the grant scope before anything is written
+        let want_grant = approved && (scope == "thread" || scope == "bot")
+        if want_grant {
+            let scope_id = if scope == "thread" {
+                existing.thread_id or ""
+            } else {
+                existing.bot_id or ""
+            }
+            if scope_id.is_empty() {
+                return err("cannot create '{scope}' grant without target scope_id")
+            }
+        }
+
         let new_status = if approved { "approved" } else { "denied" }
-        let _ = self.db.resolve_approval(
+        let won = self.db.resolve_approval(
             approval_id,
             new_status,
             some(scope),
             some(resolved_by),
         )?
+        if !won {
+            return err("approval {approval_id} was already resolved")
+        }
 
         let mut created_grant_id: str? = none
         if approved && (scope == "thread" || scope == "bot") {

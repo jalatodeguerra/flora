@@ -17,6 +17,12 @@ fn is_valid_bot_slug(name: str) -> bool {
     if name.is_empty() || name == "bulk-model" || name == "." || name == ".." {
         return false
     }
+    // names that stand for the human owner or for Flora in approvals, logs and review decisions
+    let lower = name.to_lower()
+    if lower == "user" || lower == "system" || lower == "auto" || lower == "review-policy"
+        || lower == "human" {
+        return false
+    }
     for c in name.chars() {
         let ok_ch = (c >= 'a' && c <= 'z')
             || (c >= 'A' && c <= 'Z')

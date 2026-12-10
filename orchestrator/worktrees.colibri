@@ -40,13 +40,17 @@ fn sanitize_slug(raw: str, fallback: str) -> str {
     return out
 }
 
-fn run_git(args: List[str]) -> Result[process.Output] {
+fn run_git_env(args: List[str], extra_env: Map[str, str]) -> Result[process.Output] {
+    let env: Map[str, str] = {"GIT_TERMINAL_PROMPT": "0"}
+    for k in extra_env.keys() {
+        env[k] = extra_env[k]
+    }
     return process.run_with(
         "git",
         args,
         process.Options {
             cwd: none,
-            env: {"GIT_TERMINAL_PROMPT": "0"},
+            env: env,
             input: none,
             group: false,
             piped: false,
@@ -65,6 +69,20 @@ fn git_err_detail(out: process.Output) -> str {
         return std_txt
     }
     return "exit status {out.status}"
+}
+
+fn run_git(args: List[str]) -> Result[process.Output] {
+    return run_git_env(args, Map[str, str]())
+}
+
+/// Runs `git` with `args` and extra environment variables (for example `GIT_INDEX_FILE`) and
+/// returns its stdout, or an error carrying git's own message.
+pub fn git_capture_env(args: List[str], extra_env: Map[str, str]) -> Result[str] {
+    let out = run_git_env(args, extra_env)?
+    if out.status != 0 {
+        return err(git_err_detail(out))
+    }
+    return ok(out.stdout)
 }
 
 /// Runs `git` with `args` and returns its stdout, or an error carrying git's own message.
