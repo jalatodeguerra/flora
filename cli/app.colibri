@@ -78,6 +78,7 @@ fn known_value_opts() -> Set[str] {
         "mode",
         "prompt",
         "secret",
+        "path",
     ] {
         s.add(k)
     }
@@ -274,6 +275,10 @@ Groups, Rooms, Tasks & Blackboard:
   task status <id> <status>                            Update task status & show unlocked tasks
   task dep <id> <depends_on_id>                        Add a task dependency edge
   task worktree <task-id> [--diff|--remove]            Manage isolated git worktree for a task
+  review policy [group] [--path P]                     Show the effective review.toml policy
+  review explain <task>                                Show how a task's change was routed (tier, reasons, approver)
+  review outcome <task> <ok|revert|fixforward|incident> [note...]  Record what happened after landing
+  review stats [group]                                 Auto-landed vs human decisions and outcomes per tier
   blackboard list <group>                              List group blackboard docs
   blackboard read <group> <doc>                        Read a blackboard document
   blackboard write <group> <doc> <content...>          Write a blackboard document
@@ -861,8 +866,11 @@ fn cmd_approve(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
 
     let home = resolve_home(parsed)
     let c = client.FloraClient.from_home(home)?
-    let _ = c.resolve_approval(aid, true, scope, ttl_opt)?
+    let res = c.resolve_approval(aid, true, scope, ttl_opt)?
     emit(format.green("Approved {aid} (scope: {scope})."))
+    if let some(note) = json_util.get_str(res, "review") {
+        emit(format.dim(note))
+    }
     return ok(())
 }
 
@@ -874,8 +882,11 @@ fn cmd_deny(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     let aid = parsed.positionals[1].trim()
     let home = resolve_home(parsed)
     let c = client.FloraClient.from_home(home)?
-    let _ = c.resolve_approval(aid, false, "once", none)?
+    let res = c.resolve_approval(aid, false, "once", none)?
     emit(format.yellow("Denied {aid}."))
+    if let some(note) = json_util.get_str(res, "review") {
+        emit(format.dim(note))
+    }
     return ok(())
 }
 
@@ -1725,6 +1736,220 @@ fn cmd_task(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     }
 }
 
+fn cmd_review(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
+    let usage = "usage: flora review <policy [group] [--path P] | explain <task> | outcome <task> <ok|revert|fixforward|incident> [note...] | stats [group]>"
+    if parsed.positionals.len() < 2 {
+        return err(error(usage))
+    }
+    let sub = parsed.positionals[1]
+    let home = resolve_home(parsed)
+    match sub {
+        "policy" => {
+            validate_options(parsed, [], ["path"])?
+            if parsed.positionals.len() > 3 {
+                return err(error("usage: flora review policy [group] [--path P]"))
+            }
+            let grp: str? = if parsed.positionals.len() == 3 {
+                some(parsed.positionals[2].trim())
+            } else {
+                none
+            }
+            let c = client.FloraClient.from_home(home)?
+            let res = c.review_policy(grp, parsed.get_opt("path"))?
+            let p = res.get("policy") or res
+            let active = json_util.get_bool(p, "active") or false
+            let scope = match json_util.get_str(res, "group") {
+                some(g) => "group {g}"
+                none    => "workspace"
+            }
+            let scope_path = match json_util.get_str(res, "path") {
+                some(sp) => "{scope}, path {sp}"
+                none     => scope
+            }
+            emit(format.bold("Effective review policy ({scope_path})"))
+            if !active {
+                emit(
+                    format.dim(
+                        "  no review.toml applies: risk-based review is off and tasks move as before",
+                    ),
+                )
+            }
+            emit("  auto_land:        {json_util.get_bool(p, "auto_land") or false}")
+            emit("  max_auto_lines:   {json_util.get_int(p, "max_auto_lines") or 0}")
+            emit(
+                "  humans_required:  low={json_util.get_int(p, "humans_low") or 0}, high={json_util.get_int(p, "humans_high") or 1}",
+            )
+            let model = json_util.get_str(p, "classifier_model") or ""
+            emit("  classifier_model: {if model.is_empty() { "(fast_model)" } else { model }}")
+            emit(
+                "  suspend auto_land after bad outcomes: {json_util.get_int(p, "suspend_after_bad_outcomes") or 0}",
+            )
+            let cats = (json_util.get_list(p, "always_human_categories") or [])
+                .map(fn(v) => v.as_str() or "")
+            emit("  always_human categories: {cats.join(", ")}")
+            let globs = (json_util.get_list(p, "always_human_paths") or [])
+                .map(fn(v) => v.as_str() or "")
+            emit("  always_human paths:      {if globs.is_empty() { "(none)" } else { globs.join(", ") }}")
+            let desc = json_util.get_str(p, "risk_description") or ""
+            if !desc.trim().is_empty() {
+                emit("  risk_description:")
+                for line in desc.lines() {
+                    emit("    {line}")
+                }
+            }
+            let sources = (json_util.get_list(p, "sources") or []).map(fn(v) => v.as_str() or "")
+            emit("  files (least to most specific):")
+            if sources.is_empty() {
+                emit("    (built-in defaults)")
+            }
+            for sf in sources {
+                emit("    {sf}")
+            }
+            return ok(())
+        }
+        "explain" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() != 3 {
+                return err(error("usage: flora review explain <task>"))
+            }
+            let tid = parsed.positionals[2].trim()
+            let c = client.FloraClient.from_home(home)?
+            let res = c.review_explain(tid)?
+            let decisions = json_util.get_list(res, "decisions") or []
+            if decisions.is_empty() {
+                let active = json_util.get_bool(res, "active") or false
+                if active {
+                    emit("No review decision yet for {tid} (it is decided when the task enters in_review).")
+                } else {
+                    emit("No review decision for {tid}: no review.toml applies to it.")
+                }
+                return ok(())
+            }
+            let latest = res.get("latest") or decisions[decisions.len() - 1]
+            let latest_id = json_util.get_str(latest, "id") or ""
+            for d in decisions {
+                let did = json_util.get_str(d, "id") or ""
+                let mark = if did == latest_id { "current" } else { "earlier" }
+                emit(
+                    format.bold(
+                        "Decision {did} ({mark}): {json_util.get_str(d, "tier") or "?"} risk, {json_util.get_str(d, "status") or "?"}",
+                    ),
+                )
+                emit("  route:      {json_util.get_str(d, "route") or ""} (decided by {json_util.get_str(d, "source") or ""})")
+                emit("  diff:       {(json_util.get_str(d, "diff_hash") or "").truncate_width(12, ellipsis: "")}, {json_util.get_int(d, "lines_changed") or 0} line(s) in {(json_util.get_list(d, "files") or []).len()} file(s)")
+                for r in json_util.get_list(d, "reasons") or [] {
+                    emit("  - {r.as_str() or ""}")
+                }
+                let cats = (json_util.get_list(d, "categories") or []).map(fn(v) => v.as_str() or "")
+                if !cats.is_empty() {
+                    emit("  categories: {cats.join(", ")}")
+                }
+                if let some(m) = json_util.get_str(d, "classifier_model") {
+                    emit("  classifier: {m}")
+                }
+                if let some(rb) = json_util.get_str(d, "reviewer_approved_by") {
+                    emit("  reviewer bot approved: {rb}")
+                }
+                if let some(aid) = json_util.get_str(d, "approval_id") {
+                    emit("  approval:   {aid}")
+                }
+                if let some(who) = json_util.get_str(d, "approved_by") {
+                    let how = json_util.get_str(d, "landed_by") or ""
+                    emit("  approved by {who} ({how}) at {json_util.get_str(d, "resolved_at") or ""}")
+                }
+            }
+            let outcomes = json_util.get_list(res, "outcomes") or []
+            if !outcomes.is_empty() {
+                emit(format.bold("Outcomes"))
+                for o in outcomes {
+                    emit(
+                        "  {json_util.get_str(o, "created_at") or ""}  {json_util.get_str(o, "outcome") or ""}  {json_util.get_str(o, "note") or ""}",
+                    )
+                }
+            }
+            return ok(())
+        }
+        "outcome" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() < 4 {
+                return err(error("usage: flora review outcome <task> <ok|revert|fixforward|incident> [note...]"))
+            }
+            let tid = parsed.positionals[2].trim()
+            let outcome = parsed.positionals[3].trim().to_lower()
+            let note_parts: List[str] = []
+            let mut i = 4
+            while i < parsed.positionals.len() {
+                note_parts.push(parsed.positionals[i])
+                i += 1
+            }
+            let note: str? = if note_parts.is_empty() { none } else { some(note_parts.join(" ")) }
+            let c = client.FloraClient.from_home(home)?
+            let res = c.review_outcome(tid, outcome, note)?
+            let d = res.get("decision") or res
+            emit(
+                format.green(
+                    "Recorded outcome '{outcome}' for task {tid} (decision {json_util.get_str(d, "id") or ""}, {json_util.get_str(d, "tier") or "?"} risk, landed by {json_util.get_str(d, "landed_by") or "?"})",
+                ),
+            )
+            if outcome != "ok" && json_util.get_str(d, "landed_by") == some("auto") {
+                emit(format.yellow("ALERT: a bad outcome on an auto-landed change; see `flora review stats`."))
+            }
+            return ok(())
+        }
+        "stats" => {
+            validate_options(parsed, [], [])?
+            if parsed.positionals.len() > 3 {
+                return err(error("usage: flora review stats [group]"))
+            }
+            let grp: str? = if parsed.positionals.len() == 3 {
+                some(parsed.positionals[2].trim())
+            } else {
+                none
+            }
+            let c = client.FloraClient.from_home(home)?
+            let st = c.review_stats(grp)?
+            emit(format.bold("Review decisions ({grp or "all groups"})"))
+            emit(
+                "  total {json_util.get_int(st, "decisions") or 0}: auto-landed {json_util.get_int(st, "auto_landed") or 0}, human-approved {json_util.get_int(st, "human_approved") or 0}, pending {json_util.get_int(st, "pending") or 0}, denied {json_util.get_int(st, "denied") or 0}",
+            )
+            let rows: List[List[str]] = []
+            for t in json_util.get_list(st, "tiers") or [] {
+                rows.push(
+                    [
+                        json_util.get_str(t, "tier") or "",
+                        (json_util.get_int(t, "decisions") or 0).to_str(),
+                        (json_util.get_int(t, "auto_landed") or 0).to_str(),
+                        (json_util.get_int(t, "human_approved") or 0).to_str(),
+                        (json_util.get_int(t, "ok") or 0).to_str(),
+                        (json_util.get_int(t, "revert") or 0).to_str(),
+                        (json_util.get_int(t, "fixforward") or 0).to_str(),
+                        (json_util.get_int(t, "incident") or 0).to_str(),
+                    ],
+                )
+            }
+            emit(
+                format.render_table(
+                    ["TIER", "DECISIONS", "AUTO", "HUMAN", "OK", "REVERT", "FIXFWD", "INCIDENT"],
+                    rows,
+                ),
+            )
+            let bad = json_util.get_list(st, "bad_auto_landings") or []
+            if bad.is_empty() {
+                emit("No bad outcomes on auto-landed changes.")
+            } else {
+                emit(format.yellow("ALERT: {bad.len()} bad outcome(s) on auto-landed changes:"))
+                for b in bad {
+                    emit(
+                        "  {json_util.get_str(b, "task_id") or ""}: {json_util.get_str(b, "outcome") or ""} {json_util.get_str(b, "note") or ""}",
+                    )
+                }
+            }
+            return ok(())
+        }
+        _ => return err(error("unknown review subcommand '{sub}'. {usage}"))
+    }
+}
+
 fn cmd_blackboard(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
     if parsed.positionals.len() < 2 {
         return err(error("usage: flora blackboard <list | read | write | lock | unlock>"))
@@ -2185,6 +2410,7 @@ pub fn run_with_output(argv: List[str], emit: fn(str)) -> Result[()] {
         "standup"    => cmd_standup(parsed, emit)
         "room"       => cmd_room(parsed, emit)
         "task"       => cmd_task(parsed, emit)
+        "review"     => cmd_review(parsed, emit)
         "blackboard" => cmd_blackboard(parsed, emit)
         "routine"    => cmd_routine(parsed, emit)
         "hook"       => cmd_hook(parsed, emit)

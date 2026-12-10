@@ -152,6 +152,46 @@ pub struct DraftRow {
     pub resolved_at: str? = none
 }
 
+/// Stored risk-based review routing decision for a task (the decision log).
+pub struct ReviewDecisionRow {
+    pub id: str = ""
+    pub task_id: str
+    pub group_id: str
+    pub diff_hash: str = ""
+    /// Tip of the task branch the decision covers (with `diff_hash`, the exact content).
+    pub commit_sha: str = ""
+    pub tier: str = "high"
+    pub needs_human: bool = true
+    pub reasons_json: str = "[]"
+    pub categories_json: str = "[]"
+    pub source: str = "classifier"
+    pub classifier_model: str? = none
+    pub files_json: str = "[]"
+    pub lines_changed: int = 0
+    pub policy_sources_json: str = "[]"
+    pub auto_land: bool = false
+    pub route: str = "human"
+    pub status: str = "pending_human"
+    pub reviewer_approved_by: str? = none
+    pub approval_id: str? = none
+    pub approved_by: str? = none
+    pub landed_by: str? = none
+    pub created_at: str = ""
+    pub resolved_at: str? = none
+}
+
+/// Stored later outcome (`ok`, `revert`, `fixforward`, `incident`) of a reviewed change.
+pub struct ReviewOutcomeRow {
+    pub id: int = 0
+    pub decision_id: str
+    pub task_id: str
+    pub group_id: str = ""
+    pub outcome: str
+    pub note: str = ""
+    pub recorded_by: str = "user"
+    pub created_at: str = ""
+}
+
 /// Stored room group (project workspace) record.
 pub struct RoomGroupRecord {
     pub id: str = ""
@@ -496,6 +536,51 @@ fn row_to_task(row: sqlite.Row) -> Result[TaskRecord] {
     )
 }
 
+fn row_to_review_decision(row: sqlite.Row) -> Result[ReviewDecisionRow] {
+    return ok(
+        ReviewDecisionRow {
+            id: row.get_str("id")?,
+            task_id: row.get_str("task_id")?,
+            group_id: row.get_str("group_id")?,
+            diff_hash: row.get_str("diff_hash")?,
+            commit_sha: row.get_str("commit_sha")?,
+            tier: row.get_str("tier")?,
+            needs_human: row.get_int("needs_human")? != 0,
+            reasons_json: row.get_str("reasons_json")?,
+            categories_json: row.get_str("categories_json")?,
+            source: row.get_str("source")?,
+            classifier_model: row.get_opt_str("classifier_model")?,
+            files_json: row.get_str("files_json")?,
+            lines_changed: row.get_int("lines_changed")?,
+            policy_sources_json: row.get_str("policy_sources_json")?,
+            auto_land: row.get_int("auto_land")? != 0,
+            route: row.get_str("route")?,
+            status: row.get_str("status")?,
+            reviewer_approved_by: row.get_opt_str("reviewer_approved_by")?,
+            approval_id: row.get_opt_str("approval_id")?,
+            approved_by: row.get_opt_str("approved_by")?,
+            landed_by: row.get_opt_str("landed_by")?,
+            created_at: row.get_str("created_at")?,
+            resolved_at: row.get_opt_str("resolved_at")?,
+        },
+    )
+}
+
+fn row_to_review_outcome(row: sqlite.Row) -> Result[ReviewOutcomeRow] {
+    return ok(
+        ReviewOutcomeRow {
+            id: row.get_int("id")?,
+            decision_id: row.get_str("decision_id")?,
+            task_id: row.get_str("task_id")?,
+            group_id: row.get_str("group_id")?,
+            outcome: row.get_str("outcome")?,
+            note: row.get_str("note")?,
+            recorded_by: row.get_str("recorded_by")?,
+            created_at: row.get_str("created_at")?,
+        },
+    )
+}
+
 fn row_to_blackboard_doc(row: sqlite.Row) -> Result[BlackboardDocRecord] {
     return ok(
         BlackboardDocRecord {
@@ -599,6 +684,11 @@ impl FloraDb {
 
     /// Inserts a new bot record and returns the persisted record.
     pub fn create_bot(self, bot: BotRecord) -> Result[BotRecord] {
+        let lname = bot.name.trim().to_lower()
+        if lname == "user" || lname == "system" || lname == "auto" || lname == "review-policy"
+            || lname == "human" {
+            return err("'{bot.name}' is a reserved name and cannot be a bot name")
+        }
         let now = now_iso()
         let id = if bot.id.is_empty() { gen_id("bot") } else { bot.id }
         let created_at = if bot.created_at.is_empty() { now } else { bot.created_at }
@@ -1251,7 +1341,7 @@ impl FloraDb {
             """
                 UPDATE approvals
                 SET status = ?, decision_scope = ?, resolved_by = ?, resolved_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
             [
                 .Str(status),
@@ -1473,6 +1563,331 @@ impl FloraDb {
             [.Str(status), .Str(now), .Str(draft_id)],
         )?
         return ok(changed > 0)
+    }
+
+    // ---- Risk-Based Review Decisions & Outcomes ----
+
+    /// Inserts a review decision and returns the persisted row.
+    pub fn create_review_decision(self, d: ReviewDecisionRow) -> Result[ReviewDecisionRow] {
+        let now = now_iso()
+        let id = if d.id.is_empty() { gen_id("rvw") } else { d.id }
+        let created_at = if d.created_at.is_empty() { now } else { d.created_at }
+        let stored = ReviewDecisionRow {
+            id: id,
+            task_id: d.task_id,
+            group_id: d.group_id,
+            diff_hash: d.diff_hash,
+            commit_sha: d.commit_sha,
+            tier: d.tier,
+            needs_human: d.needs_human,
+            reasons_json: d.reasons_json,
+            categories_json: d.categories_json,
+            source: d.source,
+            classifier_model: d.classifier_model,
+            files_json: d.files_json,
+            lines_changed: d.lines_changed,
+            policy_sources_json: d.policy_sources_json,
+            auto_land: d.auto_land,
+            route: d.route,
+            status: d.status,
+            reviewer_approved_by: d.reviewer_approved_by,
+            approval_id: d.approval_id,
+            approved_by: d.approved_by,
+            landed_by: d.landed_by,
+            created_at: created_at,
+            resolved_at: d.resolved_at,
+        }
+        self.db.execute(
+            """
+                INSERT INTO review_decisions (
+                    id, task_id, group_id, diff_hash, commit_sha, tier, needs_human, reasons_json,
+                    categories_json, source, classifier_model, files_json, lines_changed,
+                    policy_sources_json, auto_land, route, status, reviewer_approved_by,
+                    approval_id, approved_by, landed_by, created_at, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(stored.id),
+                .Str(stored.task_id),
+                .Str(stored.group_id),
+                .Str(stored.diff_hash),
+                .Str(stored.commit_sha),
+                .Str(stored.tier),
+                .Int(if stored.needs_human { 1 } else { 0 }),
+                .Str(stored.reasons_json),
+                .Str(stored.categories_json),
+                .Str(stored.source),
+                opt_str_val(stored.classifier_model),
+                .Str(stored.files_json),
+                .Int(stored.lines_changed),
+                .Str(stored.policy_sources_json),
+                .Int(if stored.auto_land { 1 } else { 0 }),
+                .Str(stored.route),
+                .Str(stored.status),
+                opt_str_val(stored.reviewer_approved_by),
+                opt_str_val(stored.approval_id),
+                opt_str_val(stored.approved_by),
+                opt_str_val(stored.landed_by),
+                .Str(stored.created_at),
+                opt_str_val(stored.resolved_at),
+            ],
+        )?
+        return ok(stored)
+    }
+
+    /// Fetches a review decision by ID.
+    pub fn get_review_decision(self, id: str) -> Result[ReviewDecisionRow?] {
+        let row = self.db.query_one("SELECT * FROM review_decisions WHERE id = ?", [.Str(id)])?
+        return match row {
+            some(r) => ok(some(row_to_review_decision(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// The most recent review decision of a task, if any.
+    pub fn latest_review_decision(self, task_id: str) -> Result[ReviewDecisionRow?] {
+        let row = self.db.query_one(
+            "SELECT * FROM review_decisions WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [.Str(task_id)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_review_decision(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// The review decision that opened the given approval request, if any.
+    pub fn review_decision_by_approval(self, approval_id: str) -> Result[ReviewDecisionRow?] {
+        let row = self.db.query_one(
+            "SELECT * FROM review_decisions WHERE approval_id = ? ORDER BY rowid DESC LIMIT 1",
+            [.Str(approval_id)],
+        )?
+        return match row {
+            some(r) => ok(some(row_to_review_decision(r)?))
+            none    => ok(none)
+        }
+    }
+
+    /// Lists review decisions oldest first, optionally for one task or one group.
+    pub fn list_review_decisions(
+        self,
+        task_id: str? = none,
+        group_id: str? = none,
+    ) -> Result[List[ReviewDecisionRow]] {
+        let clauses: List[str] = []
+        let params: List[sqlite.Value] = []
+        if let some(t) = task_id {
+            clauses.push("task_id = ?")
+            params.push(.Str(t))
+        }
+        if let some(g) = group_id {
+            clauses.push("group_id = ?")
+            params.push(.Str(g))
+        }
+        let sql = if clauses.is_empty() {
+            "SELECT * FROM review_decisions ORDER BY created_at ASC, rowid ASC"
+        } else {
+            "SELECT * FROM review_decisions WHERE {clauses.join(" AND ")} ORDER BY created_at ASC, rowid ASC"
+        }
+        let rows = self.db.query(sql, params)?
+        let out: List[ReviewDecisionRow] = []
+        for r in rows {
+            out.push(row_to_review_decision(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Moves a decision to `status` only if it is currently in one of `from` (compare-and-set), and
+    /// stamps `resolved_at` for terminal statuses together with who approved it and how it landed.
+    /// `false` when the decision was in another status (somebody else got there first).
+    pub fn transition_review_decision(
+        self,
+        id: str,
+        from: List[str],
+        status: str,
+        approved_by: str?,
+        landed_by: str?,
+    ) -> Result[bool] {
+        if from.is_empty() {
+            return ok(false)
+        }
+        let terminal = status == "approved" || status == "denied" || status == "superseded"
+        let resolved: str? = if terminal { some(now_iso()) } else { none }
+        let marks: List[str] = []
+        let params: List[sqlite.Value] = [
+            .Str(status),
+            opt_str_val(approved_by),
+            opt_str_val(landed_by),
+            opt_str_val(resolved),
+            .Str(id),
+        ]
+        for f in from {
+            marks.push("?")
+            params.push(.Str(f))
+        }
+        let changed = self.db.execute(
+            """
+                UPDATE review_decisions
+                SET status = ?, approved_by = COALESCE(?, approved_by),
+                    landed_by = COALESCE(?, landed_by), resolved_at = COALESCE(?, resolved_at)
+                WHERE id = ? AND status IN ({marks.join(", ")})
+                """,
+            params,
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Records the reviewer bot's sign-off on a decision.
+    pub fn set_review_reviewer_approved(self, id: str, reviewer: str) -> Result[bool] {
+        let changed = self.db.execute(
+            "UPDATE review_decisions SET reviewer_approved_by = ? WHERE id = ?",
+            [.Str(reviewer), .Str(id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Links the human approval request opened for a decision and sets its route/status.
+    pub fn set_review_approval(
+        self,
+        id: str,
+        approval_id: str,
+        route: str,
+        status: str,
+    ) -> Result[bool] {
+        let changed = self.db.execute(
+            "UPDATE review_decisions SET approval_id = ?, route = ?, status = ? WHERE id = ? AND status IN ('pending_reviewer', 'pending_human')",
+            [.Str(approval_id), .Str(route), .Str(status), .Str(id)],
+        )?
+        return ok(changed > 0)
+    }
+
+    /// Marks every decision of a task that could still let it land (open ones and, with
+    /// `include_approved`, approved ones) as superseded, except `keep_id`, and returns them as they
+    /// were so the caller can close their approval requests.
+    pub fn supersede_review_decisions(
+        self,
+        task_id: str,
+        keep_id: str?,
+        include_approved: bool,
+    ) -> Result[List[ReviewDecisionRow]] {
+        let statuses = if include_approved {
+            "'pending_reviewer', 'pending_human', 'approved'"
+        } else {
+            "'pending_reviewer', 'pending_human'"
+        }
+        let rows = self.db.query(
+            "SELECT * FROM review_decisions WHERE task_id = ? AND status IN ({statuses})",
+            [.Str(task_id)],
+        )?
+        let out: List[ReviewDecisionRow] = []
+        for r in rows {
+            let d = row_to_review_decision(r)?
+            if let some(k) = keep_id {
+                if d.id == k {
+                    continue
+                }
+            }
+            if self.transition_review_decision(d.id, [d.status], "superseded", none, none)? {
+                out.push(d)
+            }
+        }
+        return ok(out)
+    }
+
+    /// Marks every still-open decision of a task as superseded (except `keep_id`).
+    pub fn supersede_open_review_decisions(
+        self,
+        task_id: str,
+        keep_id: str?,
+    ) -> Result[List[ReviewDecisionRow]] {
+        return self.supersede_review_decisions(task_id, keep_id, false)
+    }
+
+    /// Remembers that review was in force for a group (a `review.toml` took part). Idempotent.
+    pub fn mark_group_review_active(self, group_id: str) -> Result[()] {
+        let _ = self.db.execute(
+            "INSERT OR IGNORE INTO review_groups (group_id, first_seen_at) VALUES (?, ?)",
+            [.Str(group_id), .Str(now_iso())],
+        )?
+        return ok(())
+    }
+
+    /// Whether a `review.toml` was ever seen for this group.
+    pub fn group_review_active(self, group_id: str) -> Result[bool] {
+        let row = self.db.query_one(
+            "SELECT group_id FROM review_groups WHERE group_id = ?",
+            [.Str(group_id)],
+        )?
+        return ok(row.is_some())
+    }
+
+    /// Forgets that review was in force for a group (a human deliberately turning review off).
+    pub fn clear_group_review_active(self, group_id: str) -> Result[()] {
+        let _ = self.db.execute("DELETE FROM review_groups WHERE group_id = ?", [.Str(group_id)])?
+        return ok(())
+    }
+
+    /// Appends a later outcome for a decision.
+    pub fn create_review_outcome(self, o: ReviewOutcomeRow) -> Result[ReviewOutcomeRow] {
+        let created_at = if o.created_at.is_empty() { now_iso() } else { o.created_at }
+        self.db.execute(
+            """
+                INSERT INTO review_outcomes (decision_id, task_id, group_id, outcome, note, recorded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                .Str(o.decision_id),
+                .Str(o.task_id),
+                .Str(o.group_id),
+                .Str(o.outcome),
+                .Str(o.note),
+                .Str(o.recorded_by),
+                .Str(created_at),
+            ],
+        )?
+        let row = self.db.query_one(
+            "SELECT * FROM review_outcomes WHERE id = last_insert_rowid()",
+        )?
+        return match row {
+            some(r) => ok(row_to_review_outcome(r)?)
+            none    => err("review outcome disappeared after insert")
+        }
+    }
+
+    /// Lists outcomes oldest first, optionally for one task.
+    pub fn list_review_outcomes(self, task_id: str? = none) -> Result[List[ReviewOutcomeRow]] {
+        let rows = match task_id {
+            some(t) => self.db.query(
+                "SELECT * FROM review_outcomes WHERE task_id = ? ORDER BY id ASC",
+                [.Str(t)],
+            )?
+            none => self.db.query("SELECT * FROM review_outcomes ORDER BY id ASC")?
+        }
+        let out: List[ReviewOutcomeRow] = []
+        for r in rows {
+            out.push(row_to_review_outcome(r)?)
+        }
+        return ok(out)
+    }
+
+    /// Counts bad outcomes (`revert`, `fixforward`, `incident`) recorded since `since_iso` for
+    /// auto-landed decisions of a group.
+    pub fn count_bad_auto_outcomes(self, group_id: str, since_iso: str) -> Result[int] {
+        let row = self.db.query_one(
+            """
+                SELECT COUNT(*) AS n
+                FROM review_outcomes o
+                JOIN review_decisions d ON d.id = o.decision_id
+                WHERE d.group_id = ? AND d.landed_by = 'auto'
+                  AND o.outcome IN ('revert', 'fixforward', 'incident')
+                  AND o.created_at >= ?
+                """,
+            [.Str(group_id), .Str(since_iso)],
+        )?
+        return match row {
+            some(r) => ok(r.get_int("n")?)
+            none    => ok(0)
+        }
     }
 
     // ---- Room Groups ----

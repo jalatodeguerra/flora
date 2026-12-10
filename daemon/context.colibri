@@ -8,6 +8,7 @@ import core.events
 import core.json_util
 import core.memory
 import harness.harness
+import harness.review_classifier
 import orchestrator.coordinator
 import storage.db
 
@@ -94,6 +95,8 @@ impl DaemonContext {
         mode: str = "local",
         version: str = "0.1.0",
     ) -> DaemonContext {
+        let orch = coordinator.Orchestrator.new(home, config, db, bus)
+        orch.review.set_classifier(review_classifier.provider_classifier(config))
         return DaemonContext {
             home: home,
             config: config,
@@ -104,7 +107,7 @@ impl DaemonContext {
             version: version,
             gatekeeper: approvals.ApprovalGatekeeper.new(home, db, bus),
             drafts: drafts.DraftStore.new(db, bus),
-            orchestrator: coordinator.Orchestrator.new(home, config, db, bus),
+            orchestrator: orch,
             active_cancels: Map[str, harness.CancelFlag](),
         }
     }

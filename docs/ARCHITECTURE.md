@@ -128,7 +128,7 @@ flowchart TD
   - Passing **references** instead of pasting huge specs into messages avoids context bloat and keeps **every bot's prompt cache hot**.
 
 ### 4.4 Shared Task Board (DAG) & Auto-Wake
-- Tasks live in SQLite per Room Group: `id`, `title`, `description`, `room_id`, `assignee_bot`, `reviewer_bot`, `status` (`backlog` | `in_progress` | `in_review` | `blocked` | `done`), `git_branch`, `worktree_path`, and **`depends_on`** links forming a DAG.
+- Tasks live in SQLite per Room Group (what may move one to `done` is decided by risk-based review, see 4.8): `id`, `title`, `description`, `room_id`, `assignee_bot`, `reviewer_bot`, `status` (`backlog` | `in_progress` | `in_review` | `blocked` | `done`), `git_branch`, `worktree_path`, and **`depends_on`** links forming a DAG.
 - **Dependency Auto-Wake:** When `#backend` transitions `T-12` (*"Implement `/v1/invoices` pagination"*) to `done`, `florad` checks dependent tasks — automatically unlocking `T-13` (*"Build Invoices UI pagination"*) and waking `#frontend`'s assignee/lead with the task summary + Blackboard link!
 
 ### 4.5 Anti-Loop Circuit Breakers & Budget Caps
@@ -154,6 +154,56 @@ Multi-bot rooms must never spiral into runaway token burn:
 - **Event & Webhook Triggers (`POST /v1/hooks/<name>`):** In addition to cron schedules, routines can fire on external events (GitHub CI failure/PR webhooks, file watchers, or custom scripts) with shared-secret/HMAC verification.
 - **Human Handoff Pause (`handoff_required`):** Distinct from yes/no approvals — when a bot hits 2FA, login, CAPTCHA, or a manual step, it pauses cleanly in `handoff_required` state instead of looping, and continues once you run `flora resume <id>` (or tap Resume on Desktop/Android).
 
+### 4.8 Risk-Based Review Routing (`review.toml`)
+
+Flora has no merge step: a task *lands* when its status becomes `done` (`TaskBoard.set_status`), the same transition that unlocks dependent tasks. Risk-based review decides, per change, **who must approve that transition**, instead of assuming a human looks at everything (or at nothing). It is off until a `review.toml` exists; with no file, status changes behave exactly as before.
+
+**Flow (hooks in `orchestrator/tasks.colibri`, logic in `orchestrator/review.colibri` + `review_policy.colibri`)**
+
+1. A task enters `in_review`. `florad` snapshots its worktree change. The worktree must be one Flora provisioned (under `<home>/worktrees/`, checked out on `refs/heads/<task.git_branch>`); anything else has no reviewable diff and goes to a human. The content is read through git objects: a throwaway index seeded with the branch commit gets everything added (`git add -A`: committed, uncommitted and untracked files, symlinks as links, nothing opened or followed by Flora), and the resulting tree is diffed against the merge-base with the repo's HEAD. The decision stores the **diff hash** (derived from the merge-base, branch commit and tree ids) and the **branch commit SHA**.
+2. **Deterministic pre-checks** run first and mark the change `high` without asking a model: it touches a `review.toml` or `.flora/` path (any case), CI configuration (`.github/`, `.gitlab-ci*`, ...), a build or dependency manifest or lockfile, or Flora config (`rules.toml`, ...), matches an `always_human` glob or category, contains a secret (the redaction scrubber), adds a binary, unreadable or oversized file, a symlink or submodule, or a new executable, or changes more lines than `max_auto_lines` (a binary counts for at least 500 lines).
+3. Otherwise a classifier model (the policy's `classifier_model`, else the workspace `@fast` alias; never a bot's own settings) gets a short prompt: the owner's plain-English `risk_description`, then the task title, description, changed files and the scrubbed, truncated diff, each inside a data block delimited by a random per-prompt nonce (`BEGIN-<nonce>:<name>` ... `END-<nonce>:<name>`) and declared untrusted data. The whole reply must be exactly one JSON object (optionally in one code fence) `{"tier": "low"|"high", "needs_human": bool, "reasons": [...], "categories": [...]}` with exactly those fields. A missing, failing, malformed or chatty classifier means `high` (fail closed). A category the policy lists as always-human overrides a `low` verdict.
+4. **Routing.** `low` + `auto_land = true` + `humans_required.low = 0` + a reviewer bot assigned: the decision waits for the reviewer bot's sign-off (the reviewer bot setting the task `done`), which lands it with no human, but only if the content (diff hash and branch commit) is exactly the one that was classified (otherwise it is classified again), the reviewer is not the assignee, and auto-landing is not suspended. Everything else opens an `approval_required` request (`tool_name = task_review`, summary with tier and reasons) answered with `flora approve|deny <id>` or `POST /v1/approvals/:id/resolve`: yes lands the task, no sends it back to `in_progress`. A human setting the task `done` themselves counts as the approver (a human is an authenticated owner request, a typed `Actor.Human`; a bot is always `Actor.Bot(name)`, and the names `user`, `system`, `auto`, `review-policy`, `human` cannot be bot names). Any other bot is refused with the reason.
+5. **Approvals are bound to exact content.** An approval covers the diff hash and branch commit it was made for, nothing else. Landing needs an approved decision whose hash and commit equal the current ones; any change (even one line) is judged again, at the `done` gate, when the task re-enters `in_review`, and when a human answers an approval request (a yes on content that changed since the request lands nothing and opens a new request). Leaving `in_review` or `done` without landing supersedes every open or approved decision. The old file/line `scope_growth` test survives only as a hint in the new decision's reasons. Status changes of decisions and approvals are compare-and-set (only from pending), and a unique index allows one open decision per task.
+6. **Monitor and tuning.** Every decision is a row in `review_decisions` (task, diff hash, tier, reasons, categories, source `precheck`/`classifier`/`fail_closed`/`no_diff`, route, status, reviewer sign-off, approver, `landed_by` `auto`|`human`, times). What happened afterwards is recorded with `flora review outcome <task> ok|revert|fixforward|incident` into `review_outcomes`: ground truth to tune the policy on, not review comments. A bad outcome on an *auto-landed* change raises a `review_alert` event and audit entry, shows up in `flora standup` ("Review & Landing"), and suspends auto-landing for that group once `suspend_after_bad_outcomes` (default 1) such outcomes happened in 30 days. Zero-human landing is therefore always paired with a monitor.
+
+**Policy files, least to most specific**
+
+| File | Applies to |
+|---|---|
+| `~/.flora/review.toml` | workspace default |
+| `~/.flora/groups/<group>/review.toml` | one room group |
+| `<repo>/.flora/review.toml` | the repo root; `<repo>/<dir>/.flora/review.toml` applies to paths under `<dir>` |
+
+The repo files are read from the group's **main checkout**, never from a task worktree, so a task cannot loosen the policy it is judged by (and editing a policy file is itself `high`).
+
+```toml
+risk_description = """
+Flora Pay moves money for merchants. The ledger and payout code are expensive to get wrong;
+docs, tests and the marketing site are cheap to fix.
+"""
+auto_land = false          # default false: every change needs a human
+max_auto_lines = 200       # size backstop: bigger changes always need a human
+classifier_model = "@fast" # default: the workspace @fast alias
+suspend_after_bad_outcomes = 1   # 0 disables the pause
+
+[humans_required]          # 0 or 1 (Flora is single-human: larger values mean 1)
+low = 0                    # only honoured when auto_land = true
+high = 1                   # high risk always needs a human
+
+[always_human]
+paths = ["**/ledger/**", "infra/**"]   # globs: * and ? stay in a segment, ** crosses folders,
+                                       # no "/" matches at any depth, trailing "/" = everything below
+categories = ["telemetry"]             # added to the built-ins: billing, payments, auth, credentials,
+                                       # user_data, security, migrations (path keyword match)
+```
+
+**Merge semantics.** Per changed path, files are applied least specific first. A scalar (`auto_land`, `max_auto_lines`, `classifier_model`, `humans_required.*`, `suspend_after_bad_outcomes`) set in a nearer file wins; an unset one is inherited. `risk_description` texts are concatenated, least specific first. The `always_human` lists only grow: a nearer file adds entries, and neither it nor any other file can remove a built-in category. Globs in a nested file are relative to its folder. A task touches many paths, so it is held to the strictest of them: `auto_land` only if every path allows it, the smallest `max_auto_lines`, the highest `humans_required`. The workspace file is a ceiling for every nearer file: a nested file cannot turn `auto_land` on when the workspace turned it off, can only raise `humans_required.*`, can only lower `max_auto_lines`, and cannot disable (0) or raise `suspend_after_bad_outcomes` when the workspace sets it. A `review.toml` that exists but cannot be used (bad TOML, wrong types) fails closed: changes need a human until it is fixed. Once any policy file has been seen for a group, a flag in `review_groups` remembers it, so a policy that later goes missing also fails closed (a human lands changes until the file is back). The review policy files are hard-protected from bot write/edit/shell tools (any case, anywhere under `.flora/`, `<home>/review.toml`, `<home>/groups/*/review.toml`), like `rules.toml`, `flora.db` and `daemon.token`; shell-style globs that could expand to a protected name are refused too.
+
+**Safety defaults.** No `review.toml`: nothing changes. `review.toml` without `auto_land = true`: every change needs a human, and bots cannot move a task to `done`. Tasks without a reviewer bot, or whose reviewer is also the assignee, never auto-land. Bots cannot set `git_branch`/`worktree_path` (only worktree provisioning does), cannot create tasks as `done`/`in_review`, and cannot change a task's reviewer while it is `in_review` or `done`. **The API bearer token (`daemon.token`, `FLORA_API_TOKEN`) is the owner's authority**: whoever holds it can approve and land anything, so it is never passed to bot tool subprocesses (the shell and MCP tools run with a cleared environment; ACP agents get an empty `FLORA_API_TOKEN`) and `daemon.token` is a protected file. An ACP agent that can read your home directory can still read the token file: run such agents with a workspace that does not include it. The diff sent to the classifier is secret-scrubbed and treated as data.
+
+**Surfaces.** `flora review policy [group] [--path P]`, `flora review explain <task>`, `flora review outcome <task> <outcome> [note]`, `flora review stats [group]`; `GET /v1/review/policy`, `GET /v1/review/tasks/:id`, `POST /v1/review/outcomes`, `GET /v1/review/stats`. Schema: migration v3 (`review_decisions`, `review_outcomes`, `review_groups`; no foreign keys, so deleting a task or group does not erase the log or reset the bad-outcome count that suspends auto-landing). The classifier is a plain function on `ReviewService`, wired to the configured provider in `harness/review_classifier.colibri` and faked in `tests/m8_review.colibri`.
+
 ---
 
 ## 5. Repository, Data Directory & Colibri Package Layout
@@ -164,6 +214,7 @@ Multi-bot rooms must never spiral into runaway token burn:
 ├── config.toml                  # Providers, aliases, role model tiers, toolsets, remote profiles, budgets
 ├── USER.md                      # Shared user profile (preferences, coding style, timezone — read-only to bots)
 ├── rules.toml                   # 3-tier policy (allow/ask/never) + plain-English Auto-Review rules
+├── review.toml                  # (optional) risk-based review policy; see 4.8
 ├── flora.db                     # SQLite + FTS5 database
 ├── daemon.token                 # Auto-generated local bearer token
 ├── blueprints/                  # Reusable team TOML templates (fullstack-squad.toml, etc.)
@@ -179,6 +230,7 @@ Multi-bot rooms must never spiral into runaway token burn:
 │       └── workspace/           # Default workspace (or linked repo/worktree)
 ├── groups/
 │   └── payments/
+│       ├── review.toml          # (optional) per-group review policy override
 │       └── blackboard/          # Shared pinned specs (PROJECT.md, locked API_CONTRACT.md, DECISIONS.md)
 └── worktrees/                   # Isolated per-bot/task git worktrees
 ```
@@ -385,6 +437,7 @@ Stored at `~/.flora/flora.db` (local) or `/var/lib/flora/flora.db` (remote):
 - **`drafts`**: `id`, `bot_id`, `thread_id`, `room_id`, `kind` (`patch` | `pr` | `command` | `message` | `custom`), `title`, `body`, `action_payload_json`, `status` (`pending` | `executed` | `discarded`), `created_at`, `resolved_at`
 - **`routines`**: `id`, `bot_id`, `room_id`, `name`, `trigger_type` (`cron` | `interval` | `webhook`), `schedule_expr`, `hook_name`, `hook_secret_hash`, `prompt`, `model_override`, `mode` (`read_only` | `draft_first` | `act`), `quiet_no_reply` (bool), `thread_mode`, `enabled`, `next_run_at`, `last_run_at`
 - **`model_cache`**: `provider_id`, `model_id`, `display_name`, `context_length`, `capabilities_json`, `supported_endpoints_json`, `fetched_at`
+- **`review_decisions`** · **`review_outcomes`** · **`review_groups`**: the risk-based review decision log (per task: diff hash, branch commit, `tier`, reasons, categories, `route`, `status`, reviewer/human approver, `landed_by`) and the outcomes later recorded for landed changes (`ok` | `revert` | `fixforward` | `incident`)
 - **`approvals`** · **`approval_grants`** · **`audit_log`**: pending approvals, scoped grants (`thread`/`bot` + `expires_at`), and immutable audit trail
 
 ---
@@ -405,6 +458,7 @@ Built in Colibri on top of `httpd` (streamed responses + coroutine concurrency):
 | `GET / POST /v1/rooms` · `POST /v1/rooms/:id/members` · `POST /v1/rooms/:id/pause` | Room CRUD, bot membership/roles, pause/resume |
 | `GET / POST /v1/rooms/:id/messages` · `GET /v1/rooms/:id/stream` (SSE) | Multi-bot room feed, send message / cross-room handoff, live SSE stream |
 | `GET / POST / PATCH /v1/tasks` · `POST /v1/tasks/:id/deps` | Shared Task Board + DAG dependencies |
+| `GET /v1/review/policy` · `GET /v1/review/tasks/:id` · `POST /v1/review/outcomes` · `GET /v1/review/stats` | Risk-based review: effective `review.toml` policy, a task's routing decisions, outcome recording, auto-landed vs human stats |
 | `GET / POST /v1/bots/:id/threads` · `PATCH /v1/threads/:id` · `POST /v1/threads/:id/messages` · `POST /v1/threads/:id/resume` · `GET /v1/threads/:id/stream` | Direct bot threads, per-thread model overrides, streaming turns, human handoff resume, cancel |
 | `GET /v1/drafts` · `PATCH /v1/drafts/:id` · `POST /v1/drafts/:id/execute` · `DELETE /v1/drafts/:id` | Draft-First queue: inspect, edit, approve & execute, or discard staged actions |
 | `POST /v1/hooks/:name` | HMAC/token-verified incoming event/webhook trigger endpoint |
@@ -447,6 +501,10 @@ flora task list payments                    # Kanban / dependency tree view
 flora drafts list                           # inspect staged patches, PRs, replies
 flora drafts execute <id>                   # approve & execute (or `flora drafts edit/discard <id>`)
 flora resume <thread-id>                    # resume after completing a human handoff (2FA/login/manual step)
+flora review policy payments --path src/billing/a.rs   # effective review.toml policy for a path
+flora review explain <task-id>              # why a change was routed to a human or auto-landed
+flora review outcome <task-id> revert       # record what happened after landing (ok|revert|fixforward|incident)
+flora review stats                          # auto-landed vs human decisions, outcomes per tier
 flora standup                               # Coordinator rollup across all groups
 flora stats                                 # Token spend + prompt cache hit % by bot/provider
 
@@ -515,6 +573,8 @@ Each milestone produces a clean, tested, runnable slice — no big-bang rewrites
 - **Milestone 6 — Quiet Routines, Event Webhooks & Remote Cloud Deployment**
   - Cron/interval scheduler coroutine (`read_only` / `draft_first` / `act` modes + `NO_REPLY` suppression) + `POST /v1/hooks/:name` HMAC-verified webhook triggers.
   - `flora remote` profile management, `Dockerfile` / `docker-compose.yml`, and remote VPS/Tailscale deployment guide.
+- **Milestone 8 — Risk-Based Review Routing**
+  - `review.toml` policy (workspace, group and per-repo-folder, nearest wins), deterministic pre-checks, fail-closed model classifier, routing at `in_review` -> `done` through the approvals queue, decision log + outcomes (migration v3), `flora review policy|explain|outcome|stats`, standup monitor and auto-land suspension. See 4.8.
 - **Phase 2 / v2 Expansion** *(after v1 CLI + daemon is rock-solid)*
   - **Accessibility-tree-first** persistent browser tool (Muse-inspired), surrogate-credential egress proxy, pluggable `MemoryProvider` interface (Honcho/Mem0), self-authored custom connectors, stale-task/quiet-thread watcher, interactive Pages/deliverable cards, optional Telegram/Discord bridges, **Desktop app**, **Android app**, and **Hybrid Local + Cloud Rooms**.
 

@@ -603,11 +603,20 @@ impl AcpSession {
     /// Spawns the configured ACP harness in `cwd` and completes the `initialize` handshake.
     pub fn connect(cfg: AcpHarnessConfig, cwd: str) -> Result[AcpSession] {
         let spawn_cwd: str? = if cwd.trim().is_empty() { none } else { some(cwd) }
+        // the daemon's bearer token is the owner's authority (it can approve and land changes):
+        // an agent process must never inherit it, whatever the harness config says
+        let env = Map[str, str]()
+        for k in cfg.env_overrides.keys() {
+            env[k] = cfg.env_overrides[k]
+        }
+        if !cfg.clear_env && !env.contains_key("FLORA_API_TOKEN") {
+            env["FLORA_API_TOKEN"] = ""
+        }
         let child = flora_native.pipe_spawn(
             program: cfg.command,
             args: cfg.args,
             cwd: spawn_cwd,
-            env_overrides: cfg.env_overrides,
+            env_overrides: env,
             clear_env: cfg.clear_env,
         )?
 

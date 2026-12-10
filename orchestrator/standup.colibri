@@ -1,6 +1,7 @@
 /// Executive standup digest across one or all Flora room groups.
 import json
 import core.json_util
+import orchestrator.review
 import storage.db
 
 /// Compiled standup digest metrics and Markdown summary.
@@ -15,6 +16,8 @@ pub struct StandupReport {
     pub total_tokens: int
     pub cache_hit_pct: float
     pub estimated_usd: float
+    pub review_auto_landed: int = 0
+    pub review_alerts: int = 0
 }
 
 fn format_fixed(val: float, decimals: int) -> str {
@@ -287,6 +290,31 @@ pub fn generate_standup(fdb: db.FloraDb, group_id_or_name: str?) -> Result[Stand
         }
     }
 
+    let rs = review.review_stats(fdb, gid_opt)?
+    if rs.decisions > 0 {
+        sb.push("\n## Review & Landing\n")
+        sb.push(
+            "- Decisions: {rs.decisions} | Auto-landed: {rs.auto_landed} | Human-approved: {rs.human_approved} | Pending: {rs.pending} | Denied: {rs.denied}\n",
+        )
+        for t in rs.tiers {
+            if t.decisions > 0 {
+                sb.push(
+                    "- {t.tier} risk: {t.decisions} (auto {t.auto_landed}, human {t.human_approved}) | outcomes: ok {t.ok}, revert {t.revert}, fix-forward {t.fixforward}, incident {t.incident}\n",
+                )
+            }
+        }
+        if !rs.bad_auto.is_empty() {
+            sb.push(
+                "- ALERT: {rs.bad_auto.len()} auto-landed change(s) had a bad outcome (auto-landing pauses when the policy's threshold is reached):\n",
+            )
+            let limit = if rs.bad_auto.len() > 5 { 5 } else { rs.bad_auto.len() }
+            for idx in 0..limit {
+                let b = rs.bad_auto[idx]
+                sb.push("  - [{b.task_id}] {b.outcome} {b.note}\n")
+            }
+        }
+    }
+
     let hit_str = format_fixed(cache_hit_pct, 1)
     let usd_str = format_fixed(estimated_usd, 4)
     sb.push("\n## Usage & Spend\n")
@@ -306,6 +334,8 @@ pub fn generate_standup(fdb: db.FloraDb, group_id_or_name: str?) -> Result[Stand
             total_tokens: total_tokens,
             cache_hit_pct: cache_hit_pct,
             estimated_usd: estimated_usd,
+            review_auto_landed: rs.auto_landed,
+            review_alerts: rs.bad_auto.len(),
         },
     )
 }

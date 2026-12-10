@@ -21,8 +21,8 @@ test "M1 migrations create full v1 schema and are idempotent" {
     assert_eq(migrations.current_version(raw_db).expect("initial version"), 0)
 
     let first = migrations.migrate(raw_db).expect("first migrate")
-    assert_eq(first, 2)
-    assert_eq(migrations.current_version(raw_db).expect("latest version"), 2)
+    assert_eq(first, 3)
+    assert_eq(migrations.current_version(raw_db).expect("latest version"), 3)
 
     let second = migrations.migrate(raw_db).expect("second migrate")
     assert_eq(second, 0)
@@ -49,6 +49,9 @@ test "M1 migrations create full v1 schema and are idempotent" {
         "room_groups",
         "room_members",
         "rooms",
+        "review_decisions",
+        "review_groups",
+        "review_outcomes",
         "routines",
         "schema_migrations",
         "task_dependencies",
@@ -713,7 +716,7 @@ test "M1 migration v2 moves native (and empty-engine) bots to mora, leaves acp, 
     )
         .expect("old message")
 
-    assert_eq(migrations.migrate(raw_db).expect("v2"), 1)
+    assert_eq(migrations.migrate_up_to(raw_db, 2).expect("v2"), 1)
     assert_eq(migrations.current_version(raw_db).expect("version"), 2)
     assert_eq(engine_of(raw_db, "old_default"), "mora")
     assert_eq(engine_of(raw_db, "old_native"), "mora")
@@ -728,7 +731,7 @@ test "M1 migration v2 moves native (and empty-engine) bots to mora, leaves acp, 
 
     // an explicit `native` afterwards (the fallback engine) is not touched by a re-run
     insert_bot_row(raw_db, "new_native", some("native"))
-    assert_eq(migrations.migrate(raw_db).expect("again"), 0)
+    assert_eq(migrations.migrate_up_to(raw_db, 2).expect("again"), 0)
     assert_eq(engine_of(raw_db, "new_native"), "native")
 }
 
@@ -787,4 +790,38 @@ test "M1 messages remember the tool error flag; FloraDb creates bots with their 
     assert(!ms[1].is_error)
     let hits = fdb.recall_messages(bot.id, "boom", 5).expect("recall")
     assert(hits.len() <= 1)
+}
+
+test "M1 migration v3 adds the review decision log on top of an existing v2 database" {
+    let raw_db = sqlite.open_memory().expect("open memory sqlite")
+    defer {
+        let _ = raw_db.close()
+    }
+    assert_eq(migrations.migrate_up_to(raw_db, 2).expect("v2"), 2)
+    raw_db.execute(
+        "INSERT INTO room_groups (id, name, created_at) VALUES ('g1', 'payments', 't')",
+    )
+        .expect("group")
+    raw_db.execute(
+        "INSERT INTO tasks (id, group_id, title, created_at, updated_at) VALUES ('t1', 'g1', 'x', 't', 't')",
+    )
+        .expect("task")
+    assert_eq(migrations.migrate(raw_db).expect("v3"), 1)
+    assert_eq(migrations.current_version(raw_db).expect("version"), 3)
+    raw_db.execute(
+        "INSERT INTO review_decisions (id, task_id, group_id, tier, created_at) VALUES ('d1', 't1', 'g1', 'low', 't')",
+    )
+        .expect("decision")
+    let row = raw_db
+        .query_one("SELECT status, route, needs_human FROM review_decisions WHERE id = 'd1'")
+        .expect("query")
+        .expect("row")
+    assert_eq(row.get_str("status").expect("status"), "pending_human")
+    assert_eq(row.get_str("route").expect("route"), "human")
+    assert_eq(row.get_int("needs_human").expect("needs_human"), 1)
+    raw_db.execute(
+        "INSERT INTO review_outcomes (decision_id, task_id, outcome, created_at) VALUES ('d1', 't1', 'ok', 't')",
+    )
+        .expect("outcome")
+    assert_eq(migrations.migrate(raw_db).expect("again"), 0)
 }

@@ -386,6 +386,40 @@ fn dispatch_wakeups(ctx: context.DaemonContext, wakeups: List[rooms.WakeupAction
     }
 }
 
+/// Tells each room whose task was unlocked by `done_task` reaching `done`, and wakes the
+/// assignee when `should_dispatch` is set.
+pub fn announce_unlocked(
+    ctx: context.DaemonContext,
+    done_task: db.TaskRecord,
+    unlocked: List[db.TaskRecord],
+    should_dispatch: bool,
+) -> Result[()] {
+    for ut in unlocked {
+        if let some(rid) = ut.room_id {
+            let mut prefix = ""
+            if let some(abid) = ut.assignee_bot_id {
+                if let some(assignee) = ctx.db.get_bot_by_id(abid)? {
+                    prefix = "@{assignee.name} "
+                }
+            }
+            let msg = "{prefix}Task '{ut.title}' ({ut.id}) is unlocked because prerequisite '{done_task.title}' ({done_task.id}) is now done."
+            let post_res = ctx.orchestrator.rooms.post_message(
+                rid,
+                "system",
+                none,
+                none,
+                msg,
+                0,
+                true,
+            )?
+            if should_dispatch && !post_res.wakeups.is_empty() {
+                dispatch_wakeups(ctx, post_res.wakeups)
+            }
+        }
+    }
+    return ok(())
+}
+
 // ---- 1. Room Groups ----
 
 fn handle_list_groups(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
@@ -1080,7 +1114,7 @@ fn handle_patch_task(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         let (updated, unl) = match ctx.orchestrator.tasks.set_status(
             task_id,
             new_status,
-            "user",
+            .Human,
         ) {
             ok(pair) => pair
             err(e)   => return err(httpd.fail(400, e.message()))
@@ -1088,29 +1122,7 @@ fn handle_patch_task(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         current = updated
         unlocked = unl
 
-        for ut in unlocked {
-            if let some(rid) = ut.room_id {
-                let mut prefix = ""
-                if let some(abid) = ut.assignee_bot_id {
-                    if let some(assignee) = ctx.db.get_bot_by_id(abid)? {
-                        prefix = "@{assignee.name} "
-                    }
-                }
-                let msg = "{prefix}Task '{ut.title}' ({ut.id}) is unlocked because prerequisite '{current.title}' ({current.id}) is now done."
-                let post_res = ctx.orchestrator.rooms.post_message(
-                    rid,
-                    "system",
-                    none,
-                    none,
-                    msg,
-                    0,
-                    true,
-                )?
-                if should_dispatch && !post_res.wakeups.is_empty() {
-                    dispatch_wakeups(ctx, post_res.wakeups)
-                }
-            }
-        }
+        announce_unlocked(ctx, current, unlocked, should_dispatch)?
     }
 
     let unlocked_vals: List[json.Value] = []
@@ -1239,6 +1251,8 @@ fn standup_to_json(rep: standup.StandupReport) -> json.Value {
     out.set_int("total_tokens", rep.total_tokens)
     out.set_float("cache_hit_pct", rep.cache_hit_pct)
     out.set_float("estimated_usd", rep.estimated_usd)
+    out.set_int("review_auto_landed", rep.review_auto_landed)
+    out.set_int("review_alerts", rep.review_alerts)
     return out.build()
 }
 

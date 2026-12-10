@@ -1,0 +1,46 @@
+/// Wires the risk-based review classifier (`orchestrator.review`) to the configured providers.
+import core.config
+import harness.native_loop
+import providers.provider
+import providers.registry
+
+const CLASSIFIER_TIMEOUT_SECS: float = 30.0
+const CLASSIFIER_MAX_TOKENS: int = 400
+
+/// A classifier call `(model, system, prompt) -> reply text` that resolves `model` (an `@alias`
+/// or `provider/model`) like the Auto-Review fast model is resolved, and runs one non-streaming
+/// turn with no tools. Errors (no key, HTTP failure, ...) are returned, never hidden: the caller
+/// fails closed.
+pub fn provider_classifier(cfg: config.FloraConfig) -> fn(str, str, str) -> Result[str] {
+    return fn(model: str, system: str, prompt: str) -> Result[str] {
+        let resolved = config.resolve_alias(cfg, model)
+        let (parsed_pid, model_id) = registry.parse_model_ref(resolved)
+        let mut pid = parsed_pid
+        let mid = model_id
+        if pid.is_empty() {
+            let (dpid, _dmodel) = registry.parse_model_ref(
+                config.resolve_alias(cfg, cfg.default_model),
+            )
+            pid = dpid
+        }
+        if pid.is_empty() {
+            return err("cannot tell which provider serves '{model}'")
+        }
+        let (spec, api_key) = native_loop.resolve_provider_spec(cfg, pid)
+        if api_key.is_none() && native_loop.is_default_remote_url(spec) {
+            return err("no API key for provider '{pid}'")
+        }
+        let req = provider.TurnRequest {
+            provider_id: spec.id,
+            model_id: mid,
+            thread_id: "review-classifier",
+            system_frozen: system,
+            tools: [],
+            history: [provider.ChatMsg.user(prompt)],
+            max_tokens: some(CLASSIFIER_MAX_TOKENS),
+            temperature: some(0.0),
+        }
+        let res = registry.execute_turn(spec, api_key, req, CLASSIFIER_TIMEOUT_SECS, fn(_ev) {})?
+        return ok(res.text)
+    }
+}

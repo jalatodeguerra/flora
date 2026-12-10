@@ -5,7 +5,9 @@ import core.events
 import core.json_util
 import core.memory
 import core.redaction
+import core.types
 import orchestrator.blackboard
+import orchestrator.review
 import orchestrator.rooms
 import orchestrator.tasks
 import storage.db
@@ -107,6 +109,31 @@ pub class Orchestrator {
     pub blackboard: blackboard.BlackboardManager
     pub tasks: tasks.TaskBoard
     pub rooms: rooms.RoomRouter
+    pub review: review.ReviewService
+}
+
+/// Names that stand for the human owner or for Flora itself in approvals, audit logs and review
+/// decisions. No bot may carry one.
+pub fn is_reserved_bot_name(name: str) -> bool {
+    let n = name.trim().to_lower()
+    return n == "user" || n == "system" || n == "auto" || n == "review-policy" || n == "human"
+}
+
+/// Why a bot may not change a task's reviewer, or none: not while the task is under review or
+/// already landed (a bot must not pick who signs off its own change).
+fn reviewer_change_refused(task: db.TaskRecord, new_reviewer: str?) -> str? {
+    if new_reviewer != task.reviewer_bot_id && (task.status == "in_review" || task.status == "done") {
+        return some("the reviewer of a task in {task.status} cannot be changed by a bot")
+    }
+    return none
+}
+
+/// What happened when a human answered a risk-based review approval request.
+pub struct ReviewResolution {
+    pub task: db.TaskRecord
+    pub unlocked: List[db.TaskRecord]
+    pub landed: bool
+    pub message: str
 }
 
 impl Orchestrator {
@@ -118,15 +145,101 @@ impl Orchestrator {
         bus: events.EventBus,
         daily_usd_limit: float? = none,
     ) -> Orchestrator {
+        let rv = review.ReviewService.new(home, db, bus)
         return Orchestrator {
             home: home,
             config: config,
             db: db,
             bus: bus,
             blackboard: blackboard.BlackboardManager.new(home, db, bus),
-            tasks: tasks.TaskBoard.new(db, bus),
+            tasks: tasks.TaskBoard.new(db, bus, some(rv)),
             rooms: rooms.RoomRouter.new(db, bus, daily_usd_limit),
+            review: rv,
         }
+    }
+
+    /// Follows up on a human's answer to a risk-based review approval request (the approval row
+    /// itself is already resolved; only the authenticated owner can answer it, so `by` acts as a
+    /// human): a yes lands the task (`done`) only if its content is exactly what the human was
+    /// shown (same diff hash and branch commit); if it changed since the request, the old decision
+    /// is superseded and a fresh decision and approval request replace it. A no sends the task
+    /// back to `in_progress`. `none` when the approval is not a review one (or was already
+    /// settled).
+    pub fn resolve_review_approval(
+        self,
+        approval_id: str,
+        approved: bool,
+        by: str,
+    ) -> Result[ReviewResolution?] {
+        let d = match self.review.decision_for_approval(approval_id)? {
+            some(x) => x
+            none    => return ok(none)
+        }
+        let task = match self.db.get_task(d.task_id)? {
+            some(t) => t
+            none    => return ok(none)
+        }
+        let human: types.Actor = .Human
+        if !approved {
+            let _ = self.review.mark_denied(task, d, by)?
+            let mut current = task
+            if task.status == "in_review" {
+                let (t2, _) = self.tasks.set_status(task.id, "in_progress", human)?
+                current = t2
+            }
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: current,
+                        unlocked: [],
+                        landed: false,
+                        message: "denied: task {task.id} goes back to in_progress",
+                    },
+                ),
+            )
+        }
+        if let some(why) = self.review.content_changed_since(task, d)? {
+            let _ = self.review.supersede(d)?
+            let nd = self.review.reevaluate(task, human)?
+            let apr = match nd {
+                some(x) => x.approval_id or "(none)"
+                none    => "(none)"
+            }
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: task,
+                        unlocked: [],
+                        landed: false,
+                        message: "not landed: {why}; a new review was opened (approval {apr})",
+                    },
+                ),
+            )
+        }
+        let _ = self.review.mark_approved(task, d, by)?
+        if task.status == "done" {
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: task,
+                        unlocked: [],
+                        landed: true,
+                        message: "approved",
+                    },
+                ),
+            )
+        }
+        let (updated, unlocked) = self.tasks.set_status(task.id, "done", human, some(d.diff_hash))?
+        return ok(
+            some(
+                ReviewResolution {
+                    task: updated,
+                    unlocked: unlocked,
+                    landed: true,
+                    message: "approved: task {task.id} is done",
+                },
+            ),
+        )
     }
 
     fn require_coordinator(self, bot_id: str) -> Result[db.BotRecord] {
@@ -410,27 +523,25 @@ impl Orchestrator {
                 }
                 none => current.reviewer_bot_id
             }
+            if let some(why) = reviewer_change_refused(current, new_reviewer) {
+                return ok(tool.err_out(why))
+            }
             let _ = self.db.assign_task(task_id, new_assignee, new_reviewer)?
             if let some(refreshed) = self.db.get_task(task_id)? {
                 current = refreshed
             }
         }
 
-        let branch_arg = json_util.get_str(args, "git_branch")
-        let wt_arg = json_util.get_str(args, "worktree_path")
-        if branch_arg.is_some() || wt_arg.is_some() {
-            let new_branch = branch_arg or current.git_branch
-            let new_wt = wt_arg or current.worktree_path
-            let _ = self.db.update_task_git(task_id, new_branch, new_wt)?
-            if let some(refreshed) = self.db.get_task(task_id)? {
-                current = refreshed
-            }
+        // `git_branch` and `worktree_path` are set only by worktree provisioning; a bot cannot
+        // point a task (and so its review) at a different checkout.
+        if json_util.get_str(args, "git_branch").is_some() || json_util.get_str(args, "worktree_path").is_some() {
+            return ok(tool.err_out("git_branch and worktree_path are managed by Flora and cannot be changed by a bot"))
         }
 
         let mut unlocked: List[db.TaskRecord] = []
         let mut wakeups: List[rooms.WakeupAction] = []
         if let some(new_status) = json_util.get_str(args, "status") {
-            let (updated, unl) = match self.tasks.set_status(task_id, new_status, ctx.bot_name) {
+            let (updated, unl) = match self.tasks.set_status(task_id, new_status, .Bot(name: ctx.bot_name)) {
                 ok(pair) => pair
                 err(e)   => return ok(tool.err_out(e.message()))
             }
@@ -474,6 +585,9 @@ impl Orchestrator {
                 }
                 if name.is_empty() {
                     return ok(tool.err_out("bot name must not be empty"))
+                }
+                if is_reserved_bot_name(name) {
+                    return ok(tool.err_out("'{name}' is a reserved name (it stands for a human or Flora itself) and cannot be a bot name"))
                 }
                 let role = (json_util.get_str(args, "role") or "implementer").trim().to_lower()
                 let display_name = json_util.get_str(args, "display_name") or name
@@ -893,6 +1007,13 @@ impl Orchestrator {
                 }
                 let desc = json_util.get_str(args, "description") or ""
                 let status = json_util.get_str(args, "status") or "backlog"
+                let norm_status = status.trim().to_lower()
+                if norm_status == "done" || norm_status == "in_review" {
+                    return ok(tool.err_out("a task cannot be created as {norm_status}: create it and move it there with set_status, which goes through review"))
+                }
+                if json_util.get_str(args, "git_branch").is_some() || json_util.get_str(args, "worktree_path").is_some() {
+                    return ok(tool.err_out("git_branch and worktree_path are managed by Flora and cannot be set by a bot"))
+                }
                 let created = match self.tasks.create_task(
                     g.id,
                     title,
@@ -900,9 +1021,9 @@ impl Orchestrator {
                     room_id_opt,
                     assignee_opt,
                     reviewer_opt,
-                    status,
-                    json_util.get_str(args, "git_branch"),
-                    json_util.get_str(args, "worktree_path"),
+                    norm_status,
+                    none,
+                    none,
                     some(ctx.bot_name),
                 ) {
                     ok(t)  => t
@@ -970,6 +1091,9 @@ impl Orchestrator {
                     }
                     none => cur.reviewer_bot_id
                 }
+                if let some(why) = reviewer_change_refused(cur, reviewer_opt) {
+                    return ok(tool.err_out(why))
+                }
                 let _ = self.db.assign_task(tid, assignee_opt, reviewer_opt)?
                 let updated = self.db.get_task(tid)?.expect("task exists")
                 ok(tool.ok_out(json_util.stable_encode(task_to_json(updated))))
@@ -1006,7 +1130,7 @@ impl Orchestrator {
                     some(s) => s
                     none    => return ok(tool.err_out("manage_task set_status requires 'status'"))
                 }
-                let (updated, unlocked) = match self.tasks.set_status(tid, st, ctx.bot_name) {
+                let (updated, unlocked) = match self.tasks.set_status(tid, st, .Bot(name: ctx.bot_name)) {
                     ok(pair) => pair
                     err(e)   => return ok(tool.err_out(e.message()))
                 }
@@ -1025,21 +1149,9 @@ impl Orchestrator {
                 out.set_list("wakeups", w_vals)
                 ok(tool.ok_out(out.to_stable_json()))
             }
-            "set_git" => {
-                let tid = match json_util.get_str(args, "task_id") {
-                    some(s) => s
-                    none    => return ok(tool.err_out("manage_task set_git requires 'task_id'"))
-                }
-                let cur = match self.db.get_task(tid)? {
-                    some(tk) => tk
-                    none     => return ok(tool.err_out("task not found: {tid}"))
-                }
-                let branch = json_util.get_str(args, "git_branch") or cur.git_branch
-                let wt = json_util.get_str(args, "worktree_path") or cur.worktree_path
-                let _ = self.db.update_task_git(tid, branch, wt)?
-                let updated = self.db.get_task(tid)?.expect("task exists")
-                ok(tool.ok_out(json_util.stable_encode(task_to_json(updated))))
-            }
+            "set_git" => ok(
+                tool.err_out("git_branch and worktree_path are managed by Flora and cannot be set by a bot"),
+            )
             _ => ok(tool.err_out("unsupported manage_task action '{action}'"))
         }
     }

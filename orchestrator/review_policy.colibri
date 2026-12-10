@@ -1,0 +1,1066 @@
+/// Risk-based review policy: `review.toml` loading and nesting, glob and category matching,
+/// deterministic pre-checks, and the "did the scope grow since approval" test.
+///
+/// A policy decides, per change, who must approve it. Files are layered, least to most specific:
+///
+/// 1. `<home>/review.toml` (workspace default)
+/// 2. `<home>/groups/<group>/review.toml` (per room group)
+/// 3. `<repo>/.flora/review.toml` (repo root), then `<repo>/<dir>/.flora/review.toml` for every
+///    folder on the way down to a changed path, so a nested file applies to paths under its folder
+///
+/// Merge rules: a scalar (`auto_land`, `max_auto_lines`, `classifier_model`, `humans_required.*`,
+/// `suspend_after_bad_outcomes`) set in a nearer file wins; one it leaves out is inherited.
+/// `risk_description` texts are concatenated, least specific first. The `always_human` lists only
+/// grow (a nearer file adds to them and can never remove an entry or a built-in category).
+/// A task touches many paths; each path gets its own merged policy and the task is held to the
+/// strictest of them (`auto_land` only if every path allows it, the smallest `max_auto_lines`,
+/// the highest `humans_required`, the union of the `always_human` lists).
+import fs
+import json
+import path
+import toml
+import core.glob
+
+/// Largest value `humans_required.*` can take. Flora is a single-human workspace, so asking for
+/// more than one approval means one.
+pub const MAX_HUMANS: int = 1
+
+/// Default size backstop: a change touching more lines than this always needs a human.
+pub const DEFAULT_MAX_AUTO_LINES: int = 200
+
+/// Categories that always need a human unless a policy file adds to them.
+pub fn default_categories() -> List[str] {
+    return [
+        "billing",
+        "payments",
+        "auth",
+        "credentials",
+        "user_data",
+        "security",
+        "migrations",
+    ]
+}
+
+/// Path keywords (lower case, substring match) behind a category name. An unknown category name
+/// is its own keyword, so `always_human.categories = ["telemetry"]` flags paths containing it.
+pub fn category_keywords(category: str) -> List[str] {
+    let c = category.trim().to_lower()
+    return match c {
+        "billing"     => ["billing", "invoice", "subscription", "pricing"]
+        "payments"    => ["payment", "stripe", "checkout", "refund", "payout"]
+        "payment"     => ["payment", "stripe", "checkout", "refund", "payout"]
+        "auth"        => [
+            "auth",
+            "login",
+            "logout",
+            "signin",
+            "signup",
+            "session",
+            "oauth",
+            "sso",
+            "password",
+            "jwt",
+        ]
+        "login"       => ["login", "logout", "signin", "signup", "password", "session"]
+        "credentials" => [
+            "secret",
+            "credential",
+            "keyring",
+            "apikey",
+            "api_key",
+            ".env",
+            ".pem",
+            "id_rsa",
+            "token",
+        ]
+        "secrets"     => ["secret", "credential", ".env", ".pem", "id_rsa", "apikey", "api_key"]
+        "user_data"   => [
+            "user_data",
+            "userdata",
+            "pii",
+            "gdpr",
+            "privacy",
+            "personal",
+            "customer_data",
+        ]
+        "security"    => [
+            "security",
+            "crypto",
+            "encrypt",
+            "permission",
+            "acl",
+            "csrf",
+            "cors",
+            "sandbox",
+            "sanitiz",
+        ]
+        "migrations"  => ["migration", "migrate", "schema.sql", "alembic"]
+        _             => [c]
+    }
+}
+
+/// The merged policy for a change.
+pub struct ReviewPolicy {
+    pub risk_description: str = ""
+    pub always_human_paths: List[str] = []
+    pub always_human_categories: List[str] = []
+    pub auto_land: bool = false
+    pub max_auto_lines: int = DEFAULT_MAX_AUTO_LINES
+    pub humans_low: int = 0
+    pub humans_high: int = 1
+    pub classifier_model: str = ""
+    pub suspend_after_bad: int = 1
+    /// The `review.toml` files that contributed, least specific first (empty: built-in defaults).
+    pub sources: List[str] = []
+}
+
+/// The built-in policy used when no `review.toml` exists: nothing auto-lands.
+pub fn default_policy() -> ReviewPolicy {
+    return ReviewPolicy {
+        risk_description: "",
+        always_human_paths: [],
+        always_human_categories: default_categories(),
+        auto_land: false,
+        max_auto_lines: DEFAULT_MAX_AUTO_LINES,
+        humans_low: 0,
+        humans_high: 1,
+        classifier_model: "",
+        suspend_after_bad: 1,
+        sources: [],
+    }
+}
+
+/// What one `review.toml` sets; `none` means "inherit".
+pub struct PolicyLayer {
+    pub source: str
+    pub risk_description: str? = none
+    pub auto_land: bool? = none
+    pub max_auto_lines: int? = none
+    pub humans_low: int? = none
+    pub humans_high: int? = none
+    pub classifier_model: str? = none
+    pub suspend_after_bad: int? = none
+    pub paths: List[str] = []
+    pub categories: List[str] = []
+    /// The workspace file (`<home>/review.toml`): its scalars are ceilings that no nearer file can
+    /// loosen (see `merge_layers`).
+    pub ceiling: bool = false
+}
+
+/// A changed file in a task's diff.
+pub struct FileChange {
+    pub path: str
+    pub added: int = 0
+    pub removed: int = 0
+    /// Not text (git reports no line counts), unreadable or too large to review.
+    pub binary: bool = false
+    /// A symbolic link, a submodule or another entry that is not a plain file.
+    pub special: bool = false
+    /// A new file that is executable, or a file that became executable.
+    pub executable: bool = false
+}
+
+/// Result of the deterministic checks that run before any model is asked.
+pub struct PreCheck {
+    pub high: bool
+    pub reasons: List[str]
+    pub categories: List[str]
+}
+
+// ---- Globs ----
+
+fn segments_match(pat: List[str], pi: int, segs: List[str], si: int) -> bool {
+    if pi == pat.len() {
+        return si == segs.len()
+    }
+    if pat[pi] == "**" {
+        // `**` takes zero or more whole segments
+        let mut k = si
+        while k <= segs.len() {
+            if segments_match(pat, pi + 1, segs, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si >= segs.len() {
+        return false
+    }
+    if !glob.segment_match(pat[pi], segs[si]) {
+        return false
+    }
+    return segments_match(pat, pi + 1, segs, si + 1)
+}
+
+/// Matches a repo-relative path against a glob. `*` and `?` stay inside one path segment, `**`
+/// spans folders. A pattern with no `/` matches at any depth (`*.sql` is `**/*.sql`), and one
+/// ending in `/` matches everything below that folder. Matching ignores case (a policy on
+/// `Billing/` also covers `billing/`).
+pub fn glob_match(pattern: str, file_path: str) -> bool {
+    let mut pat = pattern.trim().to_lower()
+    if pat.is_empty() {
+        return false
+    }
+    while pat.starts_with("./") {
+        pat = pat[2..pat.len()]
+    }
+    if pat.starts_with("/") {
+        pat = pat[1..pat.len()]
+    }
+    if pat.ends_with("/") {
+        pat = "{pat}**"
+    }
+    if !pat.contains("/") {
+        pat = "**/{pat}"
+    }
+    let pat_segs = pat.split("/").filter(fn(s) => !s.is_empty())
+    let segs = file_path.to_lower().split("/").filter(fn(s) => !s.is_empty())
+    return segments_match(pat_segs, 0, segs, 0)
+}
+
+/// Re-roots a glob written in a nested `review.toml` (relative to its folder) so it can be
+/// matched against repo-relative paths.
+pub fn rebase_glob(prefix: str, pattern: str) -> str {
+    let pre = prefix.trim_matches("/")
+    let mut pat = pattern.trim()
+    if pre.is_empty() {
+        return pat
+    }
+    while pat.starts_with("./") {
+        pat = pat[2..pat.len()]
+    }
+    if pat.starts_with("/") {
+        pat = pat[1..pat.len()]
+    }
+    if !pat.contains("/") || pat.ends_with("/") && !pat[0..pat.len() - 1].contains("/") {
+        return "{pre}/**/{pat}"
+    }
+    return "{pre}/{pat}"
+}
+
+// ---- Loading ----
+
+fn str_list(root: json.Value, table: str, key: str) -> Result[List[str]] {
+    let out: List[str] = []
+    let tbl = match root.get(table) {
+        some(t) => t
+        none    => return ok(out)
+    }
+    let raw = match tbl.get(key) {
+        some(v) => v
+        none    => return ok(out)
+    }
+    let items = match raw.as_list() {
+        some(l) => l
+        none    => return err("{table}.{key} must be a list of strings")
+    }
+    for item in items {
+        match item.as_str() {
+            some(s) => {
+                let t = s.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+            none => return err("{table}.{key} must be a list of strings")
+        }
+    }
+    return ok(out)
+}
+
+fn opt_bool(v: json.Value, key: str) -> Result[bool?] {
+    return match v.get(key) {
+        some(x) => match x.as_bool() {
+            some(b) => ok(some(b))
+            none    => err("{key} must be true or false")
+        }
+        none => ok(none)
+    }
+}
+
+fn opt_count(v: json.Value, key: str, min: int) -> Result[int?] {
+    return match v.get(key) {
+        some(x) => match x.as_int() {
+            some(n) => if n < min {
+                err("{key} must be at least {min}")
+            } else {
+                ok(some(n))
+            }
+            none => err("{key} must be an integer")
+        }
+        none => ok(none)
+    }
+}
+
+fn clamp_humans(n: int?) -> int? {
+    return match n {
+        some(v) => some(if v > MAX_HUMANS { MAX_HUMANS } else { v })
+        none    => none
+    }
+}
+
+/// Reads one `review.toml`. `rel_prefix` is the folder the file applies to, relative to the repo
+/// root (empty for workspace, group and repo-root files); its globs are re-rooted under it.
+/// `none` when the file does not exist; an error when it exists but cannot be used (callers fail
+/// closed on that).
+pub fn load_layer(file: str, rel_prefix: str) -> Result[PolicyLayer?] {
+    if !fs.is_file(file) {
+        return ok(none)
+    }
+    let raw = fs.read(file)?
+    let root = match toml.parse(raw) {
+        ok(v)  => v
+        err(_) => return err("{file}: not valid TOML")
+    }
+    let layer = match read_layer(root, file, rel_prefix) {
+        ok(l)  => l
+        err(e) => return err("{file}: {e.message()}")
+    }
+    return ok(some(layer))
+}
+
+fn read_layer(root: json.Value, file: str, rel_prefix: str) -> Result[PolicyLayer] {
+    let mut desc: str? = none
+    if let some(d) = root.get("risk_description") {
+        match d.as_str() {
+            some(s) => {
+                if !s.trim().is_empty() {
+                    desc = some(s.trim())
+                }
+            }
+            none => return err("risk_description must be text")
+        }
+    }
+    let mut model: str? = none
+    if let some(m) = root.get("classifier_model") {
+        match m.as_str() {
+            some(s) => {
+                if !s.trim().is_empty() {
+                    model = some(s.trim())
+                }
+            }
+            none => return err("classifier_model must be text")
+        }
+    }
+    let auto_land = opt_bool(root, "auto_land")?
+    let max_lines = opt_count(root, "max_auto_lines", 0)?
+    let suspend = opt_count(root, "suspend_after_bad_outcomes", 0)?
+
+    let mut low: int? = none
+    let mut high: int? = none
+    if let some(h) = root.get("humans_required") {
+        low = clamp_humans(opt_count(h, "low", 0)?)
+        high = clamp_humans(opt_count(h, "high", 0)?)
+    }
+
+    let raw_paths = str_list(root, "always_human", "paths")?
+    let globs: List[str] = []
+    for g in raw_paths {
+        globs.push(rebase_glob(rel_prefix, g))
+    }
+    let cats: List[str] = []
+    for c in str_list(root, "always_human", "categories")? {
+        cats.push(c.to_lower())
+    }
+    return ok(
+        PolicyLayer {
+            source: file,
+            risk_description: desc,
+            auto_land: auto_land,
+            max_auto_lines: max_lines,
+            humans_low: low,
+            humans_high: high,
+            classifier_model: model,
+            suspend_after_bad: suspend,
+            paths: globs,
+            categories: cats,
+        },
+    )
+}
+
+fn push_unique(into: List[str], items: List[str]) {
+    for i in items {
+        if !into.contains(i) {
+            into.push(i)
+        }
+    }
+}
+
+/// Applies layers least specific first: nearer scalars win, lists grow, descriptions concatenate.
+/// The workspace file (`ceiling`) is a ceiling for every nearer file: a nearer file cannot turn
+/// `auto_land` on when the workspace turned it off, can only raise `humans_required.*`, can only
+/// lower `max_auto_lines`, and cannot disable (0) or raise `suspend_after_bad_outcomes` when the
+/// workspace sets it.
+pub fn merge_layers(layers: List[PolicyLayer]) -> ReviewPolicy {
+    let base = default_policy()
+    let descs: List[str] = []
+    let paths: List[str] = []
+    let cats: List[str] = base.always_human_categories
+    let sources: List[str] = []
+    let mut auto_land = base.auto_land
+    let mut max_lines = base.max_auto_lines
+    let mut low = base.humans_low
+    let mut high = base.humans_high
+    let mut model = base.classifier_model
+    let mut suspend = base.suspend_after_bad
+    let mut ws_auto: bool? = none
+    let mut ws_lines: int? = none
+    let mut ws_low: int? = none
+    let mut ws_high: int? = none
+    let mut ws_suspend: int? = none
+    for l in layers {
+        sources.push(l.source)
+        if let some(d) = l.risk_description {
+            descs.push(d)
+        }
+        if l.ceiling {
+            ws_auto = l.auto_land
+            ws_lines = l.max_auto_lines
+            ws_low = l.humans_low
+            ws_high = l.humans_high
+            ws_suspend = l.suspend_after_bad
+        }
+        if let some(a) = l.auto_land {
+            if !(ws_auto == some(false) && !l.ceiling) {
+                auto_land = a
+            }
+        }
+        if let some(n) = l.max_auto_lines {
+            max_lines = n
+            if !l.ceiling {
+                if let some(c) = ws_lines {
+                    if n > c {
+                        max_lines = c
+                    }
+                }
+            }
+        }
+        if let some(n) = l.humans_low {
+            low = n
+            if !l.ceiling {
+                if let some(c) = ws_low {
+                    if n < c {
+                        low = c
+                    }
+                }
+            }
+        }
+        if let some(n) = l.humans_high {
+            high = n
+            if !l.ceiling {
+                if let some(c) = ws_high {
+                    if n < c {
+                        high = c
+                    }
+                }
+            }
+        }
+        if let some(m) = l.classifier_model {
+            model = m
+        }
+        if let some(n) = l.suspend_after_bad {
+            suspend = n
+            if !l.ceiling {
+                if let some(c) = ws_suspend {
+                    if c > 0 && (n == 0 || n > c) {
+                        suspend = c
+                    }
+                }
+            }
+        }
+        push_unique(paths, l.paths)
+        push_unique(cats, l.categories)
+    }
+    return ReviewPolicy {
+        risk_description: descs.join("\n\n"),
+        always_human_paths: paths,
+        always_human_categories: cats,
+        auto_land: auto_land,
+        max_auto_lines: max_lines,
+        humans_low: low,
+        humans_high: if high < 1 { 1 } else { high },
+        classifier_model: model,
+        suspend_after_bad: suspend,
+        sources: sources,
+    }
+}
+
+/// Files and folders a `review.toml` can live in for one path, least specific first, as
+/// `(file, rel_prefix)` pairs. `rel_path` is repo-relative; none means "the repo root only".
+pub fn candidate_files(
+    home: str,
+    group_name: str?,
+    repo_path: str?,
+    rel_path: str?,
+) -> List[(str, str)] {
+    let out: List[(str, str)] = []
+    out.push((path.join(home, "review.toml"), ""))
+    if let some(g) = group_name {
+        let gs = g.trim()
+        if !gs.is_empty() && !gs.contains("/") && !gs.contains("..") && !gs.contains("\\") {
+            out.push((path.join(path.join(path.join(home, "groups"), gs), "review.toml"), ""))
+        }
+    }
+    if let some(repo) = repo_path {
+        let root = path.normalize(repo.trim())
+        out.push((path.join(path.join(root, ".flora"), "review.toml"), ""))
+        if let some(rp) = rel_path {
+            let segs = rp.split("/").filter(fn(s) => !s.is_empty() && s != "." && s != "..")
+            let mut prefix = ""
+            // every folder above the file, not the file itself
+            let mut i = 0
+            while i + 1 < segs.len() {
+                prefix = if prefix.is_empty() { segs[i] } else { "{prefix}/{segs[i]}" }
+                let dir = path.join(root, prefix)
+                out.push((path.join(path.join(dir, ".flora"), "review.toml"), prefix))
+                i += 1
+            }
+        }
+    }
+    return out
+}
+
+fn load_cached(
+    cache: Map[str, PolicyLayer?],
+    file: str,
+    prefix: str,
+) -> Result[PolicyLayer?] {
+    if let some(hit) = cache.get(file) {
+        return ok(hit)
+    }
+    let loaded = load_layer(file, prefix)?
+    cache[file] = loaded
+    return ok(loaded)
+}
+
+fn merge_for(
+    cache: Map[str, PolicyLayer?],
+    home: str,
+    group_name: str?,
+    repo_path: str?,
+    rel_path: str?,
+) -> Result[ReviewPolicy] {
+    let layers: List[PolicyLayer] = []
+    let ws_file = path.join(home, "review.toml")
+    for (file, prefix) in candidate_files(home, group_name, repo_path, rel_path) {
+        if let some(l) = load_cached(cache, file, prefix)? {
+            if file == ws_file {
+                layers.push(PolicyLayer { ceiling: true, ..l })
+            } else {
+                layers.push(l)
+            }
+        }
+    }
+    return ok(merge_layers(layers))
+}
+
+/// Strictest combination of two merged policies (see the module comment).
+pub fn stricter(a: ReviewPolicy, b: ReviewPolicy) -> ReviewPolicy {
+    let paths: List[str] = []
+    push_unique(paths, a.always_human_paths)
+    push_unique(paths, b.always_human_paths)
+    let cats: List[str] = []
+    push_unique(cats, a.always_human_categories)
+    push_unique(cats, b.always_human_categories)
+    let sources: List[str] = []
+    push_unique(sources, a.sources)
+    push_unique(sources, b.sources)
+    let parts: List[str] = []
+    for chunk in a.risk_description.split("\n\n") {
+        if !chunk.trim().is_empty() && !parts.contains(chunk) {
+            parts.push(chunk)
+        }
+    }
+    for chunk in b.risk_description.split("\n\n") {
+        if !chunk.trim().is_empty() && !parts.contains(chunk) {
+            parts.push(chunk)
+        }
+    }
+    let desc = parts.join("\n\n")
+    let suspend = if a.suspend_after_bad == 0 {
+        b.suspend_after_bad
+    } else if b.suspend_after_bad == 0 {
+        a.suspend_after_bad
+    } else if a.suspend_after_bad < b.suspend_after_bad {
+        a.suspend_after_bad
+    } else {
+        b.suspend_after_bad
+    }
+    return ReviewPolicy {
+        risk_description: desc,
+        always_human_paths: paths,
+        always_human_categories: cats,
+        auto_land: a.auto_land && b.auto_land,
+        max_auto_lines: if a.max_auto_lines < b.max_auto_lines {
+            a.max_auto_lines
+        } else {
+            b.max_auto_lines
+        },
+        humans_low: if a.humans_low > b.humans_low { a.humans_low } else { b.humans_low },
+        humans_high: if a.humans_high > b.humans_high { a.humans_high } else { b.humans_high },
+        classifier_model: if a.classifier_model.is_empty() {
+            b.classifier_model
+        } else {
+            a.classifier_model
+        },
+        suspend_after_bad: suspend,
+        sources: sources,
+    }
+}
+
+/// The policy that governs a set of changed paths: each path is merged with the files above it
+/// and the task is held to the strictest. With no paths it is the policy of the repo root.
+/// `repo_path` is the repo's main checkout, never a task worktree (a task cannot loosen the
+/// policy it is judged by).
+pub fn resolve_for_paths(
+    home: str,
+    group_name: str?,
+    repo_path: str?,
+    rel_paths: List[str],
+) -> Result[ReviewPolicy] {
+    let cache = Map[str, PolicyLayer?]()
+    if rel_paths.is_empty() {
+        return merge_for(cache, home, group_name, repo_path, none)
+    }
+    let mut acc = merge_for(cache, home, group_name, repo_path, some(rel_paths[0]))?
+    let mut i = 1
+    while i < rel_paths.len() {
+        let one = merge_for(cache, home, group_name, repo_path, some(rel_paths[i]))?
+        acc = stricter(acc, one)
+        i += 1
+    }
+    return ok(acc)
+}
+
+/// Whether a review policy applies at all: at least one `review.toml` took part. With none, Flora
+/// behaves as it did before risk-based review existed.
+pub fn is_active(p: ReviewPolicy) -> bool => !p.sources.is_empty()
+
+/// Number of humans that must approve a change of this tier. One human always, unless the
+/// policy turns `auto_land` on and the tier is `low` with `humans_required.low = 0`.
+pub fn humans_needed(p: ReviewPolicy, tier: str) -> int {
+    if tier == "high" {
+        return if p.humans_high < 1 { 1 } else { p.humans_high }
+    }
+    if !p.auto_land {
+        return 1
+    }
+    return p.humans_low
+}
+
+// ---- Pre-checks ----
+
+/// Whether a path is one of the policy files (or sits in a `.flora` folder), ignoring case.
+pub fn is_policy_file(file_path: str) -> bool {
+    let segs = file_path.to_lower().split("/").filter(fn(s) => !s.is_empty())
+    if segs.is_empty() {
+        return false
+    }
+    if segs[segs.len() - 1] == "review.toml" {
+        return true
+    }
+    for s in segs {
+        if s == ".flora" {
+            return true
+        }
+    }
+    return false
+}
+
+/// File names (lower case) of CI configuration, build scripts and dependency manifests or
+/// lockfiles: changing them changes what runs or what is installed, so a human looks.
+fn sensitive_names() -> List[str] {
+    return [
+        "jenkinsfile",
+        "azure-pipelines.yml",
+        "azure-pipelines.yaml",
+        "bitbucket-pipelines.yml",
+        "appveyor.yml",
+        ".travis.yml",
+        ".drone.yml",
+        ".gitlab-ci.yml",
+        "cloudbuild.yaml",
+        "cloudbuild.yml",
+        "buildkite.yml",
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "cargo.toml",
+        "cargo.lock",
+        "build.rs",
+        "go.mod",
+        "go.sum",
+        "requirements.txt",
+        "pipfile",
+        "pipfile.lock",
+        "poetry.lock",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "tox.ini",
+        "gemfile",
+        "gemfile.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "gradle.properties",
+        "composer.json",
+        "composer.lock",
+        "makefile",
+        "gnumakefile",
+        "cmakelists.txt",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        ".gitmodules",
+        ".gitattributes",
+        "colibri.toml",
+        "colibri.lock",
+        "colibri.rust.lock",
+        "rules.toml",
+        "flora.db",
+        "daemon.token",
+        "config.toml",
+        ".env",
+    ]
+}
+
+/// Why a path is sensitive regardless of its content (CI config, build and dependency files,
+/// Flora and policy config), or none.
+pub fn sensitive_path_reason(file_path: str) -> str? {
+    let lower = file_path.to_lower()
+    let segs = lower.split("/").filter(fn(s) => !s.is_empty())
+    if segs.is_empty() {
+        return none
+    }
+    let base = segs[segs.len() - 1]
+    let mut i = 0
+    while i + 1 < segs.len() {
+        let d = segs[i]
+        if d == ".github" || d == ".circleci" || d == ".buildkite" || d == ".husky" || d == ".githooks"
+            || d == ".gitlab" || d == ".flora" {
+            return some("{file_path} is CI, hook or Flora configuration")
+        }
+        i += 1
+    }
+    if base.starts_with(".gitlab-ci") || base.starts_with("dockerfile") || base.starts_with(".env")
+        || base.starts_with("requirements") && base.ends_with(".txt")
+        || base.ends_with(".csproj") || base.ends_with(".sln") || base.ends_with(".gemspec")
+        || base.starts_with("docker-compose") {
+        return some("{file_path} is a build, dependency or environment file")
+    }
+    if sensitive_names().contains(base) {
+        return some("{file_path} is a build, dependency, lockfile or Flora config file")
+    }
+    return none
+}
+
+/// Deterministic checks that mark a change `high` without asking a model: it touches the policy
+/// files, CI, build or dependency manifests, matches an `always_human` glob or category keyword,
+/// carries a secret, adds binaries, symlinks or executables, or is larger than `max_auto_lines`.
+/// `secret_kinds` lists what the diff scrubber found in the patch.
+pub fn pre_check(policy: ReviewPolicy, files: List[FileChange], secret_kinds: List[str]) -> PreCheck {
+    let reasons: List[str] = []
+    let cats: List[str] = []
+    let mut total = 0
+    for f in files {
+        total += f.added + f.removed
+        if is_policy_file(f.path) {
+            reasons.push("touches review policy file {f.path}")
+            if !cats.contains("policy") {
+                cats.push("policy")
+            }
+        }
+        if let some(why) = sensitive_path_reason(f.path) {
+            if !is_policy_file(f.path) {
+                reasons.push(why)
+            }
+            if !cats.contains("config") {
+                cats.push("config")
+            }
+        }
+        if f.binary {
+            reasons.push("{f.path} is binary, unreadable or too large to review")
+            if !cats.contains("binary") {
+                cats.push("binary")
+            }
+        }
+        if f.special {
+            reasons.push("{f.path} is a symlink or submodule")
+            if !cats.contains("symlink") {
+                cats.push("symlink")
+            }
+        }
+        if f.executable {
+            reasons.push("{f.path} is a new or newly executable file")
+            if !cats.contains("executable") {
+                cats.push("executable")
+            }
+        }
+        for g in policy.always_human_paths {
+            if glob_match(g, f.path) {
+                reasons.push("{f.path} matches always-human path '{g}'")
+                break
+            }
+        }
+        let lower = f.path.to_lower()
+        for c in policy.always_human_categories {
+            let mut hit: str? = none
+            for kw in category_keywords(c) {
+                if !kw.is_empty() && lower.contains(kw) {
+                    hit = some(kw)
+                    break
+                }
+            }
+            if let some(kw) = hit {
+                reasons.push("{f.path} is in always-human category '{c}' (matches '{kw}')")
+                if !cats.contains(c) {
+                    cats.push(c)
+                }
+            }
+        }
+    }
+    if !secret_kinds.is_empty() {
+        reasons.push("diff contains secrets ({secret_kinds.join(", ")})")
+        if !cats.contains("credentials") {
+            cats.push("credentials")
+        }
+    }
+    if total > policy.max_auto_lines {
+        reasons.push("{total} changed lines exceeds max_auto_lines {policy.max_auto_lines}")
+    }
+    return PreCheck { high: !reasons.is_empty(), reasons: reasons, categories: cats }
+}
+
+// ---- Scope growth (re-approval) ----
+
+/// Whether a diff grew beyond what was approved: a file the approval did not cover, or
+/// materially more lines (more than a quarter above the approved count, and at least 20 lines).
+/// Returns the reason when it did.
+pub fn scope_growth(
+    approved_files: List[str],
+    approved_lines: int,
+    now_files: List[str],
+    now_lines: int,
+) -> str? {
+    for f in now_files {
+        if !approved_files.contains(f) {
+            return some("new file outside the approved paths: {f}")
+        }
+    }
+    let slack = if approved_lines / 4 > 20 { approved_lines / 4 } else { 20 }
+    if now_lines > approved_lines + slack {
+        return some("{now_lines} changed lines, up from the {approved_lines} approved")
+    }
+    return none
+}
+
+// ---- Tests ----
+
+fn layer(file: str) -> PolicyLayer => PolicyLayer { source: file }
+
+test "glob_match covers *, **, ?, bare names and folders" {
+    assert(glob_match("*.sql", "db/migrations/001.sql"))
+    assert(glob_match("**/billing/**", "src/billing/invoice.rs"))
+    assert(glob_match("src/*.rs", "src/main.rs"))
+    assert(!glob_match("src/*.rs", "src/deep/main.rs"))
+    assert(glob_match("src/**/main.rs", "src/main.rs"))
+    assert(glob_match("src/**/main.rs", "src/a/b/main.rs"))
+    assert(glob_match("docs/", "docs/a/b.md"))
+    assert(!glob_match("docs/", "src/docs.md"))
+    assert(glob_match("file?.txt", "file1.txt"))
+    assert(!glob_match("file?.txt", "file12.txt"))
+    assert(glob_match("Makefile", "sub/dir/Makefile"))
+    assert(!glob_match("", "a"))
+}
+
+test "rebase_glob roots nested patterns under their folder" {
+    assert_eq(rebase_glob("", "*.sql"), "*.sql")
+    assert_eq(rebase_glob("services/pay", "*.sql"), "services/pay/**/*.sql")
+    assert_eq(rebase_glob("services/pay", "db/*.sql"), "services/pay/db/*.sql")
+    assert_eq(rebase_glob("services/pay", "vendor/"), "services/pay/**/vendor/")
+    assert(glob_match(rebase_glob("services/pay", "*.sql"), "services/pay/a/b.sql"))
+    assert(!glob_match(rebase_glob("services/pay", "*.sql"), "services/other/b.sql"))
+}
+
+test "merge_layers: nearer scalars win, lists grow, descriptions concatenate, defaults stay" {
+    let ws = PolicyLayer {
+        source: "ws",
+        risk_description: some("A payments product."),
+        auto_land: some(false),
+        max_auto_lines: some(100),
+        humans_high: some(1),
+        paths: ["infra/**"],
+        categories: ["telemetry"],
+    }
+    let near = PolicyLayer {
+        source: "docs",
+        risk_description: some("Docs are low risk."),
+        auto_land: some(true),
+        paths: ["docs/secrets/**"],
+        categories: ["telemetry", "billing"],
+    }
+    let p = merge_layers([ws, near])
+    assert(p.auto_land)
+    assert_eq(p.max_auto_lines, 100)
+    assert_eq(p.risk_description, "A payments product.\n\nDocs are low risk.")
+    assert_eq(p.always_human_paths, ["infra/**", "docs/secrets/**"])
+    assert(p.always_human_categories.contains("auth"))
+    assert(p.always_human_categories.contains("telemetry"))
+    assert_eq(p.sources, ["ws", "docs"])
+    let none_p = merge_layers([])
+    assert(!none_p.auto_land)
+    assert(!is_active(none_p))
+    assert(is_active(p))
+    let _ = layer("x")
+}
+
+test "humans_needed: high always needs one, low needs none only with auto_land" {
+    let mut p = default_policy()
+    assert_eq(humans_needed(p, "low"), 1)
+    assert_eq(humans_needed(p, "high"), 1)
+    p = ReviewPolicy { auto_land: true, ..p }
+    assert_eq(humans_needed(p, "low"), 0)
+    assert_eq(humans_needed(p, "high"), 1)
+    p = ReviewPolicy { humans_low: 1, ..p }
+    assert_eq(humans_needed(p, "low"), 1)
+}
+
+test "stricter takes the tightest scalars and the union of lists" {
+    let a = ReviewPolicy { auto_land: true, max_auto_lines: 500, always_human_paths: ["a/**"], sources: ["x"] }
+    let b = ReviewPolicy { auto_land: false, max_auto_lines: 50, always_human_paths: ["b/**"], humans_low: 1, sources: ["y"] }
+    let s = stricter(a, b)
+    assert(!s.auto_land)
+    assert_eq(s.max_auto_lines, 50)
+    assert_eq(s.humans_low, 1)
+    assert_eq(s.always_human_paths, ["a/**", "b/**"])
+    assert_eq(s.sources, ["x", "y"])
+}
+
+test "pre_check: paths, categories, policy files, secrets and size" {
+    let mut p = default_policy()
+    p = ReviewPolicy { always_human_paths: ["infra/**"], max_auto_lines: 10, ..p }
+    let clean = pre_check(p, [FileChange { path: "docs/readme.md", added: 3, removed: 1 }], [])
+    assert(!clean.high)
+    assert(clean.reasons.is_empty())
+
+    let by_glob = pre_check(p, [FileChange { path: "infra/dns.tf", added: 1 }], [])
+    assert(by_glob.high)
+    assert(by_glob.reasons[0].contains("always-human path"))
+
+    let by_cat = pre_check(p, [FileChange { path: "src/billing/invoice.rs", added: 1 }], [])
+    assert(by_cat.high)
+    assert(by_cat.categories.contains("billing"))
+
+    let login = pre_check(p, [FileChange { path: "web/Login.tsx", added: 1 }], [])
+    assert(login.categories.contains("auth"))
+
+    let mig = pre_check(p, [FileChange { path: "db/migrations/003.sql", added: 1 }], [])
+    assert(mig.categories.contains("migrations"))
+
+    let pol = pre_check(p, [FileChange { path: "app/.flora/review.toml", added: 1 }], [])
+    assert(pol.high)
+    assert(pol.categories.contains("policy"))
+
+    let sec = pre_check(p, [FileChange { path: "a.txt", added: 1 }], ["PRIVATE_KEY"])
+    assert(sec.high)
+    assert(sec.categories.contains("credentials"))
+
+    let big = pre_check(p, [FileChange { path: "a.txt", added: 8, removed: 4 }], [])
+    assert(big.high)
+    assert(big.reasons[0].contains("max_auto_lines"))
+}
+
+test "scope_growth: new files and materially more lines re-open review, small growth does not" {
+    assert(scope_growth(["a", "b"], 100, ["a"], 100).is_none())
+    assert(scope_growth(["a", "b"], 100, ["a", "b"], 120).is_none())
+    assert(scope_growth(["a"], 100, ["a", "c"], 100).is_some())
+    assert(scope_growth(["a"], 100, ["a"], 140).is_some())
+    assert(scope_growth(["a"], 4, ["a"], 20).is_none())
+    assert(scope_growth(["a"], 4, ["a"], 40).is_some())
+}
+
+test "review.toml loading: nesting, rebasing, nearest wins, repo root of the main checkout" {
+    let tmp = fs.make_temp_dir("flora_rp_").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let home = path.join(tmp, "home")
+    let repo = path.join(tmp, "repo")
+    fs.create_dir(home).expect("home")
+    fs.create_dir(path.join(home, "groups")).expect("groups")
+    fs.create_dir(path.join(path.join(home, "groups"), "payments")).expect("group dir")
+    fs.create_dir(path.join(repo, "docs")).expect("repo docs")
+    fs.create_dir(path.join(repo, ".flora")).expect("repo flora")
+    fs.create_dir(path.join(path.join(repo, "docs"), ".flora")).expect("docs flora")
+
+    fs.write(
+        path.join(home, "review.toml"),
+        "risk_description = \"Payments product.\"\nmax_auto_lines = 150\n[humans_required]\nlow = 0\nhigh = 5\n",
+    )
+        .expect("ws")
+    fs.write(
+        path.join(path.join(path.join(home, "groups"), "payments"), "review.toml"),
+        "auto_land = false\n[always_human]\npaths = [\"infra/**\"]\n",
+    )
+        .expect("group")
+    fs.write(
+        path.join(path.join(repo, ".flora"), "review.toml"),
+        "[always_human]\ncategories = [\"telemetry\"]\n",
+    )
+        .expect("repo")
+    fs.write(
+        path.join(path.join(path.join(repo, "docs"), ".flora"), "review.toml"),
+        "auto_land = true\nrisk_description = \"Docs only.\"\n[always_human]\npaths = [\"*.secret.md\"]\n",
+    )
+        .expect("docs")
+
+    let docs = resolve_for_paths(home, some("payments"), some(repo), ["docs/guide.md"]).expect("docs")
+    assert(docs.auto_land)
+    assert_eq(docs.max_auto_lines, 150)
+    assert_eq(docs.humans_high, 1)
+    assert_eq(docs.risk_description, "Payments product.\n\nDocs only.")
+    assert(docs.always_human_paths.contains("infra/**"))
+    assert(docs.always_human_paths.contains("docs/**/*.secret.md"))
+    assert(docs.always_human_categories.contains("telemetry"))
+    assert_eq(docs.sources.len(), 4)
+
+    // a task touching docs and src is held to the strictest: src has no auto_land
+    let both = resolve_for_paths(
+        home,
+        some("payments"),
+        some(repo),
+        ["docs/guide.md", "src/lib.rs"],
+    )
+        .expect("both")
+    assert(!both.auto_land)
+    assert(both.always_human_paths.contains("docs/**/*.secret.md"))
+
+    // no files at all: defaults, inactive
+    let empty = resolve_for_paths(path.join(tmp, "nohome"), none, none, []).expect("empty")
+    assert(!is_active(empty))
+    assert(!empty.auto_land)
+}
+
+test "review.toml that cannot be used is an error, not a silent default" {
+    let tmp = fs.make_temp_dir("flora_rp_bad_").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    fs.write(path.join(tmp, "review.toml"), "auto_land = \"yes\"\n").expect("write")
+    assert(resolve_for_paths(tmp, none, none, []).is_err())
+    fs.write(path.join(tmp, "review.toml"), "this is = = not toml").expect("write")
+    assert(resolve_for_paths(tmp, none, none, []).is_err())
+    fs.write(path.join(tmp, "review.toml"), "max_auto_lines = -3\n").expect("write")
+    assert(resolve_for_paths(tmp, none, none, []).is_err())
+}

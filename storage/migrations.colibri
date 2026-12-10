@@ -253,8 +253,69 @@ ALTER TABLE messages ADD COLUMN is_error INTEGER NOT NULL DEFAULT 0;
 UPDATE bots SET engine = 'mora' WHERE engine = 'native' OR TRIM(engine) = '';
 """
 
+/// v3: risk-based review routing. `review_decisions` is the decision log (one row per routing
+/// decision for a task: the exact diff hash and branch commit it covers, tier, reasons, route, who
+/// approved, when) and `review_outcomes` records what happened to a landed change later (`ok`,
+/// `revert`, `fixforward`, `incident`), the ground truth the policy is tuned on. Both are additive:
+/// nothing existing changes. They are keyed by task and group ids but deliberately carry no
+/// foreign keys: deleting a task or a group must not erase the decision log or reset the
+/// bad-outcome count that suspends auto-landing. `review_groups` remembers which groups ever had a
+/// `review.toml`, so a policy that later goes missing fails closed instead of switching review off.
+/// At most one decision per task can be open (pending) at a time.
+const V3_SQL = """
+CREATE TABLE IF NOT EXISTS review_decisions (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    diff_hash TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL,
+    needs_human INTEGER NOT NULL DEFAULT 1,
+    reasons_json TEXT NOT NULL DEFAULT '[]',
+    categories_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'classifier',
+    classifier_model TEXT,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    lines_changed INTEGER NOT NULL DEFAULT 0,
+    policy_sources_json TEXT NOT NULL DEFAULT '[]',
+    auto_land INTEGER NOT NULL DEFAULT 0,
+    route TEXT NOT NULL DEFAULT 'human',
+    status TEXT NOT NULL DEFAULT 'pending_human',
+    reviewer_approved_by TEXT,
+    approval_id TEXT,
+    approved_by TEXT,
+    landed_by TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS review_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    group_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    recorded_by TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_groups (
+    group_id TEXT PRIMARY KEY,
+    first_seen_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_decisions_task ON review_decisions(task_id);
+CREATE INDEX IF NOT EXISTS idx_review_decisions_group ON review_decisions(group_id);
+CREATE INDEX IF NOT EXISTS idx_review_decisions_approval ON review_decisions(approval_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_decisions_one_open
+    ON review_decisions(task_id) WHERE status IN ('pending_reviewer', 'pending_human');
+CREATE INDEX IF NOT EXISTS idx_review_outcomes_decision ON review_outcomes(decision_id);
+CREATE INDEX IF NOT EXISTS idx_review_outcomes_group ON review_outcomes(group_id);
+"""
+
 fn migrations_list() -> List[(int, str)] {
-    return [(1, V1_SQL), (2, V2_SQL)]
+    return [(1, V1_SQL), (2, V2_SQL), (3, V3_SQL)]
 }
 
 /// Applies all pending schema migrations idempotently and returns the count applied.
