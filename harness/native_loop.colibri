@@ -436,6 +436,7 @@ pub fn db_messages_to_chat_history(rows: List[db.MessageRecord]) -> List[provide
                 reasoning_content: m.reasoning_content,
                 tool_calls: tcs,
                 tool_call_id: m.tool_call_id,
+                is_error: m.is_error,
             },
         )
     }

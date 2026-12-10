@@ -54,6 +54,8 @@ pub struct ChatMsg {
     pub tool_calls: List[types.ToolCall] = []
     pub tool_call_id: str? = none
     pub name: str? = none
+    /// A tool result that reported an error.
+    pub is_error: bool = false
 }
 
 impl ChatMsg {

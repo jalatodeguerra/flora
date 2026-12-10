@@ -63,6 +63,8 @@ pub struct MessageRecord {
     pub tool_call_id: str? = none
     pub model_used: str? = none
     pub usage_json: str? = none
+    /// A tool result that reported an error (so a replay sends it as one).
+    pub is_error: bool = false
     pub created_at: str = ""
 }
 
@@ -344,6 +346,7 @@ fn row_to_message(row: sqlite.Row) -> Result[MessageRecord] {
             tool_call_id: row.get_opt_str("tool_call_id")?,
             model_used: row.get_opt_str("model_used")?,
             usage_json: row.get_opt_str("usage_json")?,
+            is_error: row.get_int("is_error")? != 0,
             created_at: row.get_str("created_at")?,
         },
     )
@@ -901,6 +904,7 @@ impl FloraDb {
             tool_call_id: msg.tool_call_id,
             model_used: msg.model_used,
             usage_json: msg.usage_json,
+            is_error: msg.is_error,
             created_at: created_at,
         }
 
@@ -909,8 +913,8 @@ impl FloraDb {
                 INSERT INTO messages (
                     id, thread_id, room_id, sender_type, sender_bot_id, from_room_id,
                     role, content, reasoning_content, tool_calls_json, tool_call_id,
-                    model_used, usage_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model_used, usage_json, is_error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             [
                 .Str(stored.id),
@@ -926,6 +930,7 @@ impl FloraDb {
                 opt_str_val(stored.tool_call_id),
                 opt_str_val(stored.model_used),
                 opt_str_val(stored.usage_json),
+                bool_val(stored.is_error),
                 .Str(stored.created_at),
             ],
         )?
@@ -972,7 +977,7 @@ impl FloraDb {
                 SELECT m.id, m.thread_id, m.room_id, m.sender_type, m.sender_bot_id,
                        m.from_room_id, m.role, m.content, m.reasoning_content,
                        m.tool_calls_json, m.tool_call_id, m.model_used, m.usage_json,
-                       m.created_at, bm25(messages_fts) AS rank
+                       m.is_error, m.created_at, bm25(messages_fts) AS rank
                 FROM messages_fts
                 JOIN messages m ON m.rowid = messages_fts.rowid
                 LEFT JOIN threads t ON t.id = m.thread_id
