@@ -89,7 +89,7 @@ pub fn ensure_coordinator_bot(
             role: "coordinator",
             is_coordinator: true,
             profile_dir: profile_dir,
-            engine: "native",
+            engine: "mora",
             provider_id: provider_id,
             model: model,
             fast_model: some(fast_model),

@@ -168,6 +168,8 @@ fn client_test1_approval_and_cache(
     create_b.set_str("role", "implementer")
     create_b.set_str("model", "deepseek/deepseek-chat")
     create_b.set_str("approval_policy", "strict")
+    // this test drives Flora's own loop (its tool names are `write_file` / `run_shell`); mora is the default
+    create_b.set_str("engine", "native")
     let bot_resp = http
         .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
         .expect("POST /v1/bots")

@@ -546,7 +546,7 @@ fn ensure_blueprint_bot(
             role: role,
             is_coordinator: is_coord,
             profile_dir: profile_dir,
-            engine: "native",
+            engine: "mora",
             provider_id: provider_id,
             model: resolved_model,
             toolset: toolset,

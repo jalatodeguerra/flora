@@ -247,7 +247,7 @@ Authentication & Catalog:
 
 Bots & Conversations:
   bot create <name> [--model M] [--fast-model F] [--role R] [--toolset T]
-                    [--engine native|acp] [--harness H] [--workspace W] [--policy strict|balanced|auto]
+                    [--engine mora|native|acp] [--harness H] [--workspace W] [--policy strict|balanced|auto]
   bot list                                             List configured bots
   bot set-model <bot> <model>                          Set model for one bot
   bot set-model [--role R | --bots a,b | --room R | --all] <model> Bulk-update bot models
