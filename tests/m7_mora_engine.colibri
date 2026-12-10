@@ -4,6 +4,7 @@
 import fs
 import httpd
 import json
+import os
 import path
 import core.approvals
 import core.config
@@ -299,6 +300,37 @@ fn args2(k1: str, v1: str, k2: str, v2: str) -> json.Value {
     return b.build()
 }
 
+/// An answer that calls several tools in one message.
+fn multi_call(items: List[(str, str, json.Value)]) -> List[str] {
+    let parts: List[str] = []
+    let mut i = 0
+    for (id, name, args) in items {
+        let encoded = json_util.stable_encode(json.Value.str(json_util.stable_encode(args)))
+        parts.push(
+            "{{\"index\":{i},\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{encoded}}}}}",
+        )
+        i += 1
+    }
+    return [
+        chunk("{{\"role\":\"assistant\",\"tool_calls\":[{parts.join(",")}]}}", ""),
+        chunk(
+            "{{}}",
+            "tool_calls",
+            "{{\"prompt_tokens\":50,\"completion_tokens\":10,\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":50}}",
+        ),
+    ]
+}
+
+/// The `tool` rows of the thread by call id.
+fn tool_row(ms: List[db.MessageRecord], id: str) -> db.MessageRecord {
+    for m in ms {
+        if m.role == "tool" && m.tool_call_id == some(id) {
+            return m
+        }
+    }
+    panic("no tool row for {id}")
+}
+
 fn tool_names_in(body: str) -> List[str] {
     let names: List[str] = []
     let v = json.parse(body).expect("request body is json")
@@ -500,6 +532,257 @@ test "M7 mora engine: hard [never] rules, workspace confinement and the toolset"
             && names.contains("ls"),
     )
     assert(!names.contains("bash") && !names.contains("write") && !names.contains("edit"))
+}
+
+// ---- review fixes ----
+
+test "M7 mora engine: `~` paths resolve as mora resolves them and cannot leave the workspace" {
+    let script = [
+        multi_call(
+            [
+                ("p1", "read", args1("path", "~/x.txt")),
+                ("p2", "read", args1("path", "~/../outside.txt")),
+                ("p3", "read", args1("path", "~")),
+                ("p4", "ls", args1("path", "~")),
+                ("p5", "grep", args2("pattern", "secret", "path", "~")),
+                ("p6", "find", args2("pattern", "*", "path", "~/..")),
+                ("p7", "write", args2("path", "~/../planted.txt", "content", "pwned")),
+                (
+                    "p8",
+                    "edit",
+                    json.parse(r#"{"path":"~/x.txt","old_text":"secret","new_text":"x"}"#)
+                        .expect("json"),
+                ),
+                ("p9", "grep", args2("pattern", "secret", "glob", "~/*.txt")),
+            ],
+        ),
+        say("done", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_tilde_", script, "mora", "auto", "coding")
+    defer teardown(r)
+    let home = path.join(r.tmp, "home")
+    fs.create_dir(home).expect("home")
+    fs.write(path.join(home, "x.txt"), "homesecret").expect("home file")
+    fs.write(path.join(r.tmp, "outside.txt"), "outsidesecret").expect("outside file")
+    let old_home = os.env("HOME")
+    os.set_env("HOME", home)
+    defer {
+        if let some(h) = old_home {
+            os.set_env("HOME", h)
+        } else {
+            os.unset_env("HOME")
+        }
+    }
+
+    let o = turn(r, "peek", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let ms = rows(r)
+    for id in ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"] {
+        let c = tool_row(ms, id).content
+        assert(!c.contains("secret"), "{id}: {c}")
+        assert(c.contains("escapes workspace") || c.contains("Blocked by hard policy"), "{id}: {c}")
+    }
+    assert(!fs.exists(path.join(r.tmp, "planted.txt")))
+    assert_eq(fs.read(path.join(home, "x.txt")).expect("untouched"), "homesecret")
+}
+
+test "M7 mora engine: when `~` is inside the workspace the call runs on the vetted absolute path" {
+    let script = [
+        call("w1", "write", args2("path", "~/note.txt", "content", "via tilde\n")),
+        say("ok", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_tilde_in_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let old_home = os.env("HOME")
+    os.set_env("HOME", r.workspace)
+    defer {
+        if let some(h) = old_home {
+            os.set_env("HOME", h)
+        } else {
+            os.unset_env("HOME")
+        }
+    }
+    let o = turn(r, "write", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    assert_eq(fs.read(path.join(r.workspace, "note.txt")).expect("note"), "via tilde\n")
+}
+
+test "M7 mora engine: bash runs with Flora's environment allowlist and a capped timeout" {
+    let script = [
+        call("b1", "bash", args1("command", "env")),
+        call(
+            "b2",
+            "bash",
+            json.parse(r#"{"command":"echo capped","timeout":99999}"#).expect("json"),
+        ),
+        say("ok", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_env_", script, "mora", "auto", "coding")
+    defer teardown(r)
+    os.set_env("FLORA_M7_PLAIN", "plain-value-777")
+    os.set_env("SSH_AUTH_SOCK", "/tmp/flora-m7-agent.sock")
+    os.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/flora-m7-dbus")
+    os.set_env("GPG_AGENT_INFO", "/tmp/flora-m7-gpg")
+    defer {
+        os.unset_env("FLORA_M7_PLAIN")
+        os.unset_env("SSH_AUTH_SOCK")
+        os.unset_env("DBUS_SESSION_BUS_ADDRESS")
+        os.unset_env("GPG_AGENT_INFO")
+    }
+    let o = turn(r, "env", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let env_out = tool_row(rows(r), "b1").content
+    assert(env_out.contains("PATH="), env_out)
+    for gone in ["plain-value-777", "flora-m7-agent", "flora-m7-dbus", "flora-m7-gpg"] {
+        assert(!env_out.contains(gone), gone)
+    }
+    // a capped call still runs
+    assert(tool_row(rows(r), "b2").content.contains("capped"))
+    let over = json.parse(r#"{"command":"x","timeout":99999,"background":false}"#).expect("json")
+    let capped = mora_loop.capped_bash_args(over).expect("capped")
+    assert(capped.contains("\"timeout\":300"), capped)
+    assert(capped.contains("\"command\":\"x\""), capped)
+    assert(mora_loop.capped_bash_args(args1("command", "x")).is_none())
+    let under = json.parse(r#"{"command":"x","timeout":300}"#).expect("json")
+    assert(mora_loop.capped_bash_args(under).is_none())
+    let as_text = json.parse(r#"{"command":"x","timeout":"5000"}"#).expect("json")
+    assert(mora_loop.capped_bash_args(as_text).is_some())
+}
+
+test "M7 mora engine: a cancel during a batch's approval phase leaves a result row for every call" {
+    let script = [
+        multi_call(
+            [
+                ("k1", "bash", args1("command", "echo one > one.txt")),
+                ("k2", "bash", args1("command", "echo two > two.txt")),
+                ("k3", "bash", args1("command", "echo three > three.txt")),
+            ],
+        ),
+        say("unused", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_cancel_batch_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let (res_sub, res_ch) = r.bus.subscribe()
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer {
+        r.bus.unsubscribe(res_sub)
+        r.bus.unsubscribe(obs_sub)
+    }
+    let cancel = harness.CancelFlag.new()
+    // cancel while the first approval is open, then deny it
+    let resolver = go cancel_on_first_approval(r, res_ch, cancel)
+    let o = turn(r, "do three things", cancel)
+    resolver.join()
+    assert_eq(o.finish_reason, "cancelled")
+    let ms = rows(r)
+    let mut answered = 0
+    for id in ["k1", "k2", "k3"] {
+        let n = ms.filter(fn(m) => m.role == "tool" && m.tool_call_id == some(id)).len()
+        assert(n == 1, "one result row for {id}")
+        answered += n
+    }
+    assert_eq(answered, 3)
+    assert(
+        ms.any(fn(m) => m.role == "tool" && m.content == "Cancelled by user" && m.is_error),
+        "the calls that never ran are answered as cancelled",
+    )
+    for f in ["one.txt", "two.txt", "three.txt"] {
+        assert(!fs.exists(path.join(r.workspace, f)), f)
+    }
+    let results = drain(obs_ch).filter(fn(e) => e.event_type == "tool_result")
+    assert_eq(results.len(), 3)
+    assert_eq(thread_now(r).status, "idle")
+}
+
+fn cancel_on_first_approval(
+    r: Rig,
+    ch: Channel[events.DaemonEvent],
+    cancel: harness.CancelFlag,
+) {
+    while true {
+        match task.select([ch], timeout: 20.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "approval_required" {
+                    let payload = json.parse(ev.payload_json).expect("parse approval_required")
+                    let aid = json_util.get_str(payload, "approval_id").expect("approval_id")
+                    cancel.cancel()
+                    wait(0.2)
+                    r.gk
+                        .resolve(aid, approved: false, scope: "once", resolved_by: "alice")
+                        .expect("resolve approval")
+                    return
+                }
+            }
+            _ => panic("timed out waiting for approval_required")
+        }
+    }
+}
+
+/// The JSON object of the `tool` message answering call `id` in an OpenAI request body.
+fn tool_message_json(body: str, id: str) -> str {
+    let tail = "\"tool_call_id\":\"{id}\"}}"
+    let end = body.find(tail).expect("tool message in request") + tail.len()
+    let pieces = body[0..end].split("{{\"content\"")
+    return "{{\"content\"{pieces[pieces.len() - 1]}"
+}
+
+test "M7 mora engine: a tool error flag is stored and replayed, so turn 2 repeats turn 1's bytes" {
+    let script = [
+        call("e1", "read", args1("path", "missing.txt")),
+        say("saw the error", 10, 0, 1),
+        say("second turn", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_iserr_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let o = turn(r, "read it", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    assert(tool_row(rows(r), "e1").is_error)
+    let o2 = turn(r, "and now?", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "stop")
+    assert_eq(r.mock.bodies.len(), 3)
+    // the tool message as the provider got it in the turn, and as the next turn replays it
+    let first = tool_message_json(r.mock.bodies[1], "e1")
+    let second = tool_message_json(r.mock.bodies[2], "e1")
+    assert(first.contains("Error: "), first)
+    assert_eq(first, second)
+}
+
+test "M7 mora engine: a failing policy file leaves the thread idle, not running" {
+    let r = make_rig("flora_m7_badrules_", [say("unused", 1, 0, 1)], "mora", "balanced", "coding")
+    defer teardown(r)
+    fs.write(path.join(r.lctx.home, "rules.toml"), "this is = = not toml [[[").expect("bad rules")
+    let res = dispatch.run_bot_turn(
+        r.lctx,
+        r.bot,
+        r.thread.id,
+        "hi",
+        none,
+        harness.CancelFlag.new(),
+    )
+    assert(res.is_err())
+    assert_eq(thread_now(r).status, "idle")
+    assert_eq(r.mock.bodies.len(), 0)
+}
+
+test "M7 mora engine: running out of steps finishes as max_steps" {
+    let script = [
+        call("s1", "ls", args1("path", ".")),
+        call("s2", "ls", args1("path", ".")),
+        call("s3", "ls", args1("path", ".")),
+    ]
+    let r = make_rig("flora_m7_steps_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let o = dispatch.run_bot_turn(
+        r.lctx,
+        r.bot,
+        r.thread.id,
+        "loop",
+        none,
+        harness.CancelFlag.new(),
+        max_steps: 2,
+    )
+        .expect("turn")
+    assert_eq(o.finish_reason, "max_steps")
 }
 
 // ---- Flora-only tools, handoff, taint ----

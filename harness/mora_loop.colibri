@@ -38,6 +38,7 @@ import providers.registry
 import storage.db
 import tools.fs_tools
 import tools.mcp_client
+import tools.shell_tool
 import tools.tool
 import tools.toolsets
 import mora.agent.compaction as mcompaction
@@ -52,6 +53,8 @@ import mora.ai.types as mtypes
 import mora.cli.prompt as mprompt
 import mora.tools.all as mall
 import mora.tools.sandbox as msandbox
+import mora.tools.support as msupport
+import mora.util.envscrub as menvscrub
 import mora.util.redact as mredact
 
 /// Flora tool names that mora's coding tools replace.
@@ -172,6 +175,8 @@ class TurnState {
     mcp_clients: Map[str, mcp_client.McpClient]
     /// The tool calls of the model message being executed (set at `TurnEnd`).
     batch: List[mtypes.ToolCall] = []
+    /// Ids of the tool calls that ended with a result row (the rest of a cancelled batch has none).
+    ended: Set[str] = Set[str]()
     /// `request_handoff` and friends: call id -> note, set by the tool, read by `after_tool`.
     handoffs: Map[str, str] = Map[str, str]()
     handoff_note: str? = none
@@ -325,23 +330,42 @@ impl FloraHooks {
         return false
     }
 
-    fn confinement_error(self, flora_name: str, args: json.Value, target: str?) -> str? {
-        let st = self.st
-        let fs_tool = flora_name == "read_file"
+    /// Whether `flora_name` is one of the file tools whose `path` mora resolves itself.
+    fn is_fs_tool(flora_name: str) -> bool {
+        return flora_name == "read_file"
             || flora_name == "write_file"
             || flora_name == "edit_file"
             || flora_name == "list_dir"
             || flora_name == "glob"
             || flora_name == "grep"
-        if !fs_tool {
+    }
+
+    /// The path a file tool will really use: resolved exactly as mora's tools do (`~` and `~/x`
+    /// are the user's home, relative paths join the workspace, the result is normalized).
+    /// `none` for a call that has no path to resolve (mora reports the missing argument).
+    fn resolved_path(self, flora_name: str, args: json.Value) -> str? {
+        if !FloraHooks.is_fs_tool(flora_name) {
             return none
         }
-        if let some(p) = target {
-            if !p.trim().is_empty() {
-                match fs_tools.resolve_workspace_path(st.workspace_dir, p) {
-                    ok(_)  => {}
-                    err(e) => return some(e.message())
-                }
+        let optional = flora_name == "list_dir" || flora_name == "glob" || flora_name == "grep"
+        let raw = match json_util.get_str(args, "path") {
+            some(p) => p
+            none    => if optional { "." } else { return none }
+        }
+        return some(msupport.resolve(self.st.workspace_dir, raw))
+    }
+
+    /// `none` when the resolved path `abs` (and the patterns) stay inside the workspace without
+    /// crossing a symlink, else the reason.
+    fn confinement_error(self, flora_name: str, args: json.Value, abs: str?) -> str? {
+        let st = self.st
+        if !FloraHooks.is_fs_tool(flora_name) {
+            return none
+        }
+        if let some(p) = abs {
+            match fs_tools.resolve_workspace_path(st.workspace_dir, p) {
+                ok(_)  => {}
+                err(e) => return some(e.message())
             }
         }
         for key in ["pattern", "glob"] {
@@ -359,6 +383,34 @@ impl FloraHooks {
     }
 }
 
+/// `args` with `key` set to `val`, as a stable JSON text.
+fn with_arg(args: json.Value, key: str, val: json.Value) -> str {
+    let b = json_util.obj()
+    if let some(m) = args.as_map() {
+        for k in m.keys() {
+            if let some(v) = m.get(k) {
+                b.set_val(k, v)
+            }
+        }
+    }
+    b.set_val(key, val)
+    return b.to_stable_json()
+}
+
+/// The arguments of a `bash` call with its `timeout` capped to `MAX_BASH_TIMEOUT_SECS`, or `none`
+/// when the call is within the cap.
+pub fn capped_bash_args(args: json.Value) -> str? {
+    if let some(t) = msupport.arg_int(args, "timeout") {
+        if t > MAX_BASH_TIMEOUT_SECS {
+            return some(with_arg(args, "timeout", json.Value.int(MAX_BASH_TIMEOUT_SECS)))
+        }
+    }
+    return none
+}
+
+/// The longest foreground command Flora lets a bot run (seconds), as the native shell tool.
+const MAX_BASH_TIMEOUT_SECS = 300
+
 impl mhooks.Hooks for FloraHooks {
     fn before_tool(self, call: mtypes.ToolCall) -> mhooks.ToolDecision {
         let st = self.st
@@ -375,9 +427,29 @@ impl mhooks.Hooks for FloraHooks {
                 reason: "Invalid JSON arguments for tool '{call.name}': {e.message()}",
             )
         }
-        let target_path: str? = match spec.target_path_arg {
-            some(k) => json_util.get_str(args_val, k)
-            none    => none
+        // Vet the path mora will use, not the model's spelling of it: the call runs with the
+        // absolute path that was checked (and that the policy sees), so `~` and friends cannot
+        // lead somewhere else than what was approved.
+        let abs_path = self.resolved_path(flora_name, args_val)
+        let mut run_args = call.arguments
+        let mut rewritten = false
+        if let some(ap) = abs_path {
+            run_args = with_arg(args_val, "path", json.Value.str(ap))
+            rewritten = true
+        }
+        if flora_name == "run_shell" {
+            if let some(capped) = capped_bash_args(args_val) {
+                run_args = capped
+                rewritten = true
+            }
+        }
+        let target_path: str? = if abs_path.is_some() {
+            abs_path
+        } else {
+            match spec.target_path_arg {
+                some(k) => json_util.get_str(args_val, k)
+                none    => none
+            }
         }
         let command: str? = match spec.command_arg {
             some(k) => json_util.get_str(args_val, k)
@@ -411,7 +483,7 @@ impl mhooks.Hooks for FloraHooks {
             st.rules,
             tainted,
             flora_name,
-            call.arguments,
+            run_args,
             static_dec,
         )
 
@@ -419,7 +491,7 @@ impl mhooks.Hooks for FloraHooks {
             let audit_d = json_util.obj()
             audit_d.set_str("tool_name", flora_name)
             audit_d.set_str("reason", dec.reason)
-            audit_d.set_str("args_json", call.arguments)
+            audit_d.set_str("args_json", run_args)
             let _ = st.ctx.gatekeeper.log_audit(
                 some(st.bot.id),
                 some(st.thread_id),
@@ -432,19 +504,19 @@ impl mhooks.Hooks for FloraHooks {
         }
 
         // Never ask a person about a call that cannot run anyway.
-        if let some(why) = self.confinement_error(flora_name, args_val, target_path) {
+        if let some(why) = self.confinement_error(flora_name, args_val, abs_path) {
             return mhooks.ToolDecision.Deny(reason: why)
         }
 
         if dec.tier == types.ActionTier.Ask {
-            let summary = "{flora_name}({native_loop.summarize_args(call.arguments)})"
+            let summary = "{flora_name}({native_loop.summarize_args(run_args)})"
             let approved = match st.ctx.gatekeeper.request_and_wait(
                 st.bot.id,
                 st.thread_id,
                 room_id,
                 flora_name,
                 summary,
-                call.arguments,
+                run_args,
             ) {
                 ok(a) => a
                 err(e) => return mhooks.ToolDecision.Deny(
@@ -455,6 +527,9 @@ impl mhooks.Hooks for FloraHooks {
             if !approved {
                 return mhooks.ToolDecision.Deny(reason: "Denied by user")
             }
+        }
+        if rewritten {
+            return mhooks.ToolDecision.AllowWith(arguments: run_args)
         }
         return mhooks.ToolDecision.Allow
     }
@@ -540,7 +615,7 @@ fn to_mora_history(chat: List[provider.ChatMsg]) -> List[mtypes.Message] {
                     call_id: id,
                     name: call_names.get(id) or "tool",
                     content: m.content,
-                    is_error: false,
+                    is_error: m.is_error,
                     images: [],
                 ),
             )
@@ -625,6 +700,7 @@ fn handle_event(st: TurnState, ev: mevents.Event) {
             st.publish("tool_call", p)
         }
         ToolEnd(call, result) => {
+            st.ended.add(call.id)
             st.append(
                 db.MessageRecord {
                     thread_id: some(st.thread_id),
@@ -634,6 +710,7 @@ fn handle_event(st: TurnState, ev: mevents.Event) {
                     role: "tool",
                     content: result.content,
                     tool_call_id: some(call.id),
+                    is_error: result.is_error,
                 },
             )
             let p = json_util.obj()
@@ -654,6 +731,38 @@ fn watch_cancel(cancel: harness.CancelFlag, agent: mloop.Agent) {
             agent.abort()
         }
         wait(0.05)
+    }
+}
+
+/// Gives every call of the last model message that has no result a "Cancelled by user" row and
+/// `tool_result` event, as the native loop does: mora vets a whole batch before running it, and a
+/// cancel during an approval (or between two calls) ends the run without a `ToolEnd` for the rest.
+/// A history with a call and no answer would be repaired differently each turn.
+fn close_unanswered_calls(st: TurnState) {
+    for c in st.batch {
+        if st.ended.contains(c.id) {
+            continue
+        }
+        st.ended.add(c.id)
+        let msg = "Cancelled by user"
+        st.append(
+            db.MessageRecord {
+                thread_id: some(st.thread_id),
+                room_id: st.room_id,
+                sender_type: "tool",
+                sender_bot_id: some(st.bot.id),
+                role: "tool",
+                content: msg,
+                tool_call_id: some(c.id),
+                is_error: true,
+            },
+        )
+        let p = json_util.obj()
+        p.set_str("id", c.id)
+        p.set_str("name", c.name)
+        p.set_str("content", msg)
+        p.set_bool("is_error", true)
+        st.publish("tool_result", p)
     }
 }
 
@@ -695,7 +804,10 @@ pub fn run_mora_turn(
     let _ = ctx.db.update_thread_status(thread_id, "running", none)?
 
     // 2. Tools: mora's coding tools by toolset, Flora-only tools, MCP tools.
-    let rules = approvals.load_policy_rules(ctx.home)?
+    let rules = match approvals.load_policy_rules(ctx.home) {
+        ok(r)  => r
+        err(e) => return fail(ctx, thread_id, e.message())
+    }
     let mcp_allowlist = native_loop.parse_str_list_json(bot.mcp_allowlist_json)
     let all_specs = if ctx.extra_tool_executor.is_some() {
         toolsets.all_tool_specs(true)
@@ -805,7 +917,10 @@ pub fn run_mora_turn(
         mcp_clients: mcp_by_tool,
     }
 
-    let coding = match mall.tools_with("replace", msandbox.disabled()) {
+    // the bash tool runs with the same variables as Flora's native shell, and no others
+    let sb = msandbox.disabled()
+    sb.env = menvscrub.Policy { only: some(shell_tool.SAFE_ENV_NAMES) }
+    let coding = match mall.tools_with("replace", sb) {
         ok(ts) => ts
         err(e) => return fail(ctx, thread_id, "cannot build mora tools: {e}")
     }
@@ -856,7 +971,9 @@ pub fn run_mora_turn(
         mut_p.set_str("curr_hash", curr_prefix_hash)
         st.publish("cache_prefix_mutation", mut_p)
     }
-    let _ = ctx.db.update_thread_prefix_hash(thread_id, curr_prefix_hash)?
+    if let err(e) = ctx.db.update_thread_prefix_hash(thread_id, curr_prefix_hash) {
+        return fail(ctx, thread_id, e.message())
+    }
 
     // 5. Models: effective model plus fallbacks, each on its provider.
     let effective_model = native_loop.resolve_effective_model(
@@ -929,6 +1046,7 @@ pub fn run_mora_turn(
     }
 
     // 8. Settle the thread: handoff, cancelled, model error, or done.
+    close_unanswered_calls(st)
     let room_id = initial_thread.room_id
     if let some(note) = st.handoff_note {
         let usage = match outcome {
@@ -966,7 +1084,7 @@ pub fn run_mora_turn(
     }
     let finish = match o.stop {
         Aborted => "cancelled"
-        Length  => "max_steps"
+        Length  => if (o.reason or "").starts_with("max_steps") { "max_steps" } else { "length" }
         _       => "stop"
     }
     let usage = flora_usage(o.usage)
