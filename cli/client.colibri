@@ -1305,6 +1305,56 @@ impl FloraClient {
         "/v1/tasks/{url.encode(task_id)}/worktree",
     )
 
+    // ---- Risk-based review (/v1/review) ----
+
+    /// `GET /v1/review/policy?group=&path=`
+    pub fn review_policy(self, group: str? = none, rel_path: str? = none) -> Result[json.Value] {
+        let pairs: List[(str, str)] = []
+        if let some(g) = group {
+            if !g.trim().is_empty() {
+                pairs.push(("group", g.trim()))
+            }
+        }
+        if let some(p) = rel_path {
+            if !p.trim().is_empty() {
+                pairs.push(("path", p.trim()))
+            }
+        }
+        let q = if pairs.is_empty() {
+            "/v1/review/policy"
+        } else {
+            "/v1/review/policy?{url.format_query(pairs)}"
+        }
+        return self.get_json(q)
+    }
+
+    /// `GET /v1/review/tasks/:id`
+    pub fn review_explain(self, task_id: str) -> Result[json.Value] => self.get_json(
+        "/v1/review/tasks/{url.encode(task_id)}",
+    )
+
+    /// `POST /v1/review/outcomes`
+    pub fn review_outcome(
+        self,
+        task_id: str,
+        outcome: str,
+        note: str? = none,
+    ) -> Result[json.Value] {
+        let b = json_util.obj()
+        b.set_str("task_id", task_id.trim())
+        b.set_str("outcome", outcome.trim())
+        set_trimmed_opt(b, "note", note)
+        return self.post_json("/v1/review/outcomes", some(b.build()))
+    }
+
+    /// `GET /v1/review/stats?group=`
+    pub fn review_stats(self, group: str? = none) -> Result[json.Value] {
+        return match group {
+            some(g) => self.get_json("/v1/review/stats?{url.format_query([("group", g.trim())])}")
+            none    => self.get_json("/v1/review/stats")
+        }
+    }
+
     // ---- Routines & Webhooks (/v1) ----
 
     /// `GET /v1/routines` with optional `trigger_type` filter.

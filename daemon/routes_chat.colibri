@@ -6,8 +6,10 @@ import core.config
 import core.events
 import core.json_util
 import daemon.context
+import daemon.routes_rooms
 import harness.dispatch
 import harness.harness
+import orchestrator.review
 import storage.db
 
 fn run_turn_async(
@@ -267,8 +269,9 @@ fn handle_resolve_approval(
 ) -> Result[httpd.Response] {
     ctx.require_auth(req)?
     let approval_id = req.param("id").expect("route param id")
-    if ctx.db.get_approval(approval_id)?.is_none() {
-        return err(httpd.fail(404, "approval not found: {approval_id}"))
+    let existing = match ctx.db.get_approval(approval_id)? {
+        some(row) => row
+        none      => return err(httpd.fail(404, "approval not found: {approval_id}"))
     }
 
     let body = ctx.parse_json_body(req)?
@@ -326,6 +329,24 @@ fn handle_resolve_approval(
     out.set_bool("ok", true)
     out.set_str("id", approval_id)
     out.set_bool("approved", approved)
+
+    // A risk-based review approval has no thread waiting on it: answering it lands (or returns)
+    // the task.
+    if existing.tool_name == review.REVIEW_TOOL {
+        match ctx.orchestrator.resolve_review_approval(approval_id, approved, "user") {
+            ok(some(res)) => {
+                out.set_str("review", res.message)
+                out.set_bool("landed", res.landed)
+                out.set_val("task", ctx.task_to_json(res.task))
+                match routes_rooms.announce_unlocked(ctx, res.task, res.unlocked, true) {
+                    ok(_)  => {}
+                    err(_) => {}
+                }
+            }
+            ok(none) => {}
+            err(e) => return err(httpd.fail(409, e.message()))
+        }
+    }
     return ok(ctx.json_ok(out.build()))
 }
 

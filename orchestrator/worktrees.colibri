@@ -67,6 +67,15 @@ fn git_err_detail(out: process.Output) -> str {
     return "exit status {out.status}"
 }
 
+/// Runs `git` with `args` and returns its stdout, or an error carrying git's own message.
+pub fn git_capture(args: List[str]) -> Result[str] {
+    let out = run_git(args)?
+    if out.status != 0 {
+        return err(git_err_detail(out))
+    }
+    return ok(out.stdout)
+}
+
 /// Provisions an isolated `git worktree` under `<home>/worktrees/<group>/<bot>-<task_id>/`
 /// on branch `flora/<room>/<task_id>` (attaching an existing branch if already present),
 /// and updates `git_branch` and `worktree_path` on the task record.

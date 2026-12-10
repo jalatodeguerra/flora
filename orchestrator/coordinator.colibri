@@ -6,6 +6,7 @@ import core.json_util
 import core.memory
 import core.redaction
 import orchestrator.blackboard
+import orchestrator.review
 import orchestrator.rooms
 import orchestrator.tasks
 import storage.db
@@ -107,6 +108,15 @@ pub class Orchestrator {
     pub blackboard: blackboard.BlackboardManager
     pub tasks: tasks.TaskBoard
     pub rooms: rooms.RoomRouter
+    pub review: review.ReviewService
+}
+
+/// What happened when a human answered a risk-based review approval request.
+pub struct ReviewResolution {
+    pub task: db.TaskRecord
+    pub unlocked: List[db.TaskRecord]
+    pub landed: bool
+    pub message: str
 }
 
 impl Orchestrator {
@@ -118,15 +128,98 @@ impl Orchestrator {
         bus: events.EventBus,
         daily_usd_limit: float? = none,
     ) -> Orchestrator {
+        let rv = review.ReviewService.new(home, db, bus)
         return Orchestrator {
             home: home,
             config: config,
             db: db,
             bus: bus,
             blackboard: blackboard.BlackboardManager.new(home, db, bus),
-            tasks: tasks.TaskBoard.new(db, bus),
+            tasks: tasks.TaskBoard.new(db, bus, some(rv)),
             rooms: rooms.RoomRouter.new(db, bus, daily_usd_limit),
+            review: rv,
         }
+    }
+
+    /// Follows up on a human's answer to a risk-based review approval request (the approval row
+    /// itself is already resolved): a yes lands the task (`done`) unless its change grew beyond
+    /// what the human was shown, in which case a fresh decision and approval request replace it;
+    /// a no sends the task back to `in_progress`. `none` when the approval is not a review one
+    /// (or was already settled).
+    pub fn resolve_review_approval(
+        self,
+        approval_id: str,
+        approved: bool,
+        by: str,
+    ) -> Result[ReviewResolution?] {
+        let d = match self.review.decision_for_approval(approval_id)? {
+            some(x) => x
+            none    => return ok(none)
+        }
+        let task = match self.db.get_task(d.task_id)? {
+            some(t) => t
+            none    => return ok(none)
+        }
+        if !approved {
+            let _ = self.review.mark_denied(task, d, by)?
+            let mut current = task
+            if task.status == "in_review" {
+                let (t2, _) = self.tasks.set_status(task.id, "in_progress", by)?
+                current = t2
+            }
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: current,
+                        unlocked: [],
+                        landed: false,
+                        message: "denied: task {task.id} goes back to in_progress",
+                    },
+                ),
+            )
+        }
+        if let some(why) = self.review.growth_since(task, d)? {
+            let _ = self.db.update_review_decision_status(d.id, "superseded", none, none)?
+            let nd = self.review.reevaluate(task, by)?
+            let apr = match nd {
+                some(x) => x.approval_id or "(none)"
+                none    => "(none)"
+            }
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: task,
+                        unlocked: [],
+                        landed: false,
+                        message: "not landed: {why}; a new review was opened (approval {apr})",
+                    },
+                ),
+            )
+        }
+        let _ = self.review.mark_approved(task, d, by)?
+        if task.status == "done" {
+            return ok(
+                some(
+                    ReviewResolution {
+                        task: task,
+                        unlocked: [],
+                        landed: true,
+                        message: "approved",
+                    },
+                ),
+            )
+        }
+        let (updated, unlocked) = self.tasks.set_status(task.id, "done", by)?
+        return ok(
+            some(
+                ReviewResolution {
+                    task: updated,
+                    unlocked: unlocked,
+                    landed: true,
+                    message: "approved: task {task.id} is done",
+                },
+            ),
+        )
     }
 
     fn require_coordinator(self, bot_id: str) -> Result[db.BotRecord] {

@@ -541,6 +541,52 @@ impl ApprovalGatekeeper {
         }
     }
 
+    /// Opens a pending approval that nobody waits on (no thread or coroutine is suspended):
+    /// stores the row, emits `approval_required` on `EventBus` and logs `approval_requested` to
+    /// `audit_log`. It is resolved later with `resolve(...)`; whoever opened it follows up on the
+    /// answer (risk-based task review does).
+    pub fn request_async(
+        self,
+        room_id: str?,
+        tool_name: str,
+        summary: str,
+        args_json: str,
+        actor: str,
+    ) -> Result[db.ApprovalRow] {
+        let created = self.db.create_approval(
+            db.ApprovalRow {
+                room_id: room_id,
+                tool_name: tool_name,
+                action_summary: summary,
+                args_json: args_json,
+                risk_tier: "ask",
+                status: "pending",
+            },
+        )?
+
+        let ev_payload = json_util.obj()
+        ev_payload.set_str("id", created.id)
+        ev_payload.set_str("approval_id", created.id)
+        ev_payload.set_str_opt("room_id", room_id)
+        ev_payload.set_str("tool_name", tool_name)
+        ev_payload.set_str("summary", summary)
+        ev_payload.set_str("args_json", args_json)
+        let _ = self.bus.publish(
+            "approval_required",
+            none,
+            none,
+            room_id,
+            ev_payload.to_stable_json(),
+        )
+
+        let audit_detail = json_util.obj()
+        audit_detail.set_str("approval_id", created.id)
+        audit_detail.set_str("tool_name", tool_name)
+        audit_detail.set_str("summary", summary)
+        self.log_audit(none, none, room_id, "approval_requested", actor, audit_detail.to_stable_json())?
+        return ok(created)
+    }
+
     /// Resolves a pending approval, optionally creates a `thread` or `bot` scoped grant,
     /// records an audit log entry, emits `approval_resolved`, and wakes any waiting coroutine.
     pub fn resolve(

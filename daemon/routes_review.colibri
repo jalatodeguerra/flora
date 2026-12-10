@@ -1,0 +1,120 @@
+/// Risk-based review HTTP routes for `florad`: effective policy, decision explanation,
+/// outcome recording, and landing statistics.
+import httpd
+import json
+import core.json_util
+import daemon.context
+import orchestrator.review
+
+fn query_opt(req: httpd.Request, key: str) -> str? {
+    if let some(v) = req.query_value(key) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return some(t)
+        }
+    }
+    return none
+}
+
+fn resolve_group_id(ctx: context.DaemonContext, group_ref: str) -> Result[str] {
+    if let some(g) = ctx.db.get_room_group(group_ref)? {
+        return ok(g.id)
+    }
+    if let some(g) = ctx.db.get_room_group_by_name(group_ref)? {
+        return ok(g.id)
+    }
+    return err(httpd.fail(404, "room group not found: {group_ref}"))
+}
+
+/// `GET /v1/review/policy?group=<name|id>&path=<repo-relative path>`
+fn handle_policy(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let rel = query_opt(req, "path")
+    let (policy, group_name, repo) = match ctx.orchestrator.review.effective_policy(
+        query_opt(req, "group"),
+        rel,
+    ) {
+        ok(t)  => t
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+    let out = json_util.obj()
+    out.set_val("policy", review.policy_to_json(policy))
+    out.set_str_opt("group", group_name)
+    out.set_str_opt("repo_path", repo)
+    out.set_str_opt("path", rel)
+    return ok(ctx.json_ok(out.build()))
+}
+
+/// `GET /v1/review/tasks/:id`: every decision recorded for a task (oldest first), its outcomes
+/// and the latest decision.
+fn handle_explain(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let task_id = req.param("id").expect("route param id")
+    let task = match ctx.db.get_task(task_id)? {
+        some(t) => t
+        none    => return err(httpd.fail(404, "task not found: {task_id}"))
+    }
+    let decisions = ctx.db.list_review_decisions(some(task.id), none)?
+    let dvals: List[json.Value] = []
+    for d in decisions {
+        dvals.push(review.decision_to_json(d))
+    }
+    let ovals: List[json.Value] = []
+    for o in ctx.db.list_review_outcomes(some(task.id))? {
+        ovals.push(review.outcome_to_json(o))
+    }
+    let out = json_util.obj()
+    out.set_val("task", ctx.task_to_json(task))
+    out.set_list("decisions", dvals)
+    out.set_list("outcomes", ovals)
+    out.set_bool("active", ctx.orchestrator.review.is_active(task)?)
+    if let some(latest) = ctx.db.latest_review_decision(task.id)? {
+        out.set_val("latest", review.decision_to_json(latest))
+    }
+    return ok(ctx.json_ok(out.build()))
+}
+
+/// `POST /v1/review/outcomes` with `{"task_id", "outcome": ok|revert|fixforward|incident, "note"}`
+fn handle_outcome(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let body = ctx.parse_json_body(req)?
+    let task_id = match json_util.get_str(body, "task_id") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'task_id'"))
+    }
+    let outcome = match json_util.get_str(body, "outcome") {
+        some(s) => s.trim()
+        none    => return err(httpd.fail(400, "missing required string field 'outcome'"))
+    }
+    let note = json_util.get_str(body, "note") or ""
+    if ctx.db.get_task(task_id)?.is_none() {
+        return err(httpd.fail(404, "task not found: {task_id}"))
+    }
+    let (row, decision) = match ctx.orchestrator.review.record_outcome(task_id, outcome, note, "user") {
+        ok(t)  => t
+        err(e) => return err(httpd.fail(400, e.message()))
+    }
+    let out = json_util.obj()
+    out.set_val("outcome", review.outcome_to_json(row))
+    out.set_val("decision", review.decision_to_json(decision))
+    return ok(ctx.json_created(out.build()))
+}
+
+/// `GET /v1/review/stats?group=<name|id>`
+fn handle_stats(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let mut gid: str? = none
+    if let some(g) = query_opt(req, "group") {
+        gid = some(resolve_group_id(ctx, g)?)
+    }
+    let st = ctx.orchestrator.review.stats(gid)?
+    return ok(ctx.json_ok(review.stats_to_json(st)))
+}
+
+/// Registers risk-based review routes on `router`.
+pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
+    router.get("/v1/review/policy", fn(req) => handle_policy(ctx, req))
+    router.get("/v1/review/tasks/:id", fn(req) => handle_explain(ctx, req))
+    router.post("/v1/review/outcomes", fn(req) => handle_outcome(ctx, req))
+    router.get("/v1/review/stats", fn(req) => handle_stats(ctx, req))
+}

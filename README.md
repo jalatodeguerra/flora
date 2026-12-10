@@ -15,6 +15,7 @@ Talk to a single **Main Coordinator** bot (your Chief of Staff) that manages **R
 - **Multi-Provider LLM + Dual-Engine ACP Rooms:** Mix **Flora's agent engine** (the [mora](https://github.com/jalatodeguerra/mora) coding agent embedded in-process, with Flora's own loop kept as `engine = "native"`; powered by **Command Code**, **OpenCode Go**, **OpenRouter**, **DeepSeek**, or generic OpenAI/Anthropic BYOK endpoints) with external **ACP (Agent Client Protocol)** harnesses (OpenCode, Claude Code, Command Code, Codex, Gemini CLI, mora) in the same room under one thread feed, task board, and approval queue.
 - **Prompt-Cache-First Architecture:** Enforces a universal 4-layer append-only prompt layout, deterministic sorted-key JSON serialization, batched context compaction, provider-exact caching (Anthropic 3-breakpoint `cache_control`, DeepSeek disk caching, OpenRouter sticky routing, OpenCode Go session affinity), and a live prefix-hash guard with token/cache hit-rate telemetry.
 - **Defense-in-Depth Guardrails & Calm Proactive Work:** Secrets stay inside `florad` and are scrubbed from tool shells; deterministic redaction strips keys/OTPs/magic links before LLM ingestion; 3-tier `allow`/`ask`/`never` rules pair with plain-English Auto-Review (`rules.toml`); **Draft-First** staging (`flora drafts`), **human handoff** pause/resume, quiet heartbeats (`NO_REPLY`), webhook triggers, and anti-loop/budget circuit breakers keep autonomous teams safe and calm.
+- **Risk-Based Review Routing:** A `review.toml` policy (workspace default, per group, per repo folder; nearest wins) decides per change who must approve it before a task lands: deterministic always-human rules (billing, payments, auth, credentials/secrets, user data, security, migrations, size) first, then a model classifier fed your plain-English description of where mistakes are expensive. Low-risk changes can land on the reviewer bot's OK when you opt in with `auto_land = true`; everything else goes to you as an approval. Every decision is logged, outcomes (`flora review outcome <task> revert|fixforward|incident|ok`) feed `flora review stats` and the standup, and auto-landing pauses after bad outcomes. Off by default: with no `review.toml` nothing changes.
 - **Daemon-First, Local & Remote (`CLI -> Desktop -> Android`):** All orchestration, storage (SQLite + FTS5), tools, MCP, and ACP harnesses live inside **`florad`** behind a single HTTP + SSE `/v1` API — auto-starting locally on `127.0.0.1:7420` or connecting seamlessly to a remote VPS / Docker / Tailscale daemon.
 
 ---
@@ -41,6 +42,8 @@ flora bot set-model --room payments/#frontend opencode-go/deepseek-v4.1-flash
 
 # Review tasks, staged drafts, approvals, standups, and prompt-cache telemetry
 flora task list payments
+flora review explain <task-id>   # why a change needs you (or did not)
+flora review stats               # auto-landed vs human decisions and their outcomes
 flora drafts list
 flora standup
 flora stats

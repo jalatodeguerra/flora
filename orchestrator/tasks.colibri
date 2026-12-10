@@ -2,18 +2,26 @@
 import core.events
 import core.json_util
 import core.types
+import orchestrator.review
 import storage.db
 
 /// Manages tasks, directed acyclic dependencies, and unlock notifications on `EventBus`.
 pub class TaskBoard {
     pub db: db.FloraDb
     pub bus: events.EventBus
+    /// Risk-based review routing (see `orchestrator.review`). `none` leaves status changes
+    /// ungated, as they were before it existed.
+    pub review: review.ReviewService?
 }
 
 impl TaskBoard {
     /// Creates a new `TaskBoard`.
-    pub fn new(db: db.FloraDb, bus: events.EventBus) -> TaskBoard {
-        return TaskBoard { db: db, bus: bus }
+    pub fn new(
+        db: db.FloraDb,
+        bus: events.EventBus,
+        review: review.ReviewService? = none,
+    ) -> TaskBoard {
+        return TaskBoard { db: db, bus: bus, review: review }
     }
 
     /// Creates a new task on the board and emits `task_created`.
@@ -134,6 +142,11 @@ impl TaskBoard {
 
     /// Updates a task's status, emits `task_updated`, and if `new_status == "done"`,
     /// inspects downstream dependent tasks and emits `task_unlocked` for newly unblocked ones.
+    ///
+    /// With risk-based review active (a `review.toml` applies to the task), moving to `in_review`
+    /// classifies and routes the change, and moving to `done` (landing it) fails with an error
+    /// unless `actor` may land it: a human (`user`) always may; a bot only once the change is
+    /// approved, or (reviewer bot, `auto_land`, low risk) by signing off itself.
     pub fn set_status(
         self,
         task_id: str,
@@ -150,10 +163,43 @@ impl TaskBoard {
             none    => return err("task not found: {task_id}")
         }
 
+        if let some(rv) = self.review {
+            if norm_status == "done" && prev.status != "done" {
+                let gate = rv.gate_done(prev, actor)?
+                if !gate.allow {
+                    return err(gate.message)
+                }
+            }
+        }
+
         let _ = self.db.update_task_status(task_id, norm_status)?
         let updated = match self.db.get_task(task_id)? {
             some(t) => t
             none    => return err("task not found after update: {task_id}")
+        }
+
+        if let some(rv) = self.review {
+            if norm_status == "in_review" && prev.status != "in_review" {
+                match rv.on_in_review(updated, actor) {
+                    ok(_)  => {}
+                    err(e) => {
+                        // not routed now; the gate judges the change again when it tries to land
+                        let d = json_util.obj()
+                        d.set_str("task_id", updated.id)
+                        d.set_str("error", e.message())
+                        let _ = self.db.insert_audit_log(
+                            none,
+                            none,
+                            updated.room_id,
+                            "review_error",
+                            actor,
+                            d.to_stable_json(),
+                        )
+                    }
+                }
+            } else if prev.status == "in_review" && norm_status != "done" && norm_status != "in_review" {
+                let _ = rv.on_leave_review(updated)?
+            }
         }
 
         let up_p = json_util.obj()
