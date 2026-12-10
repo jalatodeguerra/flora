@@ -3,7 +3,7 @@ name = "flora"
 allow-rust = ["sqlite"]
 
 [dependencies]
-mora = { git = "https://github.com/jalatodeguerra/mora", rev = "6aacdb60092435ce9d22249a31c02e21e6663872" }
+mora = { path = "../mora" }
 sqlite = { git = "https://github.com/jalatodeguerra/Colibri", rev = "d60b96ec8bda18940f2191a057b42786d51a1289", dir = "packages/sqlite" }
 
 [rust-dependencies]
