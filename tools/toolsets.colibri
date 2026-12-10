@@ -291,21 +291,15 @@ pub fn orchestrator_tool_specs() -> List[tool.ToolSpec] {
                         "name": tool.str_prop("Bot slug name"),
                         "display_name": tool.str_prop("Human-readable display name"),
                         "role": tool.str_prop(
-                            "Bot role: lead, implementer, reviewer, tester, researcher, observer",
+                            "Free-text bot role in the user's own words (max 200 chars, one line); 'coordinator' is reserved",
                         ),
                         "room_id": tool.str_prop(
-                            "Optional room ID or name (for set_role/update to apply a room-scoped role override)",
+                            "Optional room ID or name (for set_role/update to apply a room-scoped role text override)",
                         ),
                         "model": tool.str_prop("Model reference or @alias"),
                         "provider_id": tool.str_prop("Provider ID"),
                         "toolset": tool.str_prop(
-                            "Toolset: readonly, coding, research, ops",
-                        ),
-                        "sync_toolset": tool.bool_prop(
-                            "Sync toolset to role default on set_role/update (default true)",
-                        ),
-                        "sync_model": tool.bool_prop(
-                            "Also update bot model to config role_models[role] on set_role/update (default false)",
+                            "Toolset: readonly (default for new bots), coding, research, ops",
                         ),
                         "approval_policy": tool.str_prop(
                             "Approval policy: strict, balanced, auto",

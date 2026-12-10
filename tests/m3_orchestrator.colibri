@@ -908,7 +908,6 @@ test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group v
         daemon_host: cfg.daemon_host,
         daemon_port: cfg.daemon_port,
         aliases: cfg.aliases,
-        role_models: cfg.role_models,
         providers: {
             "deepseek": config.ProviderEntry {
                 id: "deepseek",

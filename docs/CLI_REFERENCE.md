@@ -87,11 +87,11 @@ Create, inspect, configure, and delete specialist or coordinator bots.
 
 | Command | Flags & Options | Description |
 |---|---|---|
-| `flora bot create <name>` | `[--model <M>] [--fast-model <F>] [--role <R>] [--toolset <T>] [--engine native\|acp] [--harness <H>] [--workspace <W>] [--policy strict\|balanced\|auto] [--home <dir>]` | Create a bot. Toolsets: `readonly`, `coding`, `research`, `ops`, `coordinator`. |
+| `flora bot create <name>` | `[--model <M>] [--fast-model <F>] [--role <R>] [--toolset <T>] [--engine native\|acp] [--harness <H>] [--workspace <W>] [--policy strict\|balanced\|auto] [--home <dir>]` | Create a bot. `--role` is optional free text (default: no role; the bot can pick its own later through chat with `set_role`). `--toolset` defaults to `readonly` (others: `coding`, `research`, `ops`); the model defaults to `default_model`. |
 | `flora bot list` | `[--home <dir>]` | List configured bots with role, engine, model, approval policy, and ID. |
 | `flora bot set-model <bot> <model>` | `[--home <dir>]` | Update the model (or `@alias`) for a single bot. |
-| `flora bot set-model <model>` | `[--role <R> \| --bots <a,b> \| --room <R> \| --all] [--home <dir>]` | Bulk-update models across bots matching a role, explicit list, room, or all bots. |
-| `flora bot set-role <bot> <role>` | `[--toolset <ts>] [--sync-model] [--keep-toolset] [--home <dir>]` | Update a bot's role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`), syncing its toolset by default unless `--keep-toolset` or `--toolset` is given, and optionally syncing its model (`--sync-model`). |
+| `flora bot set-model <model>` | `[--role <R> \| --bots <a,b> \| --room <R> \| --all] [--home <dir>]` | Bulk-update models across bots whose role text equals `--role` (case-insensitive), explicit list, room, or all bots. |
+| `flora bot set-role <bot> <role>` | `[--toolset <ts>] [--home <dir>]` | Set a bot's free-text role (quote multi-word roles; `coordinator` is reserved). Only the role changes unless `--toolset` is given. Legacy `--sync-model` / `--keep-toolset` are accepted and ignored. |
 | `flora bot skills <bot>` | `[--home <dir>]` | List `SKILL.md` skills installed under `<bot>`'s profile directory. |
 | `flora bot delete <bot>` | `[--home <dir>]` | Delete a bot (`DELETE /v1/bots/:id`). |
 
@@ -128,9 +128,9 @@ Manage multi-bot rooms and join live streaming room discussions (`<room-ref>` ac
 |---|---|---|
 | `flora room list [group]` | `[--home <dir>]` | List rooms (optionally filtered by group). |
 | `flora room create <group> <name>` | `[--lead <B>] [--purpose <P>] [--max-hops <N>] [--budget-usd <U>] [--home <dir>]` | Create a room inside `<group>`. |
-| `flora room add-member <room-ref> <bot>` | `[--role <R>] [--home <dir>]` | Add `<bot>` to `<room-ref>` with an optional role (`coordinator`, `lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`). |
+| `flora room add-member <room-ref> <bot>` | `[--role <R>] [--home <dir>]` | Add `<bot>` to `<room-ref>` with an optional free-text role (default: the bot's own role). |
 | `flora room remove-member <room-ref> <bot>` | `[--home <dir>]` | Remove `<bot>` from `<room-ref>`. |
-| `flora room set-role <group/room> <bot> <role>` | `[--home <dir>]` | Update `<bot>`'s room-scoped role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`, `member`) via `POST /v1/rooms/:id/members`. |
+| `flora room set-role <group/room> <bot> <role>` | `[--home <dir>]` | Update `<bot>`'s room-scoped free-text role via `POST /v1/rooms/:id/members`. |
 | `flora room pause <room-ref>` | `[--home <dir>]` | Pause automatic bot wakeups in `<room-ref>`. |
 | `flora room resume <room-ref>` | `[--home <dir>]` | Resume automatic bot wakeups in `<room-ref>`. |
 | `flora room send <room-ref> <message...>` | `[--home <dir>]` | Post a message to `<room-ref>` (supports `@bot` / `@all` mentions). |
@@ -301,7 +301,7 @@ Manage hybrid local + cloud `florad` federation peers (`<home>/peers.toml`).
 | `/threads` | List threads for the active bot (`*` marks the active thread). |
 | `/model [provider/id\|@alias\|default\|clear\|none]` | Show current model/override or update/clear the thread model override. |
 | `/bot <name>` | Switch the active chat target to `<name>`. |
-| `/role [new_role] [--sync-model]` | Show the active bot's role, toolset, and model, or update its role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`) and optionally sync its model (`--sync-model`). |
+| `/role [free text role]` | Show the active bot's role (or "no role yet"), toolset, and model, or set its role to the given free text. Toolset and model are not changed. |
 | `/skills` | List `SKILL.md` skills installed for the active bot. |
 | `/recall <query>` | Search cross-session history via SQLite FTS5 / `MemoryProvider`. |
 | `/usage` | Show token and prompt-cache hit telemetry for the active bot. |
@@ -318,7 +318,7 @@ Manage hybrid local + cloud `florad` federation peers (`<home>/peers.toml`).
 | `/pause` | Pause automatic bot wakeups in this room. |
 | `/resume` | Resume automatic bot wakeups in this room. |
 | `/members` | List room members and their roles. |
-| `/role <bot> <new_role>` | Update `<bot>`'s room-scoped role (`lead`, `implementer`, `reviewer`, `tester`, `researcher`, `observer`, `member`). |
+| `/role <bot> <role text>` | Update `<bot>`'s room-scoped role to the given free text. |
 | `/history [N]` | Show the most recent `N` messages in the room (default: `20`). |
 | `/tasks` | List tasks for this room's group. |
 | `/blackboard` | List blackboard documents for this room's group. |

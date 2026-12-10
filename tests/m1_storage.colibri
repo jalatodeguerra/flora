@@ -555,8 +555,6 @@ test "M1 config.toml roundtrip, defaults, FLORA_HOME, alias resolution, and daem
     assert(def_cfg.providers.contains_key("opencode-go"))
     assert(def_cfg.providers.contains_key("openrouter"))
     assert(def_cfg.providers.contains_key("deepseek"))
-    assert(def_cfg.role_models.contains_key("coordinator"))
-    assert(def_cfg.role_models.contains_key("implementer"))
 
     // Modify and save -> reload roundtrip
     let mut custom = config.FloraConfig.default()
@@ -565,7 +563,6 @@ test "M1 config.toml roundtrip, defaults, FLORA_HOME, alias resolution, and daem
     custom.daemon_port = 8420
     custom.aliases["@fast"] = "deepseek/deepseek-chat"
     custom.aliases["@smart"] = "@reasoning"
-    custom.role_models["reviewer"] = "command-code/kimi-k3"
     custom.remotes["cloud"] = config.RemoteProfile {
         name: "cloud",
         url: "https://flora.example.ts.net",
@@ -579,7 +576,22 @@ test "M1 config.toml roundtrip, defaults, FLORA_HOME, alias resolution, and daem
     assert_eq(reloaded.coordinator_bot, "atlas")
     assert_eq(reloaded.daemon_port, 8420)
     assert_eq(reloaded.active_remote, "cloud")
-    assert_eq(reloaded.role_models.get("reviewer"), some("command-code/kimi-k3"))
+    // Legacy `[role_models]` tables are ignored (not an error) and never written back.
+    let legacy_home = fs.make_temp_dir("flora_m1_legacy_cfg_").expect("legacy dir")
+    defer {
+        let _ = fs.remove_tree(legacy_home)
+    }
+    fs
+        .write(
+            path.join(legacy_home, "config.toml"),
+            "default_model = \"deepseek/deepseek-chat\"\n\n[role_models]\nreviewer = \"command-code/kimi-k3\"\n",
+        )
+        .expect("write legacy config")
+    let legacy = config.load_config(legacy_home).expect("legacy config still loads")
+    assert_eq(legacy.default_model, "deepseek/deepseek-chat")
+    config.save_config(legacy_home, legacy).expect("resave legacy")
+    let rewritten = fs.read(path.join(legacy_home, "config.toml")).expect("read back")
+    assert(!rewritten.contains("role_models"))
     assert_eq(
         reloaded.remotes.get("cloud").expect("cloud remote").url,
         "https://flora.example.ts.net",

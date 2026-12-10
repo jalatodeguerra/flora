@@ -49,12 +49,12 @@ Role: {role}
 - Reply `NO_REPLY` on quiet heartbeats when no user-facing action is needed.
 """
     }
+    // The role is deliberately not written here: it changes over time and is injected into
+    // the system prompt from `bots.role` instead, so SOUL.md can never go stale.
     return """# {name}
 
-Role: {role}
-
 ## Guidelines
-- Focus strictly on your assigned `{role}` responsibilities and workspace.
+- Focus strictly on your current role (given in the system prompt) and your workspace.
 - Read shared Blackboard specs by reference; never alter locked specifications.
 - Keep responses concise and evidence-based. Use `NO_REPLY` when an acknowledgment requires no action.
 """

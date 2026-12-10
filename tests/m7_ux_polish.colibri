@@ -265,6 +265,7 @@ fn run_inline_approval_client(
     // Create a strict-policy bot so write_file triggers approval_required
     let bot_req = json_util.obj()
     bot_req.set_str("name", "strict-dev")
+    bot_req.set_str("toolset", "coding")
     bot_req.set_str("model", "deepseek/deepseek-chat")
     bot_req.set_str("approval_policy", "strict")
     bot_req.set_str("workspace_path", ws)

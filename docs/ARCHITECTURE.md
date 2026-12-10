@@ -104,7 +104,7 @@ flowchart TD
 - Running bare `flora` or `flora chat` opens your direct thread with the Coordinator.
 - You manage your whole bot organization conversationally — *"Create a `payments` group from the `fullstack-squad` blueprint, point it at `~/code/payments`, and have Backend + Frontend build invoice pagination."*
 - **Coordinator-only orchestration tools** (subject to approval policy):
-  - `manage_bot` (create, update role/SOUL/model/engine, archive)
+  - `manage_bot` (create, update free-text role/SOUL/model/engine, archive; new bots start with no role and `readonly` tools)
   - `manage_group` & `manage_room` (create/archive groups & rooms, add/remove member bots, assign room lead)
   - `manage_task` (create, assign, set `depends_on`, reprioritize, verify/close)
   - `post_to_room` & `summarize_group` (dispatch briefs, resolve deadlocks, compile standups)
@@ -112,8 +112,10 @@ flowchart TD
 
 ### 4.2 Rooms & Roles
 - A **Room** (e.g. `#backend`, `#frontend`, `#qa`, `#research`) is a multi-bot channel belonging to a Room Group (or global).
-- Each bot joins a room with an explicit **Role**:
-  - `coordinator` · `lead` (routes incoming room requests, breaks down work) · `implementer` · `reviewer` · `tester` · `researcher` · `observer`
+- **Roles are free text in your own words, not a fixed list** (for example *"invoice pagination researcher: find how other APIs paginate"*). A role is trimmed, at most 200 characters, a single line; an empty role means "no role yet". Only the word `coordinator` is reserved: the chief bot (`is_coordinator`) always holds it and can never change it, and no other bot can take it.
+- **New bots start with no role** and the `readonly` toolset (model: the one you pass, else `default_model`). Their system prompt tells them to ask you what you want them to do.
+- **The bot picks its own role, toolset and model through chat.** Once the work is clear, it calls `set_role` with a short role, a `toolset` (`coding`, `readonly`, `research`, `ops`) and a `model` (or `@alias`). This applies immediately with **no approval card** under every approval policy (the tool is classified `readonly`) and is recorded as an audit entry and a `bot_role_updated` event (`prev_role`, `role`, `toolset`, `model`, `scope`, `room_id`). Toolset and model are always bot-wide; `scope` (`room` inside a room, otherwise `bot`) only decides whether the role *text* is the bot's own role or a room-specific role (`room_members.role`). You can also set a role yourself from the Bots view, `PATCH /v1/bots/:id`, `flora bot set-role` or `/role`.
+- **Room lead is a room setting** (`rooms.lead_bot_id`), not a role: a lead routes incoming room requests and breaks down work regardless of its role text.
 - **Mixed-Engine Rooms:** A single room can pair a Flora Native bot (e.g. `@architect` on DeepSeek Reasoner) with an external ACP harness (e.g. `@coder` on OpenCode or Claude Code) and another Native bot (`@reviewer` on Command Code).
 - **Live Drop-In & Steering:** You can join any room live (`flora room join payments/#backend`), watch streaming turns from every bot, `/pause` or `/resume` the room, inject a message, or reassign a bot's model mid-flight.
 
@@ -140,7 +142,7 @@ Multi-bot rooms must never spiral into runaway token burn:
 
 ### 4.6 Git Worktree Isolation & Room Blueprints
 - **Git Worktree Isolation:** When multiple bots/rooms target the same git repository, `florad` can automatically provision a dedicated `git worktree` + branch per bot or per task (`~/.flora/worktrees/<group>/<bot>-<task_id>/`, branch `flora/<room>/<task_id>`). Bots edit, build, and test in parallel with zero file conflicts; the `reviewer`/`lead` inspects diffs and merges cleanly (or opens a PR).
-- **Room Blueprints (TOML Team Templates):** Save reusable org templates under `~/.flora/blueprints/` (ship built-ins like `fullstack-squad.toml`, `research-desk.toml`, `security-audit.toml`) defining rooms, roles, role-based model tiers, toolsets, default `SOUL.md` templates, and initial Blackboard files:
+- **Room Blueprints (TOML Team Templates):** Save reusable org templates under `~/.flora/blueprints/` (ship built-ins like `fullstack-squad.toml`, `research-desk.toml`, `security-audit.toml`) defining rooms, free-text roles, explicit per-bot models, toolsets, default `SOUL.md` templates, and initial Blackboard files:
   ```bash
   flora group spawn payments --blueprint fullstack-squad --repo ~/code/payments
   ```
@@ -219,7 +221,7 @@ flora/
 │   ├── opencode_go.colibri      # OpenCode Go preset (x-opencode-session, model-based routing)
 │   ├── openrouter.colibri       # OpenRouter preset (sticky routing, model catalog, Referer/Title)
 │   ├── deepseek.colibri         # DeepSeek preset (disk-cache prefix + reasoning_content)
-│   └── registry.colibri         # Provider resolution, role tiers, fallback failover, live /models sync
+│   └── registry.colibri         # Provider resolution, fallback failover, live /models sync
 ├── harness/
 │   ├── harness.colibri          # Unified Harness interface (run_turn, cancel, resume, status)
 │   ├── native_loop.colibri      # Built-in tool-calling agent loop + batched compaction + learning nudge
@@ -277,26 +279,17 @@ Every provider implements one Colibri interface (`LlmProvider`) emitting normali
 > [!TIP]
 > **Colibri `#159` Workaround:** Because `json.encode` currently serializes `none` fields as `null`, `core/json_util.colibri` builds outgoing API payloads as sorted-key `json.Value` maps omitting `none` keys — solving both schema strictness and deterministic prefix serialization for prompt caching!
 
-### 6.2 Model Selection, Role-Based Tiers & Fleet Routing
+### 6.2 Model Selection & Fleet Routing
 
 - **Canonical IDs & Aliases:** `provider/model-id` (e.g. `opencode-go/deepseek-v4.1-flash`, `command-code/kimi-k3`, `openrouter/anthropic/claude-sonnet-4.5`, `deepseek/deepseek-reasoner`) or aliases (`@fast`, `@coding`, `@reasoning`).
-- **Role-Based Model Tiers (`config.toml`):** Automatically assign optimal models by role when spawning bots or blueprints:
-  ```toml
-  [role_models]
-  coordinator = "command-code/kimi-k3"
-  lead        = "command-code/kimi-k3"
-  reviewer    = "openrouter/anthropic/claude-sonnet-4.5"
-  implementer = "opencode-go/deepseek-v4.1-flash"
-  tester      = "opencode-go/deepseek-v4.1-flash"
-  triage      = "deepseek/deepseek-chat"
-  ```
+- **No role tiers:** models are not derived from roles (the old `[role_models]` table is gone; a leftover `[role_models]` table in an existing `config.toml` is ignored). A new bot gets the model you pass, else `default_model`; built-in blueprints name an explicit `model` per bot; a bot can switch its own model with `set_role`.
 - **Hierarchical Override Order (most specific wins):**
   1. Per-turn flag (`flora send coder -m ...`)
   2. Per-thread / per-room override (`/model ...` in REPL or `PATCH /v1/threads/:id`)
   3. Per-routine override
   4. Per-bot config (`model`, `fast_model` for compaction/skill distillation/quiet checks, ordered `fallback_models` for quota failover)
-  5. Role default (`[role_models]`) → Global `default_model`
-- **Single & Bulk Switching:** `flora bot set-model <bot> <model>`, `--room payments/#backend`, `--role implementer`, `--bots a,b`, or `--all` — all backed by `/v1/bots/bulk-model` for Desktop & Android too.
+  5. Global `default_model`
+- **Single & Bulk Switching:** `flora bot set-model <bot> <model>`, `--room payments/#backend`, `--role "invoice pagination researcher"` (matches role text case-insensitively, exact after trimming), `--bots a,b`, or `--all` — all backed by `/v1/bots/bulk-model` for Desktop & Android too.
 - **ACP Model Forwarding:** For ACP bots, forwards the selected model via ACP's `session/set_config_option` (when advertised) or harness flags/env.
 
 ### 6.3 Prompt Caching & Cost Optimization Strategy
@@ -350,10 +343,10 @@ args = ["acp"]
 
 Stored at `~/.flora/flora.db` (local) or `/var/lib/flora/flora.db` (remote):
 
-- **`bots`**: `id`, `name` (unique slug), `display_name`, `role`, `is_coordinator` (bool), `profile_dir`, `engine` (`native` | `acp`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
+- **`bots`**: `id`, `name` (unique slug), `display_name`, `role` (free text, default empty = no role yet; `coordinator` is reserved for the chief), `is_coordinator` (bool), `profile_dir`, `engine` (`native` | `acp`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
 - **`room_groups`**: `id`, `name` (unique slug), `description`, `repo_path`, `blueprint`, `budget_usd_limit`, `budget_token_limit`, `created_at`
 - **`rooms`**: `id`, `group_id` (nullable for global rooms), `name`, `purpose`, `lead_bot_id`, `paused` (bool), `max_hops`, `budget_usd_limit`, `created_at`
-- **`room_members`**: `room_id`, `bot_id`, `role`, `joined_at`
+- **`room_members`**: `room_id`, `bot_id`, `role` (free text; empty means no room-specific role, otherwise it overrides the bot's role text inside that room), `joined_at`
 - **`threads`**: `id`, `bot_id` (nullable if room-backed), `room_id` (nullable if DM), `title`, `model_override`, `acp_session_id`, `status` (`idle` | `running` | `waiting_approval` | `handoff_required` | `paused`), `handoff_note`, `tainted` (bool), `last_prefix_hash`, `created_at`, `updated_at`
 - **`messages`** + **`messages_fts` (FTS5)**: `id`, `thread_id`, `room_id`, `sender_type` (`user` | `bot` | `system` | `cross_room`), `sender_bot_id`, `from_room_id`, `role` (`user` | `assistant` | `tool` | `system`), `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `model_used`, `usage_json`, `created_at`
 - **`tasks`**: `id`, `group_id`, `room_id`, `title`, `description`, `assignee_bot_id`, `reviewer_bot_id`, `status` (`backlog` | `in_progress` | `in_review` | `blocked` | `done`), `git_branch`, `worktree_path`, `created_by`, `created_at`, `updated_at`
@@ -415,7 +408,7 @@ flora room send payments/#frontend "Check API_CONTRACT.md on the blackboard and 
 
 # Switch models per bot, per role, per room, or fleet-wide
 flora bot set-model api-dev opencode-go/deepseek-v4.1-flash
-flora bot set-model --role reviewer command-code/kimi-k3
+flora bot set-model --role "code reviewer" command-code/kimi-k3
 flora bot set-model --room payments/#frontend @coding
 flora bot set-model --all @fast
 
@@ -467,7 +460,7 @@ Each milestone produces a clean, tested, runnable slice — no big-bang rewrites
 - **Milestone 1 — Core Daemon, Storage, Providers & Prompt Caching**
   - SQLite schema & FTS5 migrations, shared `USER.md` + per-bot profile manager (`SOUL.md`, `MEMORY.md`, `skills/`).
   - `providers/cache_policy.colibri` (4-layer append-only layout, provider breakpoints, prefix hash guard).
-  - `wire_openai` & `wire_anthropic` streaming adapters + **Command Code**, **OpenCode Go**, **OpenRouter**, **DeepSeek**, and BYOK + live model catalog & role tiers.
+  - `wire_openai` & `wire_anthropic` streaming adapters + **Command Code**, **OpenCode Go**, **OpenRouter**, **DeepSeek**, and BYOK + live model catalog.
   - `florad` HTTP + SSE server (`httpd`) with auth and local auto-start.
 - **Milestone 2 — Native Agent Loop, Toolsets, Security/Redaction, Drafts & Base CLI**
   - Built-in tools (`fs`, scrubbed `shell`, `grep/glob`, `memory` + FTS5 recall, `skill_save`, `draft_create`, `request_handoff`) + named `toolsets.colibri`.

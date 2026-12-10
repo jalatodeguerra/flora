@@ -732,7 +732,7 @@ impl FloraDb {
         return ok(changed > 0)
     }
 
-    /// Bulk-updates models across bots matching `role`, `bot_names`, or `all = true`.
+    /// Bulk-updates models across bots whose role text equals `role` (case-insensitive), `bot_names`, or `all = true`.
     /// Returns the number of bots updated.
     pub fn bulk_update_models(
         self,
@@ -762,8 +762,9 @@ impl FloraDb {
         let params = base_params.clone()
 
         if let some(r) = role {
-            where_parts.push("role = ?")
-            params.push(.Str(r))
+            // Roles are free text: match case-insensitively, exact after trimming.
+            where_parts.push("lower(trim(role)) = ?")
+            params.push(.Str(r.trim().to_lower()))
         }
 
         if let some(names) = bot_names {
