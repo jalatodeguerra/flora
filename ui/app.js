@@ -563,6 +563,7 @@ async function refreshBots() {
     const c = getCoordinatorBot();
     state.selectedBotId = c ? c.id : null;
   }
+  renderNavBots();
 }
 
 async function refreshGroupsAndRooms() {
@@ -832,8 +833,190 @@ function closeAsideSheet(restore = true) {
   asideReturn = null;
 }
 
+// Inline "new room" row in the nav. navNew = null | { where: "top" | "group", group: id | null, text, busy }.
+let navNew = null;
+
+function openNavNewRoom(groupId, where = "group", bots = null, text = null) {
+  navNew = { where, group: groupId || null, text: text != null ? text : navNew ? navNew.text : "", busy: false, bots: bots || null };
+  renderNavRooms();
+  const inp = document.querySelector(".nav-new-room input");
+  if (inp) inp.focus();
+}
+
+function closeNavNewRoom() {
+  navNew = null;
+  renderNavRooms();
+}
+
+async function createNavRoom() {
+  if (!navNew || navNew.busy) return;
+  const name = navNew.text.trim();
+  if (!name) return;
+  const groupId = navNew.where === "top" ? state.selectedGroupId || null : navNew.group;
+  navNew.busy = true;
+  try {
+    const res = await apiRequest("/v1/rooms", { method: "POST", body: { name, group_id: groupId } });
+    const room = res.room || {};
+    const bots = navNew.bots || [];
+    navNew = null;
+    const failed = [];
+    for (const id of bots) {
+      try { await apiRequest(`/v1/rooms/${encodeURIComponent(room.id)}/members`, { method: "POST", body: { bot: id } }); }
+      catch (err) { const b = getBotById(id); failed.push(`@${b ? b.name : id}: ${err.message}`); }
+    }
+    await refreshGroupsAndRooms();
+    const who = bots.map((id) => { const b = getBotById(id); return `@${b ? b.name : id}`; }).join(" and ");
+    if (failed.length) showToast(`Created #${room.name || name}; could not add ${failed.join("; ")}`, "warn");
+    else showToast(bots.length ? `Created #${room.name || name} with ${who}` : `Created room #${room.name || name}`);
+    if (room.id) window.location.hash = `#/room/${encodeURIComponent(room.id)}`;
+    if (state.route.name === "rooms") await renderRoute(true);
+  } catch (err) {
+    if (navNew) navNew.busy = false;
+    showToast(err.message, "error");
+    const inp = document.querySelector(".nav-new-room input");
+    if (inp) inp.focus();
+  }
+}
+
+function buildNavNewRow() {
+  const groupId = navNew.where === "top" ? state.selectedGroupId || null : navNew.group;
+  const g = groupId ? getGroupById(groupId) : null;
+  const input = el("input", { type: "text", className: "nav-new-input", attrs: { placeholder: "Room name", "aria-label": "New room name", autocomplete: "off", maxlength: 80 } });
+  input.value = navNew.text;
+  input.addEventListener("input", () => { if (navNew) navNew.text = input.value; });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); swallow(createNavRoom()); }
+    else if (e.key === "Escape") { e.preventDefault(); closeNavNewRoom(); }
+  });
+  input.addEventListener("blur", () => {
+    setTimeout(() => { if (navNew && !navNew.busy && !navNew.text.trim() && document.activeElement !== input) closeNavNewRoom(); }, 0);
+  });
+  const more = el("button", { type: "button", className: "nav-new-more", text: "More options…" });
+  more.addEventListener("mousedown", (e) => e.preventDefault());
+  more.addEventListener("click", () => {
+    if (!state.token) return;
+    if (groupId) state.selectedGroupId = groupId;
+    closeNavNewRoom();
+    openNewRoomDialog("blank");
+  });
+  const pair = (navNew.bots || []).map((id) => getBotById(id)).filter(Boolean);
+  return el("div", { className: "nav-new-room" }, [
+    input,
+    pair.length ? el("div", { className: "nav-new-bots" }, [el("span", { className: "faint", text: "with" }), ...pair.map((b) => el("span", { className: "nav-new-chip" }, [el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(b.name) }), el("span", { text: `@${b.name}` })]))]) : null,
+    el("div", { className: "nav-new-foot" }, [el("span", { className: "nav-new-target", text: g ? `in ${g.name}` : "ungrouped" }), more]),
+  ]);
+}
+
+// ---- bots in the nav + drag a bot onto a room
+const BOT_DND = "application/x-flora-bot";
+
+function renderNavBots() {
+  const host = $("nav-bot-list");
+  if (!host) return;
+  clearEl(host);
+  for (const b of state.bots) {
+    const row = el("a", { className: "sel nav-bot", title: "Drag into a room to add, or onto another bot to start a room with both", attrs: { href: `#/bots/${encodeURIComponent(b.id)}`, draggable: "true", "data-bot-id": b.id } }, [
+      el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(b.name) }),
+      el("span", { className: "nav-bot-name", text: `@${b.name}` }),
+      b.role ? el("span", { className: "meta", text: b.role }) : null,
+    ]);
+    row.addEventListener("dragstart", (e) => {
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData(BOT_DND, b.id);
+      e.dataTransfer.setData("text/plain", `@${b.name}`);
+      document.body.classList.add("dragging-bot");
+      row.classList.add("drag-src");
+    });
+    row.addEventListener("dragend", () => row.classList.remove("drag-src"));
+    wireBotOnBotDrop(row, b);
+    host.appendChild(row);
+  }
+  if (!state.bots.length) host.appendChild(el("div", { className: "nav-empty", text: "No bots yet" }));
+}
+
+function clearBotDropHighlights() {
+  document.body.classList.remove("dragging-bot");
+  for (const n of document.querySelectorAll(".drop-over")) n.classList.remove("drop-over");
+}
+document.addEventListener("dragend", clearBotDropHighlights);
+document.addEventListener("drop", () => setTimeout(clearBotDropHighlights, 0));
+
+function wireBotDrop(node, getRoomId) {
+  const isBot = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes(BOT_DND);
+  node.addEventListener("dragover", (e) => {
+    if (!isBot(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    node.classList.add("drop-over");
+  });
+  node.addEventListener("dragleave", (e) => {
+    if (!isBot(e)) return;
+    if (e.relatedTarget && node.contains(e.relatedTarget)) return;
+    node.classList.remove("drop-over");
+  });
+  node.addEventListener("drop", (e) => {
+    if (!isBot(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    node.classList.remove("drop-over");
+    clearBotDropHighlights();
+    const botId = e.dataTransfer.getData(BOT_DND);
+    if (botId) swallow(addBotToRoom(botId, getRoomId()));
+  });
+}
+
+// Drop a bot onto another bot: open the inline new-room row prefilled with both bots.
+// Enter creates the room (POST /v1/rooms) and adds both with their own roles (POST /v1/rooms/:id/members).
+function wireBotOnBotDrop(row, target) {
+  const isBot = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes(BOT_DND);
+  row.addEventListener("dragover", (e) => {
+    if (!isBot(e) || row.classList.contains("drag-src")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    row.classList.add("drop-over");
+  });
+  row.addEventListener("dragleave", (e) => {
+    if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+    row.classList.remove("drop-over");
+  });
+  row.addEventListener("drop", (e) => {
+    if (!isBot(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearBotDropHighlights();
+    const srcId = e.dataTransfer.getData(BOT_DND);
+    const src = getBotById(srcId);
+    if (!src || src.id === target.id) return;
+    openNavNewRoom(state.selectedGroupId || null, "top", [target.id, src.id], `${target.name}-${src.name}`);
+    const inp = document.querySelector(".nav-new-room input");
+    if (inp) inp.select();
+  });
+}
+
+async function addBotToRoom(botId, roomId) {
+  const bot = getBotById(botId);
+  const c = state.chat && state.chat.kind === "room" && state.chat.roomId === roomId ? state.chat : null;
+  const room = (state.rooms.find((r) => r.id === roomId)) || (c && c.detail && c.detail.room) || { name: roomId };
+  const label = `@${bot ? bot.name : botId}`;
+  try {
+    let members = c && c.detail ? c.detail.members : state.roomMembers.get(roomId);
+    if (!members) members = (await apiRequest(`/v1/rooms/${encodeURIComponent(roomId)}`)).members || [];
+    if (members.some((m) => m.bot_id === botId)) {
+      state.roomMembers.set(roomId, members);
+      showToast(`${label} is already in #${room.name}`);
+      return;
+    }
+    await apiRequest(`/v1/rooms/${encodeURIComponent(roomId)}/members`, { method: "POST", body: { bot: botId } });
+    if (c) { await reloadRoomDetail(c); state.roomMembers.set(roomId, c.detail.members || []); }
+    else state.roomMembers.set(roomId, (await apiRequest(`/v1/rooms/${encodeURIComponent(roomId)}`)).members || []);
+    showToast(`Added ${label} to #${room.name}`);
+    if (state.route.name === "rooms") await renderRoute(true);
+  } catch (err) { showToast(err.message, "error"); }
+}
+
 function renderNavRooms() {
   const tree = $("nav-room-tree");
+  const refocus = !!(navNew && tree.contains(document.activeElement) && document.activeElement.closest(".nav-new-room"));
   const openState = new Map();
   for (const d of tree.querySelectorAll("details[data-group]")) openState.set(d.dataset.group, d.open);
   clearEl(tree);
@@ -846,26 +1029,43 @@ function renderNavRooms() {
       byGroup.get(r.group_id).push(r);
     } else ungrouped.push(r);
   }
-  const roomLink = (r) => el("a", { className: "sel nav-room", attrs: { href: `#/room/${encodeURIComponent(r.id)}`, "data-room-id": r.id } }, [
-    el("span", { className: "hash", text: "#" }),
-    el("span", { text: r.name }),
-    r.paused ? el("span", { className: "meta", text: "paused" }) : null,
-  ]);
+  const roomLink = (r) => {
+    const a = el("a", { className: "sel nav-room", attrs: { href: `#/room/${encodeURIComponent(r.id)}`, "data-room-id": r.id } }, [
+      el("span", { className: "hash", text: "#" }),
+      el("span", { text: r.name }),
+      r.paused ? el("span", { className: "meta", text: "paused" }) : null,
+    ]);
+    wireBotDrop(a, () => r.id);
+    return a;
+  };
   const chev = () => icon("chevron", 12).cloneNode(true);
   const mkGroup = (key, label, rooms) => {
     const det = el("details", { attrs: { "data-group": key, open: openState.has(key) ? (openState.get(key) ? true : null) : true }, className: "nav-group" });
-    const sum = el("summary", {}, [chev(), el("span", { text: label }), el("span", { className: "count", text: String(rooms.length) })]);
+    const plus = el("button", { type: "button", className: "nav-group-add", title: `New room in ${label}`, attrs: { "aria-label": `New room in ${label}` } }, [icon("plus", 12).cloneNode(true)]);
+    plus.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      det.open = true;
+      openNavNewRoom(key === "_ungrouped" ? null : key);
+    });
+    const sum = el("summary", {}, [chev(), el("span", { text: label }), plus, el("span", { className: "count", text: String(rooms.length) })]);
     sum.querySelector("svg").classList.add("chev");
     det.appendChild(sum);
-    det.appendChild(el("div", { className: "nav-group-body" }, rooms.map(roomLink)));
+    const body = el("div", { className: "nav-group-body" }, rooms.map(roomLink));
+    if (navNew && navNew.where === "group" && (navNew.group || "_ungrouped") === key) body.prepend(buildNavNewRow());
+    det.appendChild(body);
     return det;
   };
+  if (navNew && navNew.where === "top") tree.appendChild(buildNavNewRow());
+  const hadGroupForNew = navNew && navNew.where === "group" && (navNew.group ? state.groups.some((g) => g.id === navNew.group) : ungrouped.length > 0);
+  if (navNew && navNew.where === "group" && !hadGroupForNew) { navNew.where = "top"; tree.appendChild(buildNavNewRow()); }
   if (state.groups.length === 0 && ungrouped.length === 0) {
-    tree.appendChild(el("div", { className: "nav-empty", text: "No rooms yet" }));
+    if (!navNew) tree.appendChild(el("div", { className: "nav-empty", text: "No rooms yet" }));
   } else {
     for (const g of state.groups) tree.appendChild(mkGroup(g.id, g.name, byGroup.get(g.id) || []));
     if (ungrouped.length) tree.appendChild(mkGroup("_ungrouped", "Ungrouped", ungrouped));
   }
+  if (refocus) { const inp = tree.querySelector(".nav-new-room input"); if (inp) inp.focus(); }
   updateNavCurrent();
 }
 
@@ -1598,16 +1798,18 @@ function renderRoomAside() {
       ]),
     ]);
   };
+  const membersSec = el("section", { className: "members-drop" }, [
+    el("h2", { text: "Members" }),
+    ...members.map(memberRow),
+    members.length === 0 ? el("div", { className: "empty", text: "No members yet." }) : null,
+    candidates.length ? el("div", { className: "toolbar" }, [sel, add]) : null,
+  ]);
+  wireBotDrop(membersSec, () => c.roomId);
   const closeBtn = el("button", { type: "button", className: "sel btn aside-close" }, [icon("back", 16), "Back to room"]);
   closeBtn.addEventListener("click", () => closeAsideSheet());
   const secs = [
     closeBtn,
-    el("section", {}, [
-      el("h2", { text: "Members" }),
-      ...members.map(memberRow),
-      members.length === 0 ? el("div", { className: "empty", text: "No members yet." }) : null,
-      candidates.length ? el("div", { className: "toolbar" }, [sel, add]) : null,
-    ]),
+    membersSec,
   ];
 
   // Current in-progress task(s) for this room.
@@ -4406,7 +4608,7 @@ async function connectAndHydrate() {
 
 function setupEventListeners() {
   window.addEventListener("hashchange", () => swallow(onRouteChange()));
-  $("btn-new-room").addEventListener("click", () => { if (state.token) openNewRoomDialog("blank"); });
+  $("btn-new-room").addEventListener("click", () => { if (state.token) openNavNewRoom(null, "top"); });
   $("form-quick-auth").addEventListener("submit", async (e) => {
     e.preventDefault();
     const tok = $("input-quick-token").value.trim();
