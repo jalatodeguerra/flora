@@ -12,7 +12,6 @@ import core.types
 import daemon.context
 import providers.registry
 import storage.db
-import tools.role_tool
 
 fn is_valid_bot_slug(name: str) -> bool {
     if name.is_empty() || name == "bulk-model" || name == "." || name == ".." {
@@ -146,20 +145,21 @@ fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         return err(httpd.fail(409, "bot '{raw_name}' already exists"))
     }
 
+    // Roles are free text; a new bot starts with no role ("") unless one is given.
     let role = match json_util.get_str(body, "role") {
-        some(r) => {
-            let rt = r.trim()
-            if types.BotRole.from_str(rt).is_none() {
-                return err(httpd.fail(400, "invalid bot role '{rt}'"))
-            }
-            rt
+        some(r) => match types.normalize_role(r) {
+            ok(rt) => rt
+            err(e) => return err(httpd.fail(400, e.message()))
         }
-        none => "implementer"
+        none => ""
     }
 
     let is_coordinator = match json_util.get_bool(body, "is_coordinator") {
         some(v) => v
-        none    => role == "coordinator"
+        none    => types.is_coordinator_role(role)
+    }
+    if types.is_coordinator_role(role) && !is_coordinator {
+        return err(httpd.fail(400, "the role 'coordinator' is reserved for the chief bot"))
     }
 
     let display_name = match json_util.get_str(body, "display_name") {
@@ -195,13 +195,9 @@ fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     let raw_model = match json_util.get_str(body, "model") {
         some(m) => {
             let mt = m.trim()
-            if mt.is_empty() {
-                ctx.config.role_models.get(role) or ctx.config.default_model
-            } else {
-                mt
-            }
+            if mt.is_empty() { ctx.config.default_model } else { mt }
         }
-        none => ctx.config.role_models.get(role) or ctx.config.default_model
+        none => ctx.config.default_model
     }
     let resolved_model = config.resolve_alias(ctx.config, raw_model)
 
@@ -260,12 +256,12 @@ fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
         some(ts) => {
             let tst = ts.trim()
             if tst.is_empty() {
-                if is_coordinator { "coordinator" } else { "coding" }
+                if is_coordinator { "coordinator" } else { "readonly" }
             } else {
                 tst
             }
         }
-        none => if is_coordinator { "coordinator" } else { "coding" }
+        none => if is_coordinator { "coordinator" } else { "readonly" }
     }
 
     let acp_harness = opt_str_field(body, "acp_harness", none)?
@@ -393,18 +389,15 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
     }
 
     let role = match json_util.get_str(body, "role") {
-        some(r) => {
-            let rt = r.trim().to_lower()
-            if types.BotRole.from_str(rt).is_none() {
-                return err(httpd.fail(400, "invalid bot role '{rt}'"))
-            }
-            rt
+        some(r) => match types.normalize_role(r) {
+            ok(rt) => rt
+            err(e) => return err(httpd.fail(400, e.message()))
         }
         none => existing.role
     }
     let role_changed = role != existing.role
     if role_changed {
-        if !existing.is_coordinator && role == "coordinator" {
+        if !existing.is_coordinator && types.is_coordinator_role(role) {
             return err(
                 httpd.fail(
                     400,
@@ -412,28 +405,13 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
                 ),
             )
         }
-        if existing.is_coordinator && role != "coordinator" {
+        if existing.is_coordinator {
             return err(
                 httpd.fail(
                     400,
                     "cannot change coordinator bot '{existing.name}' role away from coordinator",
                 ),
             )
-        }
-        if json_util.get_bool(body, "sync_model") == some(true) && body.get("model").is_none() {
-            if let some(rm) = ctx.config.role_models.get(role) {
-                let trimmed_rm = rm.trim()
-                if !trimmed_rm.is_empty() {
-                    model = config.resolve_alias(ctx.config, trimmed_rm)
-                    model_changed = true
-                    if body.get("provider_id").is_none() {
-                        let (inferred_pid, _) = registry.parse_model_ref(model)
-                        if !inferred_pid.is_empty() {
-                            provider_id = inferred_pid
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -459,10 +437,8 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
         none => existing.approval_policy
     }
 
-    let sync_toolset = match json_util.get_bool(body, "sync_toolset") {
-        some(v) => v
-        none    => true
-    }
+    // `sync_toolset` / `sync_model` are accepted for backward compatibility but ignored:
+    // a role change never touches the toolset or model unless those fields are passed.
     let toolset = match json_util.get_str(body, "toolset") {
         some(ts) => {
             let tst = ts.trim()
@@ -471,11 +447,7 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
             }
             tst
         }
-        none => if role_changed && body.get("toolset").is_none() && sync_toolset {
-            role_tool.default_toolset_for_role(role)
-        } else {
-            existing.toolset
-        }
+        none => existing.toolset
     }
 
     let learning_enabled = match body.get("learning_enabled") {

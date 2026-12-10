@@ -73,47 +73,44 @@ fn run_chat_repl_role_client(
         )
         .expect("run /role")
     let show_out = outs.last().expect("show out")
-    assert(show_out.contains("Active bot 'alice' role: implementer"))
+    assert(show_out.contains("Active bot 'alice' role: (no role yet)"))
     assert(show_out.contains("toolset: coding"))
     assert(show_out.contains("model: deepseek/deepseek-chat"))
 
-    // 3. /role researcher (default sync_toolset=true, sync_model=false)
-    let _ = repl
-        .handle_slash_command(
-            c,
-            state,
-            repl.parse_slash_command("/role researcher").expect("parse /role researcher"),
-            emit,
-        )
-        .expect("run /role researcher")
-    let res_out = outs.last().expect("researcher out")
-    assert(res_out.contains("Updated 'alice' role -> researcher"))
-    assert(res_out.contains("toolset: research"))
-    assert(res_out.contains("model: deepseek/deepseek-chat"))
-
-    // 4. /role reviewer --sync-model
+    // 3. /role <free text...> sets the whole text as the role; toolset and model are untouched
     let _ = repl
         .handle_slash_command(
             c,
             state,
             repl
-                .parse_slash_command("/role reviewer --sync-model")
-                .expect("parse /role reviewer --sync-model"),
+                .parse_slash_command("/role invoice pagination researcher")
+                .expect("parse free text role"),
             emit,
         )
-        .expect("run /role reviewer --sync-model")
-    let rev_out = outs.last().expect("reviewer out")
-    assert(rev_out.contains("Updated 'alice' role -> reviewer"))
-    assert(rev_out.contains("toolset: readonly"))
-    assert(rev_out.contains("model: openrouter/claude-sonnet-4.6"))
+        .expect("run /role free text")
+    let res_out = outs.last().expect("free text out")
+    assert(res_out.contains("Updated 'alice' role -> invoice pagination researcher"))
+    assert(res_out.contains("toolset: coding"))
+    assert(res_out.contains("model: deepseek/deepseek-chat"))
 
-    // 5. Invalid role and coordinator rejection + bad usage
+    // 4. Any single word is a valid role too
+    let _ = repl
+        .handle_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/role wizard").expect("parse /role wizard"),
+            emit,
+        )
+        .expect("run /role wizard")
+    assert(outs.last().expect("wizard out").contains("Updated 'alice' role -> wizard"))
+
+    // 5. Coordinator rejection and over-long roles
     assert(
         repl
             .handle_slash_command(
                 c,
                 state,
-                repl.parse_slash_command("/role wizard").expect("invalid role"),
+                repl.parse_slash_command("/role Coordinator").expect("coordinator role"),
                 emit,
             )
             .is_err(),
@@ -123,43 +120,31 @@ fn run_chat_repl_role_client(
             .handle_slash_command(
                 c,
                 state,
-                repl.parse_slash_command("/role coordinator").expect("coordinator role"),
-                emit,
-            )
-            .is_err(),
-    )
-    assert(
-        repl
-            .handle_slash_command(
-                c,
-                state,
-                repl.parse_slash_command("/role --sync-model").expect("missing role"),
+                repl.parse_slash_command("/role {"x".repeat(201)}").expect("long role"),
                 emit,
             )
             .is_err(),
     )
 
-    // Verify exact PATCH payloads sent
+    // Verify exact PATCH payloads sent: only the role, no sync flags
     assert_eq(patch_payloads.len(), 2)
-    assert_eq(json_util.get_str(patch_payloads[0], "role"), some("researcher"))
-    assert_eq(json_util.get_bool(patch_payloads[0], "sync_toolset"), some(true))
-    assert_eq(json_util.get_bool(patch_payloads[0], "sync_model"), some(false))
-
-    assert_eq(json_util.get_str(patch_payloads[1], "role"), some("reviewer"))
-    assert_eq(json_util.get_bool(patch_payloads[1], "sync_toolset"), some(true))
-    assert_eq(json_util.get_bool(patch_payloads[1], "sync_model"), some(true))
+    assert_eq(json_util.get_str(patch_payloads[0], "role"), some("invoice pagination researcher"))
+    assert(patch_payloads[0].get("sync_toolset").is_none())
+    assert(patch_payloads[0].get("sync_model").is_none())
+    assert(patch_payloads[0].get("toolset").is_none())
+    assert_eq(json_util.get_str(patch_payloads[1], "role"), some("wizard"))
 }
 
-test "M13 chat REPL /role shows current role, updates role with optional --sync-model, and validates inputs" {
+test "M13 chat REPL /role shows current role, sets free-text roles, and validates inputs" {
     let prev_nc = os.env("NO_COLOR") or ""
     defer os.set_env("NO_COLOR", prev_nc)
     os.set_env("NO_COLOR", "1")
 
     let token = "m13-chat-repl-token"
     let patch_payloads: List[json.Value] = []
-    let mut cur_role = "implementer"
-    let mut cur_toolset = "coding"
-    let mut cur_model = "deepseek/deepseek-chat"
+    let mut cur_role = ""
+    let cur_toolset = "coding"
+    let cur_model = "deepseek/deepseek-chat"
 
     let router = httpd.Router()
     router.get(
@@ -184,19 +169,7 @@ test "M13 chat REPL /role shows current role, updates role with optional --sync-
             patch_payloads.push(body)
 
             let role = json_util.get_str(body, "role") or cur_role
-            let sync_ts = json_util.get_bool(body, "sync_toolset") or false
-            let sync_mod = json_util.get_bool(body, "sync_model") or false
             cur_role = role
-            if sync_ts {
-                cur_toolset = match role {
-                    "researcher" => "research"
-                    "reviewer"   => "readonly"
-                    _            => "coding"
-                }
-            }
-            if sync_mod && role == "reviewer" {
-                cur_model = "openrouter/claude-sonnet-4.6"
-            }
 
             let b = json_util.obj()
             b.set_str("id", "bot_alice")
@@ -240,7 +213,7 @@ fn run_room_repl_role_client(
             emit,
         )
         .expect("run /help")
-    assert(outs.last().expect("room help").contains("/role <bot> <new_role>"))
+    assert(outs.last().expect("room help").contains("/role <bot> <role text>"))
 
     // 2. /role alice researcher assigns room-scoped researcher role
     let res = repl
@@ -262,7 +235,21 @@ fn run_room_repl_role_client(
         "Updated 'alice' role in room 'payments/#backend' -> researcher",
     )
 
-    // 3. Usage error on missing or extra args
+    // 2b. Multi-word free text is joined into one role
+    let _ = repl
+        .handle_room_slash_command(
+            c,
+            state,
+            repl.parse_slash_command("/role @alice billing summary writer").expect("parse free"),
+            emit,
+        )
+        .expect("run /role free text")
+    assert_eq(
+        outs.last().expect("room free out"),
+        "Updated 'alice' role in room 'payments/#backend' -> billing summary writer",
+    )
+
+    // 3. Usage error on missing role text
     let err_missing = repl.handle_room_slash_command(
         c,
         state,
@@ -271,7 +258,7 @@ fn run_room_repl_role_client(
     )
     assert(err_missing.is_err())
     match err_missing {
-        err(e) => assert(e.message().contains("usage: /role <bot> <role>"))
+        err(e) => assert(e.message().contains("usage: /role <bot> <role text>"))
         ok(_)  => panic("expected usage error")
     }
 
@@ -283,24 +270,25 @@ fn run_room_repl_role_client(
     )
     assert(err_none.is_err())
 
-    // 4. Invalid role rejection
+    // 4. Reserved word rejection
     assert(
         repl
             .handle_room_slash_command(
                 c,
                 state,
-                repl.parse_slash_command("/role alice bogus").expect("bad role"),
+                repl.parse_slash_command("/role alice coordinator").expect("bad role"),
                 emit,
             )
             .is_err(),
     )
 
-    assert_eq(member_calls.len(), 1)
+    assert_eq(member_calls.len(), 2)
     assert_eq(json_util.get_str(member_calls[0], "bot"), some("alice"))
     assert_eq(json_util.get_str(member_calls[0], "role"), some("researcher"))
+    assert_eq(json_util.get_str(member_calls[1], "role"), some("billing summary writer"))
 }
 
-test "M13 room REPL /role <bot> <role> assigns room-scoped role and validates args" {
+test "M13 room REPL /role <bot> <role text> assigns a room-scoped free-text role and validates args" {
     let prev_nc = os.env("NO_COLOR") or ""
     defer os.set_env("NO_COLOR", prev_nc)
     os.set_env("NO_COLOR", "1")
@@ -351,38 +339,46 @@ fn run_cli_role_commands_client(
     app.run_with_output(["bot", "--help"], fn(s) { bot_help_out.push(s) }).expect("bot --help")
     let bot_help_txt = bot_help_out.join("\n")
     assert(bot_help_txt.contains("flora bot set-role"))
-    assert(bot_help_txt.contains("--sync-model"))
-    assert(bot_help_txt.contains("--keep-toolset"))
+    assert(!bot_help_txt.contains("--sync-model"))
+    assert(!bot_help_txt.contains("--keep-toolset"))
 
     let room_help_out: List[str] = []
     app.run_with_output(["room", "--help"], fn(s) { room_help_out.push(s) }).expect("room --help")
     let room_help_txt = room_help_out.join("\n")
     assert(room_help_txt.contains("flora room set-role"))
 
-    // 2. flora bot set-role alice researcher --sync-model
+    // 2. flora bot set-role alice "<free text>": toolset and model are untouched
     let out1: List[str] = []
     app
         .run_with_output(
-            ["bot", "set-role", "alice", "researcher", "--sync-model", "--home", tmp],
+            ["bot", "set-role", "alice", "invoice pagination researcher", "--home", tmp],
             fn(s) { out1.push(s) },
         )
-        .expect("bot set-role researcher --sync-model")
+        .expect("bot set-role free text")
     let txt1 = out1.join("\n")
-    assert(txt1.contains("Updated bot 'alice' role -> researcher"))
-    assert(txt1.contains("toolset: research"))
-    assert(txt1.contains("model: deepseek/deepseek-reasoner"))
+    assert(txt1.contains("Updated bot 'alice' role -> invoice pagination researcher"))
+    assert(txt1.contains("toolset: coding"))
+    assert(txt1.contains("model: deepseek/deepseek-chat"))
 
-    // 3. flora bot set-role alice reviewer --keep-toolset
+    // 3. Legacy --sync-model / --keep-toolset flags are tolerated and ignored
     let out2: List[str] = []
     app
         .run_with_output(
-            ["bot", "set-role", "alice", "reviewer", "--keep-toolset", "--home", tmp],
+            [
+                "bot",
+                "set-role",
+                "alice",
+                "reviewer",
+                "--keep-toolset",
+                "--sync-model",
+                "--home",
+                tmp,
+            ],
             fn(s) { out2.push(s) },
         )
-        .expect("bot set-role reviewer --keep-toolset")
-    let txt2 = out2.join("\n")
-    assert(txt2.contains("Updated bot 'alice' role -> reviewer"))
-    assert(txt2.contains("toolset: research"))
+        .expect("bot set-role legacy flags")
+    assert(out2.join("\n").contains("Updated bot 'alice' role -> reviewer"))
+    assert(out2.join("\n").contains("toolset: coding"))
 
     // 4. flora bot set-role alice implementer --toolset ops
     let out3: List[str] = []
@@ -406,7 +402,7 @@ fn run_cli_role_commands_client(
         out4.join("\n").contains("Updated 'alice' role in room 'payments/#backend' -> researcher"),
     )
 
-    // 6. Invalid role rejections
+    // 6. Rejections: reserved word, over-long text
     assert(
         app
             .run_with_output(["bot", "set-role", "alice", "coordinator", "--home", tmp], fn(_s) {})
@@ -414,13 +410,16 @@ fn run_cli_role_commands_client(
     )
     assert(
         app
-            .run_with_output(["bot", "set-role", "alice", "invalid", "--home", tmp], fn(_s) {})
+            .run_with_output(
+                ["bot", "set-role", "alice", "{"x".repeat(201)}", "--home", tmp],
+                fn(_s) {},
+            )
             .is_err(),
     )
     assert(
         app
             .run_with_output(
-                ["room", "set-role", "payments/#backend", "alice", "invalid", "--home", tmp],
+                ["room", "set-role", "payments/#backend", "alice", "coordinator", "--home", tmp],
                 fn(_s) {},
             )
             .is_err(),
@@ -428,18 +427,16 @@ fn run_cli_role_commands_client(
 
     // Verify captured HTTP payloads
     assert_eq(bot_patches.len(), 3)
-    assert_eq(json_util.get_str(bot_patches[0], "role"), some("researcher"))
-    assert_eq(json_util.get_bool(bot_patches[0], "sync_model"), some(true))
-    assert_eq(json_util.get_bool(bot_patches[0], "sync_toolset"), some(true))
+    assert_eq(json_util.get_str(bot_patches[0], "role"), some("invoice pagination researcher"))
+    assert(bot_patches[0].get("sync_model").is_none())
+    assert(bot_patches[0].get("sync_toolset").is_none())
     assert(bot_patches[0].get("toolset").is_none())
 
     assert_eq(json_util.get_str(bot_patches[1], "role"), some("reviewer"))
-    assert_eq(json_util.get_bool(bot_patches[1], "sync_model"), some(false))
-    assert_eq(json_util.get_bool(bot_patches[1], "sync_toolset"), some(false))
+    assert(bot_patches[1].get("sync_toolset").is_none())
 
     assert_eq(json_util.get_str(bot_patches[2], "role"), some("implementer"))
     assert_eq(json_util.get_str(bot_patches[2], "toolset"), some("ops"))
-    assert_eq(json_util.get_bool(bot_patches[2], "sync_toolset"), some(true))
 
     assert_eq(room_member_posts.len(), 1)
     assert_eq(json_util.get_str(room_member_posts[0], "bot"), some("alice"))
@@ -467,7 +464,7 @@ test "M13 cli.app: bot set-role, room set-role, and bot/room --help work against
     let bot_patches: List[json.Value] = []
     let room_member_posts: List[json.Value] = []
     let mut cur_toolset = "coding"
-    let mut cur_model = "deepseek/deepseek-chat"
+    let cur_model = "deepseek/deepseek-chat"
 
     let router = httpd.Router()
     router.patch(
@@ -479,19 +476,8 @@ test "M13 cli.app: bot set-role, room set-role, and bot/room --help work against
             bot_patches.push(body)
 
             let role = json_util.get_str(body, "role") or "implementer"
-            let sync_ts = json_util.get_bool(body, "sync_toolset") or false
-            let sync_mod = json_util.get_bool(body, "sync_model") or false
             if let some(explicit_ts) = json_util.get_str(body, "toolset") {
                 cur_toolset = explicit_ts
-            } else if sync_ts {
-                cur_toolset = match role {
-                    "researcher" => "research"
-                    "reviewer"   => "readonly"
-                    _            => "coding"
-                }
-            }
-            if sync_mod && role == "researcher" {
-                cur_model = "deepseek/deepseek-reasoner"
             }
 
             let b = json_util.obj()

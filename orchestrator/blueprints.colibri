@@ -25,6 +25,7 @@ max_hops = 12
 [[rooms.members]]
 bot = "chief"
 role = "coordinator"
+model = "command-code/kimi-k3"
 toolset = "coordinator"
 is_coordinator = true
 
@@ -37,16 +38,19 @@ max_hops = 12
 [[rooms.members]]
 bot = "api-dev"
 role = "implementer"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[rooms.members]]
 bot = "db-dev"
 role = "implementer"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[rooms.members]]
 bot = "be-reviewer"
 role = "reviewer"
+model = "openrouter/anthropic/claude-sonnet-4.5"
 toolset = "readonly"
 
 [[rooms]]
@@ -58,11 +62,13 @@ max_hops = 12
 [[rooms.members]]
 bot = "ui-dev"
 role = "implementer"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[rooms.members]]
 bot = "fe-reviewer"
 role = "reviewer"
+model = "openrouter/anthropic/claude-sonnet-4.5"
 toolset = "readonly"
 
 [[rooms]]
@@ -74,6 +80,7 @@ max_hops = 12
 [[rooms.members]]
 bot = "qa-bot"
 role = "tester"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[blackboard]]
@@ -100,6 +107,7 @@ max_hops = 12
 [[rooms.members]]
 bot = "chief"
 role = "coordinator"
+model = "command-code/kimi-k3"
 toolset = "coordinator"
 is_coordinator = true
 
@@ -112,11 +120,13 @@ max_hops = 12
 [[rooms.members]]
 bot = "lead-researcher"
 role = "researcher"
+model = "deepseek/deepseek-reasoner"
 toolset = "research"
 
 [[rooms.members]]
 bot = "fact-checker"
 role = "reviewer"
+model = "openrouter/anthropic/claude-sonnet-4.5"
 toolset = "readonly"
 
 [[rooms]]
@@ -128,11 +138,13 @@ max_hops = 12
 [[rooms.members]]
 bot = "writer"
 role = "implementer"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[rooms.members]]
 bot = "editor"
 role = "reviewer"
+model = "openrouter/anthropic/claude-sonnet-4.5"
 toolset = "readonly"
 
 [[blackboard]]
@@ -154,6 +166,7 @@ max_hops = 12
 [[rooms.members]]
 bot = "chief"
 role = "coordinator"
+model = "command-code/kimi-k3"
 toolset = "coordinator"
 is_coordinator = true
 
@@ -166,6 +179,7 @@ max_hops = 12
 [[rooms.members]]
 bot = "sec-lead"
 role = "lead"
+model = "command-code/kimi-k3"
 toolset = "coding"
 
 [[rooms]]
@@ -177,11 +191,13 @@ max_hops = 12
 [[rooms.members]]
 bot = "code-auditor"
 role = "reviewer"
+model = "openrouter/anthropic/claude-sonnet-4.5"
 toolset = "readonly"
 
 [[rooms.members]]
 bot = "pentest-bot"
 role = "tester"
+model = "opencode-go/deepseek-v4.1-flash"
 toolset = "coding"
 
 [[blackboard]]
@@ -193,7 +209,7 @@ content = "# Threat Model\\n\\nLocked trust boundaries, assets, and high-risk in
 class BlueprintMemberSpec {
     pub bot: str
     pub display_name: str? = none
-    pub role: str = "implementer"
+    pub role: str = ""
     pub toolset: str? = none
     pub model: str? = none
     pub is_coordinator: bool = false
@@ -269,16 +285,6 @@ fn strip_room_hash(raw: str) -> str {
     return s
 }
 
-fn default_toolset_for_role(role: str) -> str {
-    return match role.trim().to_lower() {
-        "coordinator" => "coordinator"
-        "researcher"  => "research"
-        "reviewer"    => "readonly"
-        "observer"    => "readonly"
-        _             => "coding"
-    }
-}
-
 fn opt_nonempty_str(v: json.Value, key: str) -> str? {
     if let some(s) = json_util.get_str(v, key) {
         let t = s.trim()
@@ -311,7 +317,7 @@ fn parse_member_item(item: json.Value, lead_opt: str?) -> Result[BlueprintMember
         } else if lead_opt == some(bname) {
             "lead"
         } else {
-            "implementer"
+            ""
         }
         return ok(
             BlueprintMemberSpec {
@@ -326,11 +332,10 @@ fn parse_member_item(item: json.Value, lead_opt: str?) -> Result[BlueprintMember
         some(b) => b
         none    => return err("blueprint [[rooms.members]] entry requires 'bot' or 'name'")
     }
-    let role = (opt_nonempty_str(item, "role") or "implementer").to_lower()
-    if types.BotRole.from_str(role).is_none() {
-        return err("invalid bot role '{role}' in blueprint")
-    }
-    let is_coord = (json_util.get_bool(item, "is_coordinator") or false) || role == "coordinator"
+    // Roles are free text; a missing role means "no role yet".
+    let role = types.normalize_role(opt_nonempty_str(item, "role") or "")?
+    let is_coord = (json_util.get_bool(item, "is_coordinator") or false)
+        || types.is_coordinator_role(role)
     return ok(
         BlueprintMemberSpec {
             bot: bot_name,
@@ -523,9 +528,9 @@ fn ensure_blueprint_bot(
         return ok(existing)
     }
 
-    let role = spec.role.trim().to_lower()
-    let is_coord = spec.is_coordinator || role == "coordinator"
-    let raw_model = spec.model or (cfg.role_models.get(role) or cfg.default_model)
+    let role = spec.role.trim()
+    let is_coord = spec.is_coordinator || types.is_coordinator_role(role)
+    let raw_model = spec.model or cfg.default_model
     let resolved_model = config.resolve_alias(cfg, raw_model)
     let (parsed_pid, _) = registry.parse_model_ref(resolved_model)
     let provider_id = if !parsed_pid.is_empty() {
@@ -534,7 +539,7 @@ fn ensure_blueprint_bot(
         let (dp, _) = registry.parse_model_ref(cfg.default_model)
         if dp.is_empty() { "opencode-go" } else { dp }
     }
-    let toolset = spec.toolset or default_toolset_for_role(role)
+    let toolset = spec.toolset or (if is_coord { "coordinator" } else { "readonly" })
     let display_name = spec.display_name or actual_name
     let profile_dir = memory.ensure_bot_profile(home, actual_name, role, is_coord)?
 
@@ -568,7 +573,7 @@ fn ensure_blueprint_bot(
     return ok(created)
 }
 
-/// Spawns a new `RoomGroup`, role-tiered bots with `SOUL.md`/`MEMORY.md` profiles,
+/// Spawns a new `RoomGroup`, bots with `SOUL.md`/`MEMORY.md` profiles,
 /// rooms & memberships, and initial (optionally locked) Blackboard docs from a TOML blueprint,
 /// then publishes `group_spawned` on `EventBus`.
 pub fn spawn_group_from_blueprint(
@@ -623,7 +628,7 @@ pub fn spawn_group_from_blueprint(
                 gname,
                 cfg,
                 mspec.bot,
-                mspec.is_coordinator || mspec.role == "coordinator",
+                mspec.is_coordinator || types.is_coordinator_role(mspec.role),
             )
             let bot = ensure_blueprint_bot(
                 home,

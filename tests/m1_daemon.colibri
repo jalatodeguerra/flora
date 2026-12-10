@@ -130,7 +130,7 @@ fn client_bot_lifecycle_and_security(
 
     let hdrs = auth_headers(token)
 
-    // 1. POST /v1/bots (omit model -> resolves role default for implementer)
+    // 1. POST /v1/bots (omit model -> default_model; roles no longer pick models)
     let create_req1 = json_util.obj()
     create_req1.set_str("name", "api-dev")
     create_req1.set_str("display_name", "API Dev")
@@ -604,10 +604,7 @@ test "M1 daemon: live SSE GET /v1/events receives ready then real-time bot_creat
     let payload = ev_json.get("payload").expect("event payload")
     assert_eq(json_util.get_str(payload, "name"), some("sse-watcher"))
     assert_eq(json_util.get_str(payload, "role"), some("reviewer"))
-    assert_eq(
-        json_util.get_str(payload, "model"),
-        some("openrouter/anthropic/claude-sonnet-4.5"),
-    )
+    assert_eq(json_util.get_str(payload, "model"), some("opencode-go/deepseek-v4.1-flash"))
 }
 
 // ---- Test 5: /v1/models/refresh + /v1/models + Runtime Lifecycle ----

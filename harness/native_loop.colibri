@@ -19,7 +19,6 @@ import providers.registry
 import storage.db
 import tools.connector_tools
 import tools.mcp_client
-import tools.role_tool
 import tools.tool
 import tools.toolsets
 
@@ -271,7 +270,7 @@ pub fn resolve_provider_spec(
 }
 
 /// Resolves the effective model reference (`turn_override` -> `thread.model_override` ->
-/// `bot.model` -> `cfg.role_models[bot.role]` -> `cfg.default_model`), expanding `@aliases`.
+/// `bot.model` -> `cfg.default_model`), expanding `@aliases`.
 pub fn resolve_effective_model(
     cfg: config.FloraConfig,
     bot: db.BotRecord,
@@ -297,14 +296,6 @@ pub fn resolve_effective_model(
         let bm = bot.model.trim()
         if !bm.is_empty() {
             chosen = bm
-        }
-    }
-    if chosen.is_empty() {
-        if let some(rm) = cfg.role_models.get(bot.role) {
-            let t = rm.trim()
-            if !t.is_empty() {
-                chosen = t
-            }
         }
     }
     if chosen.is_empty() {
@@ -368,13 +359,23 @@ pub fn build_frozen_system_prompt(
         sections.push("## Curated Memory (MEMORY.md)\n{memory_md}")
     }
 
+    let mut room_role_text = ""
     if let some(rr) = room_role_override {
-        let trimmed_rr = rr.trim()
-        if !trimmed_rr.is_empty() {
-            sections.push(
-                "## Active Room Role\nYou are assigned the role `{trimmed_rr}` in this room. Operate according to this role and its active toolset.",
-            )
-        }
+        room_role_text = rr.trim()
+    }
+    let bot_role = bot.role.trim()
+    if bot.is_coordinator {
+        // The chief's role is fixed; SOUL.md already describes it.
+    } else if !room_role_text.is_empty() {
+        sections.push(
+            "## Active Room Role\nYou are assigned the role `{room_role_text}` in this room. Operate according to this role.",
+        )
+    } else if !bot_role.is_empty() {
+        sections.push("## Current Role\nYour role: {bot_role}")
+    } else {
+        sections.push(
+            "## No Role Yet\nYou have no role yet. Ask the user what they want you to do. Once that is clear, call `set_role` with a short role, a `toolset` and a `model` that fit the work.",
+        )
     }
 
     return sections.join("\n\n")
@@ -862,16 +863,17 @@ pub fn run_native_turn(
         }
     }
 
-    // Resolve room-scoped role & toolset override if this turn runs inside a room.
+    // Resolve the room-scoped role text override if this turn runs inside a room.
+    // Toolset and model are bot-wide; only the role text can differ per room.
     let mut turn_bot = bot
     let mut room_role_override: str? = none
     if let some(rid) = initial_thread.room_id {
         if let some(member) = ctx.db.get_room_member(rid, bot.id)? {
-            let eff_role = member.role.trim().to_lower()
-            if types.BotRole.from_str(eff_role).is_some()
-                && !bot.is_coordinator
-                && eff_role != bot.role.trim().to_lower()
-                && eff_role != "coordinator" {
+            let eff_role = member.role.trim()
+            if !bot.is_coordinator
+                && !eff_role.is_empty()
+                && eff_role != bot.role.trim()
+                && !types.is_coordinator_role(eff_role) {
                 turn_bot = db.BotRecord {
                     id: bot.id,
                     name: bot.name,
@@ -885,7 +887,7 @@ pub fn run_native_turn(
                     fast_model: bot.fast_model,
                     fallback_models_json: bot.fallback_models_json,
                     acp_harness: bot.acp_harness,
-                    toolset: role_tool.default_toolset_for_role(eff_role),
+                    toolset: bot.toolset,
                     mcp_allowlist_json: bot.mcp_allowlist_json,
                     workspace_path: bot.workspace_path,
                     approval_policy: bot.approval_policy,

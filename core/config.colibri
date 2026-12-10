@@ -42,7 +42,6 @@ pub struct FloraConfig {
     pub daemon_host: str = "127.0.0.1"
     pub daemon_port: int = 7420
     pub aliases: Map[str, str]
-    pub role_models: Map[str, str]
     pub providers: Map[str, ProviderEntry]
     pub remotes: Map[str, RemoteProfile]
     pub harnesses: Map[str, HarnessEntry] = Map[str, HarnessEntry]()
@@ -54,17 +53,6 @@ fn default_aliases() -> Map[str, str] {
         "@fast": "deepseek/deepseek-chat",
         "@coding": "opencode-go/deepseek-v4.1-flash",
         "@reasoning": "deepseek/deepseek-reasoner",
-    }
-}
-
-fn default_role_models() -> Map[str, str] {
-    return {
-        "coordinator": "command-code/kimi-k3",
-        "lead": "command-code/kimi-k3",
-        "reviewer": "openrouter/anthropic/claude-sonnet-4.5",
-        "implementer": "opencode-go/deepseek-v4.1-flash",
-        "tester": "opencode-go/deepseek-v4.1-flash",
-        "researcher": "deepseek/deepseek-reasoner",
     }
 }
 
@@ -119,7 +107,6 @@ impl FloraConfig {
             daemon_host: "127.0.0.1",
             daemon_port: 7420,
             aliases: default_aliases(),
-            role_models: default_role_models(),
             providers: default_providers(),
             remotes: default_remotes(),
             harnesses: Map[str, HarnessEntry](),
@@ -225,13 +212,7 @@ pub fn load_config(home: str) -> Result[FloraConfig] {
         }
     }
 
-    if let some(role_map) = json_util.get_obj(root, "role_models") {
-        for (k, val) in role_map {
-            if let some(s) = val.as_str() {
-                cfg.role_models[k] = s
-            }
-        }
-    }
+    // `[role_models]` was removed (roles are free text now); legacy tables are ignored.
 
     if let some(prov_map) = json_util.get_obj(root, "providers") {
         for (pid, pval) in prov_map {
@@ -334,15 +315,6 @@ pub fn save_config(home: str, cfg: FloraConfig) -> Result[()] {
     alias_keys.sort()
     for k in alias_keys {
         if let some(v) = cfg.aliases.get(k) {
-            sb.push("{toml_key(k)} = {toml_str(v)}\n")
-        }
-    }
-
-    sb.push("\n[role_models]\n")
-    let role_keys = cfg.role_models.keys()
-    role_keys.sort()
-    for k in role_keys {
-        if let some(v) = cfg.role_models.get(k) {
             sb.push("{toml_key(k)} = {toml_str(v)}\n")
         }
     }

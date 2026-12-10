@@ -13,7 +13,6 @@ import orchestrator.federation
 import orchestrator.rooms
 import orchestrator.tasks
 import storage.db
-import tools.role_tool
 import tools.tool
 
 fn gen_fed_id(prefix: str) -> str {
@@ -33,8 +32,6 @@ fn infer_provider_id(model_ref: str) -> str {
     }
     return "opencode-go"
 }
-
-fn default_toolset_for_role(role: str) -> str => role_tool.default_toolset_for_role(role)
 
 fn bot_to_json(b: db.BotRecord) -> json.Value {
     let o = json_util.obj()
@@ -481,14 +478,20 @@ impl Orchestrator {
                 if name.is_empty() {
                     return ok(tool.err_out("bot name must not be empty"))
                 }
-                let role = (json_util.get_str(args, "role") or "implementer").trim().to_lower()
+                // Roles are free text; a new bot starts with no role unless one is given.
+                let role = match types.normalize_role(json_util.get_str(args, "role") or "") {
+                    ok(r)  => r
+                    err(e) => return ok(tool.err_out(e.message()))
+                }
+                if types.is_coordinator_role(role) {
+                    return ok(tool.err_out("the role 'coordinator' is reserved for the chief bot"))
+                }
                 let display_name = json_util.get_str(args, "display_name") or name
-                let raw_model = json_util.get_str(args, "model")
-                    or (self.config.role_models.get(role) or self.config.default_model)
+                let raw_model = json_util.get_str(args, "model") or self.config.default_model
                 let resolved_model = config.resolve_alias(self.config, raw_model)
                 let provider_id = json_util.get_str(args, "provider_id")
                     or infer_provider_id(resolved_model)
-                let toolset = json_util.get_str(args, "toolset") or default_toolset_for_role(role)
+                let toolset = json_util.get_str(args, "toolset") or "readonly"
                 let approval_policy = json_util.get_str(args, "approval_policy") or "balanced"
 
                 let profile_dir = memory.ensure_bot_profile(self.home, name, role, false)?
@@ -578,29 +581,26 @@ impl Orchestrator {
                 }
 
                 let role = match json_util.get_str(args, "role") {
-                    some(r) => {
-                        let rt = r.trim().to_lower()
-                        if types.BotRole.from_str(rt).is_none() {
-                            return ok(tool.err_out("invalid role '{rt}'"))
-                        }
-                        rt
+                    some(r) => match types.normalize_role(r) {
+                        ok(rt) => rt
+                        err(e) => return ok(tool.err_out(e.message()))
                     }
                     none => if action == "set_role" {
                         return ok(tool.err_out("manage_bot set_role requires 'role'"))
                     } else {
-                        b.role.trim().to_lower()
+                        b.role.trim()
                     }
                 }
 
                 // Security: forbid promoting a non-coordinator bot to coordinator or demoting a coordinator.
-                if !b.is_coordinator && role == "coordinator" {
+                if !b.is_coordinator && types.is_coordinator_role(role) {
                     return ok(
                         tool.err_out(
                             "cannot promote non-coordinator bot '{b.name}' to coordinator",
                         ),
                     )
                 }
-                if b.is_coordinator && role != "coordinator" {
+                if b.is_coordinator && !types.is_coordinator_role(role) {
                     return ok(tool.err_out("cannot demote coordinator bot '{b.name}'"))
                 }
 
@@ -624,7 +624,6 @@ impl Orchestrator {
                         err(e) => return ok(tool.err_out(e.message()))
                     }
                     let _ = self.db.add_room_member(rm.id, b.id, role)?
-                    let eff_toolset = default_toolset_for_role(role)
 
                     let detail = json_util.obj()
                     detail.set_str("bot_id", b.id)
@@ -632,7 +631,6 @@ impl Orchestrator {
                     detail.set_str("room_id", rm.id)
                     detail.set_str("role", role)
                     detail.set_str("scope", "room")
-                    detail.set_str("effective_toolset", eff_toolset)
                     let detail_json = detail.to_stable_json()
 
                     self.db.insert_audit_log(
@@ -657,32 +655,20 @@ impl Orchestrator {
                     out.set_str("room_id", rm.id)
                     out.set_str("role", role)
                     out.set_str("scope", "room")
-                    out.set_str("effective_toolset", eff_toolset)
                     return ok(tool.ok_out(out.to_stable_json()))
                 }
 
-                let sync_toolset = match json_util.get_bool(args, "sync_toolset") {
-                    some(v) => v
-                    none    => true
-                }
-                let explicit_ts: str? = match json_util.get_str(args, "toolset") {
+                // `sync_toolset` / `sync_model` are accepted but ignored: toolset and model only change
+                // when explicitly passed.
+                let new_toolset_opt: str? = match json_util.get_str(args, "toolset") {
                     some(ts) => {
                         let tst = ts.trim()
                         if tst.is_empty() { none } else { some(tst) }
                     }
                     none => none
                 }
-                let new_toolset_opt: str? = match explicit_ts {
-                    some(ts) => some(ts)
-                    none => if sync_toolset {
-                        some(default_toolset_for_role(role))
-                    } else {
-                        none
-                    }
-                }
                 let _ = self.db.update_bot_role(b.id, role, new_toolset_opt)?
 
-                let sync_model = json_util.get_bool(args, "sync_model") or false
                 if let some(raw_m) = json_util.get_str(args, "model") {
                     let mt = raw_m.trim()
                     if !mt.is_empty() {
@@ -690,18 +676,6 @@ impl Orchestrator {
                         let pid = json_util.get_str(args, "provider_id")
                             or infer_provider_id(resolved)
                         let _ = self.db.update_bot_model(b.id, resolved, some(pid))?
-                    }
-                } else if sync_model {
-                    if let some(rm) = self.config.role_models.get(role) {
-                        let trimmed_rm = rm.trim()
-                        if !trimmed_rm.is_empty() {
-                            let resolved = config.resolve_alias(self.config, trimmed_rm)
-                            let _ = self.db.update_bot_model(
-                                b.id,
-                                resolved,
-                                some(infer_provider_id(resolved)),
-                            )?
-                        }
                     }
                 }
 
@@ -890,7 +864,12 @@ impl Orchestrator {
                     },
                 )?
                 if let some(lid) = lead_opt {
-                    let _ = self.db.add_room_member(created.id, lid, "lead")?
+                    // The lead is a room setting (`rooms.lead_bot_id`), not a role: it joins with its own role text.
+                    let lead_role = match self.db.get_bot_by_id(lid)? {
+                        some(lb) => lb.role
+                        none     => ""
+                    }
+                    let _ = self.db.add_room_member(created.id, lid, lead_role)?
                 }
                 ok(tool.ok_out(json_util.stable_encode(room_to_json(created))))
             }

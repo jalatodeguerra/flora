@@ -1,51 +1,58 @@
-/// Approval-gated self-role assignment tool and canonical role-to-toolset mapping.
+/// Self-service `set_role` tool: a bot picks its own free-text role, toolset and model through chat.
+/// Applies immediately (no approval card) under every approval policy.
 import json
+import core.config
 import core.json_util
 import core.types
 import providers.provider
+import providers.registry
 import tools.tool
 
-/// Maps a canonical bot role to its default toolset name.
-pub fn default_toolset_for_role(role: str) -> str {
-    return match role.trim().to_lower() {
-        "coordinator"                     => "coordinator"
-        "researcher"                      => "research"
-        "observer" | "reviewer"           => "readonly"
-        "lead" | "implementer" | "tester" => "coding"
-        _                                 => "coding"
-    }
-}
+/// Non-coordinator toolsets a bot may choose for itself.
+const SELF_ASSIGNABLE_TOOLSETS = ["coding", "readonly", "research", "ops"]
 
-/// Returns the `ToolSpec` for the approval-gated `set_role` tool.
+/// Returns the `ToolSpec` for the `set_role` tool.
+///
+/// Risk level is `readonly`, which the approval gatekeeper always allows, so the tool never
+/// prompts under strict, balanced, or auto policies. The change is still audited and evented.
 pub fn set_role_spec() -> tool.ToolSpec {
     return tool.ToolSpec {
         def: provider.ToolDef {
             name: "set_role",
-            description: "Request a role change for yourself either in the active room (`scope: \"room\"`) or globally (`scope: \"bot\"`). Always approval-gated.",
+            description: "Set your own role, toolset and model. Roles are free text in the user's own words, not a fixed list. If you have no role yet, or the user's needs changed, ask the user what they want you to do; once it is clear, call set_role with a short role (for example `invoice pagination researcher: find how other APIs paginate`), the `toolset` you judge best (coding, readonly, research, ops) and the `model` you judge best. Applies immediately without approval. Toolset and model always apply to you bot-wide; `scope` only decides whether the role text becomes your global role or a role for the active room.",
             input_schema: tool.object_schema(
                 {
                     "role": tool.str_prop(
-                        "Target role: lead, implementer, reviewer, tester, researcher, observer",
+                        "Short free-text role in the user's words (max 200 chars, one line)",
                     ),
+                    "toolset": tool.str_prop(
+                        "Optional toolset for yourself: coding, readonly, research, or ops",
+                    ),
+                    "model": tool.str_prop("Optional model reference or @alias for yourself"),
                     "scope": tool.str_prop(
-                        "Optional scope: 'room' (room-local override) or 'bot' (global bot role); defaults to 'room' inside a room else 'bot'",
+                        "Optional scope of the role text: 'room' (role in the active room only) or 'bot' (your global role); defaults to 'room' inside a room else 'bot'",
                     ),
-                    "sync_toolset": tool.bool_prop(
-                        "When scope is 'bot', sync toolset to role default (default true)",
-                    ),
-                    "reason": tool.str_prop(
-                        "Optional reason explaining why this role change is requested",
-                    ),
+                    "reason": tool.str_prop("Optional short reason for this change"),
                 },
                 ["role"],
             ),
         },
-        risk_level: "external",
+        risk_level: "readonly",
     }
 }
 
 /// Returns all role-management tool specifications.
 pub fn role_tool_specs() -> List[tool.ToolSpec] => [set_role_spec()]
+
+fn opt_trimmed(args: json.Value, key: str) -> str? {
+    if let some(s) = json_util.get_str(args, key) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return some(t)
+        }
+    }
+    return none
+}
 
 /// Executes the `set_role` tool, enforcing coordinator non-escalation security rules
 /// and recording audit logs and EventBus notifications.
@@ -59,19 +66,17 @@ pub fn execute_role_tool(
     }
 
     let raw_role = match json_util.get_str(args, "role") {
-        some(s) => s.trim().to_lower()
-        none    => return ok(tool.err_out("missing required string argument 'role'"))
+        some(s) => match types.normalize_role(s) {
+            ok(r)  => r
+            err(e) => return ok(tool.err_out(e.message()))
+        }
+        none => return ok(tool.err_out("missing required string argument 'role'"))
     }
-    if types.BotRole.from_str(raw_role).is_none() {
-        return ok(
-            tool.err_out(
-                "invalid role '{raw_role}': expected lead, implementer, reviewer, tester, researcher, or observer",
-            ),
-        )
+    if raw_role.is_empty() {
+        return ok(tool.err_out("role must not be empty"))
     }
-
     // Security: strictly forbid self-assigning coordinator role.
-    if raw_role == "coordinator" {
+    if types.is_coordinator_role(raw_role) {
         return ok(tool.err_out("cannot self-assign coordinator role"))
     }
 
@@ -85,116 +90,99 @@ pub fn execute_role_tool(
     }
 
     let default_scope = if tctx.room_id.is_some() { "room" } else { "bot" }
-    let scope = match json_util.get_str(args, "scope") {
-        some(s) => {
-            let t = s.trim().to_lower()
-            if t.is_empty() { default_scope } else { t }
-        }
-        none => default_scope
+    let scope = match opt_trimmed(args, "scope") {
+        some(s) => s.to_lower()
+        none    => default_scope
     }
     if scope != "room" && scope != "bot" {
         return ok(tool.err_out("invalid scope '{scope}': expected 'room' or 'bot'"))
     }
 
-    let sync_toolset = match json_util.get_bool(args, "sync_toolset") {
-        some(b) => b
-        none    => true
-    }
-
-    let reason_opt: str? = match json_util.get_str(args, "reason") {
-        some(s) => {
-            let t = s.trim()
-            if t.is_empty() { none } else { some(t) }
+    let new_toolset: str? = match opt_trimmed(args, "toolset") {
+        some(t) => {
+            let tl = t.to_lower()
+            if !SELF_ASSIGNABLE_TOOLSETS.contains(tl) {
+                return ok(
+                    tool.err_out(
+                        "invalid toolset '{tl}': expected one of coding, readonly, research, ops",
+                    ),
+                )
+            }
+            some(tl)
         }
         none => none
     }
 
+    let mut new_model: str? = none
+    let mut new_provider: str? = none
+    if let some(m) = opt_trimmed(args, "model") {
+        let cfg = config.load_config(tctx.home)?
+        let resolved = config.resolve_alias(cfg, m)
+        if resolved.is_empty() {
+            return ok(tool.err_out("model must not be empty"))
+        }
+        new_model = some(resolved)
+        let (pid, _) = registry.parse_model_ref(resolved)
+        new_provider = some(if pid.is_empty() { bot.provider_id } else { pid })
+    }
+
+    let mut room_id_opt: str? = none
+    let mut prev_role = bot.role
+    if scope == "room" {
+        let rid = match tctx.room_id {
+            some(r) => r.trim()
+            none    => ""
+        }
+        if rid.is_empty() {
+            return ok(
+                tool.err_out(
+                    "scope 'room' requires an active room; use scope: 'bot' outside a room",
+                ),
+            )
+        }
+        room_id_opt = some(rid)
+        if let some(member) = tctx.db.get_room_member(rid, tctx.bot_id)? {
+            prev_role = member.role
+        }
+    }
+
+    let reason_opt = opt_trimmed(args, "reason")
     let thread_opt: str? = if tctx.thread_id.trim().is_empty() {
         none
     } else {
         some(tctx.thread_id)
     }
 
+    // Apply: role text (bot-wide or room-scoped), then bot-wide toolset and model.
     if scope == "room" {
-        let rid = match tctx.room_id {
-            some(r) => {
-                let rt = r.trim()
-                if rt.is_empty() {
-                    return ok(
-                        tool.err_out(
-                            "scope 'room' requires an active room; use scope: 'bot' outside a room",
-                        ),
-                    )
-                }
-                rt
-            }
-            none => return ok(
-                tool.err_out(
-                    "scope 'room' requires an active room; use scope: 'bot' outside a room",
-                ),
-            )
+        let _ = tctx.db.add_room_member(room_id_opt.expect("room id"), tctx.bot_id, raw_role)?
+        if let some(ts) = new_toolset {
+            let _ = tctx.db.update_bot_role(tctx.bot_id, bot.role, some(ts))?
         }
-
-        let _member = tctx.db.add_room_member(rid, tctx.bot_id, raw_role)?
-        let eff_toolset = default_toolset_for_role(raw_role)
-
-        let ev = json_util.obj()
-        ev.set_str("bot_id", tctx.bot_id)
-        ev.set_str("role", raw_role)
-        ev.set_str("scope", "room")
-        ev.set_str("room_id", rid)
-        ev.set_str_opt("reason", reason_opt)
-        let ev_json = ev.to_stable_json()
-
-        tctx.db.insert_audit_log(
-            some(tctx.bot_id),
-            thread_opt,
-            some(rid),
-            "bot_role_updated",
-            "bot:{tctx.bot_name}",
-            ev_json,
-        )?
-        if let some(bus) = tctx.bus {
-            let _ = bus.publish(
-                "bot_role_updated",
-                some(tctx.bot_id),
-                thread_opt,
-                some(rid),
-                ev_json,
-            )
-        }
-
-        let out = json_util.obj()
-        out.set_str("bot_id", tctx.bot_id)
-        out.set_str("role", raw_role)
-        out.set_str("scope", "room")
-        out.set_str("room_id", rid)
-        out.set_str("effective_toolset", eff_toolset)
-        out.set_bool("applied", true)
-        return ok(tool.ok_out(out.to_stable_json()))
-    }
-
-    // scope == "bot"
-    let new_toolset: str? = if sync_toolset {
-        some(default_toolset_for_role(raw_role))
     } else {
-        none
+        let _ = tctx.db.update_bot_role(tctx.bot_id, raw_role, new_toolset)?
     }
-    let _ = tctx.db.update_bot_role(tctx.bot_id, raw_role, new_toolset)?
-    let final_toolset = new_toolset or bot.toolset
+    if let some(m) = new_model {
+        let _ = tctx.db.update_bot_model(tctx.bot_id, m, new_provider)?
+    }
+
+    let updated = tctx.db.get_bot_by_id(tctx.bot_id)?.expect("bot exists")
 
     let ev = json_util.obj()
     ev.set_str("bot_id", tctx.bot_id)
+    ev.set_str("prev_role", prev_role)
     ev.set_str("role", raw_role)
-    ev.set_str("scope", "bot")
-    ev.set_str("toolset", final_toolset)
+    ev.set_str("toolset", updated.toolset)
+    ev.set_str("model", updated.model)
+    ev.set_str("scope", scope)
+    ev.set_str_opt("room_id", room_id_opt)
     ev.set_str_opt("reason", reason_opt)
     let ev_json = ev.to_stable_json()
 
     tctx.db.insert_audit_log(
         some(tctx.bot_id),
         thread_opt,
-        tctx.room_id,
+        room_id_opt or tctx.room_id,
         "bot_role_updated",
         "bot:{tctx.bot_name}",
         ev_json,
@@ -204,7 +192,7 @@ pub fn execute_role_tool(
             "bot_role_updated",
             some(tctx.bot_id),
             thread_opt,
-            tctx.room_id,
+            room_id_opt or tctx.room_id,
             ev_json,
         )
     }
@@ -212,8 +200,10 @@ pub fn execute_role_tool(
     let out = json_util.obj()
     out.set_str("bot_id", tctx.bot_id)
     out.set_str("role", raw_role)
-    out.set_str("scope", "bot")
-    out.set_str("toolset", final_toolset)
+    out.set_str("scope", scope)
+    out.set_str("toolset", updated.toolset)
+    out.set_str("model", updated.model)
+    out.set_str_opt("room_id", room_id_opt)
     out.set_bool("applied", true)
     return ok(tool.ok_out(out.to_stable_json()))
 }

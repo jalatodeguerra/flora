@@ -23,43 +23,27 @@ impl BotEngine {
     }
 }
 
-/// Explicit role of a bot within Flora or a specific room.
-pub enum BotRole {
-    Coordinator
-    Lead
-    Implementer
-    Reviewer
-    Tester
-    Researcher
-    Observer
+/// Maximum length (in bytes) of a free-text bot role.
+pub const MAX_ROLE_LEN = 200
+
+/// Reserved role text of the chief (coordinator) bot.
+pub const COORDINATOR_ROLE = "coordinator"
+
+/// Validates a free-text role: trimmed, at most `MAX_ROLE_LEN`, no line breaks.
+/// An empty string is valid and means "no role".
+pub fn normalize_role(raw: str) -> Result[str] {
+    let t = raw.trim()
+    if t.len() > MAX_ROLE_LEN {
+        return err("role is too long (max {MAX_ROLE_LEN} characters)")
+    }
+    if t.contains("\n") || t.contains("\r") {
+        return err("role must be a single line without newlines")
+    }
+    return ok(t)
 }
 
-impl BotRole {
-    pub fn to_str(self) -> str {
-        return match self {
-            Coordinator => "coordinator"
-            Lead        => "lead"
-            Implementer => "implementer"
-            Reviewer    => "reviewer"
-            Tester      => "tester"
-            Researcher  => "researcher"
-            Observer    => "observer"
-        }
-    }
-
-    pub fn from_str(s: str) -> BotRole? {
-        return match s {
-            "coordinator" => some(.Coordinator)
-            "lead"        => some(.Lead)
-            "implementer" => some(.Implementer)
-            "reviewer"    => some(.Reviewer)
-            "tester"      => some(.Tester)
-            "researcher"  => some(.Researcher)
-            "observer"    => some(.Observer)
-            _             => none
-        }
-    }
-}
+/// Returns true when `role` is the reserved chief role word (case-insensitive).
+pub fn is_coordinator_role(role: str) -> bool => role.trim().to_lower() == COORDINATOR_ROLE
 
 /// Approval policy posture for a bot.
 pub enum ApprovalPolicy {
@@ -313,9 +297,17 @@ test "enum string conversions roundtrip cleanly" {
     assert_eq(BotEngine.from_str(BotEngine.Acp.to_str()), some(BotEngine.Acp))
     assert_eq(BotEngine.from_str("unknown"), none)
 
-    assert_eq(BotRole.from_str("coordinator"), some(BotRole.Coordinator))
-    assert_eq(BotRole.from_str("implementer"), some(BotRole.Implementer))
-    assert_eq(BotRole.Coordinator.to_str(), "coordinator")
+    assert_eq(
+        normalize_role("  invoice pagination researcher  "),
+        ok("invoice pagination researcher"),
+    )
+    assert_eq(normalize_role(""), ok(""))
+    let multiline_ok = match normalize_role("a\nb") {
+        ok(_)  => true
+        err(_) => false
+    }
+    assert(!multiline_ok)
+    assert(is_coordinator_role(" Coordinator "))
 
     assert_eq(ApprovalPolicy.from_str("strict"), some(ApprovalPolicy.Strict))
     assert_eq(ActionTier.from_str("never"), some(ActionTier.Never))

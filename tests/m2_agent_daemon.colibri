@@ -166,6 +166,7 @@ fn client_test1_approval_and_cache(
     let create_b = json_util.obj()
     create_b.set_str("name", "strict-dev")
     create_b.set_str("role", "implementer")
+    create_b.set_str("toolset", "coding")
     create_b.set_str("model", "deepseek/deepseek-chat")
     create_b.set_str("approval_policy", "strict")
     let bot_resp = http
@@ -448,6 +449,7 @@ fn client_test2_never_drafts_handoff_resume(
     let create_b = json_util.obj()
     create_b.set_str("name", "auto-dev")
     create_b.set_str("role", "implementer")
+    create_b.set_str("toolset", "coding")
     create_b.set_str("model", "deepseek/deepseek-chat")
     create_b.set_str("approval_policy", "auto")
     let bot_resp = http

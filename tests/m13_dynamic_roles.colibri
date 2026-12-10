@@ -1,5 +1,5 @@
-/// Milestone 13 / Wave 7A tests for dynamic bot role assignment, approval-gated `set_role` tool,
-/// room-scoped role & toolset overrides in `native_loop`, coordinator `manage_bot set_role`,
+/// Milestone 13 / Wave 7A tests for free-text bot roles, the approval-free `set_role` tool,
+/// room-scoped role text overrides in `native_loop`, coordinator `manage_bot set_role`,
 /// and `PATCH /v1/bots/:id` role/toolset/model syncing.
 import fs
 import http
@@ -12,6 +12,7 @@ import core.drafts
 import core.events
 import core.json_util
 import core.memory
+import core.types
 import daemon.context
 import daemon.runtime
 import daemon.server
@@ -167,8 +168,9 @@ test "M13 1: coordinator chief executes manage_bot(set_role) for global and room
                         let a = json_util.obj()
                         a.set_str("action", "set_role")
                         a.set_str("name", "alice")
-                        a.set_str("role", "researcher")
-                        a.set_bool("sync_model", true)
+                        a.set_str("role", "invoice pagination researcher")
+                        a.set_str("toolset", "research")
+                        a.set_str("model", "deepseek/deepseek-reasoner")
                         let tc = json_util.obj()
                         tc.set_int("index", 0)
                         tc.set_str("id", "call_m13_1")
@@ -301,9 +303,9 @@ test "M13 1: coordinator chief executes manage_bot(set_role) for global and room
     mock_srv.stop(0.0)
     assert_eq(outcome.text, "Alice role updates complete.")
 
-    // Verify global reassignment + sync_model
+    // Verify global reassignment with free-text role and explicit toolset + model
     let updated_alice = fdb.get_bot_by_id(alice.id).expect("get alice").expect("alice exists")
-    assert_eq(updated_alice.role, "researcher")
+    assert_eq(updated_alice.role, "invoice pagination researcher")
     assert_eq(updated_alice.toolset, "research")
     assert_eq(updated_alice.model, "deepseek/deepseek-reasoner")
     assert(!updated_alice.is_coordinator)
@@ -339,7 +341,7 @@ class MockSelfRoleState {
     step: int
 }
 
-test "M13 2: worker bot set_role triggers approval_required under Balanced, updates role/toolset on approve, and rejects coordinator self-promotion" {
+test "M13 2: worker bot set_role applies role/toolset/model at once with no approval even under Strict, and rejects coordinator self-promotion" {
     let tmp = fs.make_temp_dir("flora_m13_self_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -354,8 +356,8 @@ test "M13 2: worker bot set_role triggers approval_required under Balanced, upda
     let (_app_sub_id, app_ch) = bus.subscribe()
     let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
 
-    let alice = create_test_bot(tmp, fdb, "alice", "implementer", false, "coding", "balanced")
-    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator", "balanced")
+    let alice = create_test_bot(tmp, fdb, "alice", "implementer", false, "coding", "strict")
+    let chief = create_test_bot(tmp, fdb, "chief", "coordinator", true, "coordinator", "strict")
 
     let approved_tools: List[str] = []
     go fn() {
@@ -387,7 +389,7 @@ test "M13 2: worker bot set_role triggers approval_required under Balanced, upda
                     if idx == 1 {
                         w.write_str(
                             sse_chunk(
-                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sr_1","type":"function","function":{"name":"set_role","arguments":"{\"role\":\"researcher\",\"scope\":\"bot\",\"reason\":\"Switch to research mode\"}"}}]},"finish_reason":null}]}"#,
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sr_1","type":"function","function":{"name":"set_role","arguments":"{\"role\":\"invoice pagination researcher\",\"scope\":\"bot\",\"toolset\":\"research\",\"model\":\"@reasoning\",\"reason\":\"Switch to research mode\"}"}}]},"finish_reason":null}]}"#,
                             ),
                         )?
                         w.write_str(
@@ -462,12 +464,15 @@ test "M13 2: worker bot set_role triggers approval_required under Balanced, upda
     mock_srv.stop(0.0)
     assert_eq(outcome.text, "Switched role to researcher.")
 
-    // Both set_role calls required approval under Balanced policy
-    assert_eq(approved_tools, ["set_role", "set_role"])
+    // No set_role call prompted for approval, even under the Strict policy
+    assert_eq(approved_tools.len(), 0)
+    let pending = fdb.list_approvals(none).expect("approval rows")
+    assert_eq(pending.len(), 0)
 
     let updated = fdb.get_bot_by_id(alice.id).expect("get alice").expect("exists")
-    assert_eq(updated.role, "researcher")
+    assert_eq(updated.role, "invoice pagination researcher")
     assert_eq(updated.toolset, "research")
+    assert_eq(updated.model, "deepseek/deepseek-reasoner")
     assert(!updated.is_coordinator)
 
     let msgs = fdb.list_messages(thr.id, 50).expect("list msgs")
@@ -475,16 +480,26 @@ test "M13 2: worker bot set_role triggers approval_required under Balanced, upda
     assert_eq(tool_msgs.len(), 2)
     let ok_j = json.parse(tool_msgs[0].content).expect("parse ok tool output")
     assert_eq(json_util.get_bool(ok_j, "applied"), some(true))
-    assert_eq(json_util.get_str(ok_j, "role"), some("researcher"))
+    assert_eq(json_util.get_str(ok_j, "role"), some("invoice pagination researcher"))
     assert_eq(json_util.get_str(ok_j, "toolset"), some("research"))
+    assert_eq(json_util.get_str(ok_j, "model"), some("deepseek/deepseek-reasoner"))
     assert(tool_msgs[1].content.contains("cannot self-assign coordinator role"))
 
     // Audit & EventBus check
     let audits = fdb.list_audit_log(20).expect("audits")
-    assert(audits.any(fn(a) => a.event_type == "bot_role_updated" && a.bot_id == some(alice.id)))
+    let role_audit = audits.filter(
+        fn(a) => a.event_type == "bot_role_updated" && a.bot_id == some(alice.id),
+    )
+    assert_eq(role_audit.len(), 1)
+    let audit_d = json.parse(role_audit[0].detail_json).expect("audit detail")
+    assert_eq(json_util.get_str(audit_d, "prev_role"), some("implementer"))
+    assert_eq(json_util.get_str(audit_d, "role"), some("invoice pagination researcher"))
+    assert_eq(json_util.get_str(audit_d, "toolset"), some("research"))
+    assert_eq(json_util.get_str(audit_d, "model"), some("deepseek/deepseek-reasoner"))
+    assert_eq(json_util.get_str(audit_d, "scope"), some("bot"))
 
     let evs = collect_events(ev_ch)
-    assert(evs.any(fn(e) => e.event_type == "approval_required"))
+    assert(!evs.any(fn(e) => e.event_type == "approval_required"))
     assert(evs.any(fn(e) => e.event_type == "bot_role_updated" && e.bot_id == some(alice.id)))
 
     // Coordinator bot cannot change its role via set_role, and room scope outside room returns error
@@ -505,7 +520,7 @@ test "M13 2: worker bot set_role triggers approval_required under Balanced, upda
     let coord_res = role_tool
         .execute_role_tool(
             "set_role",
-            json.parse(r#"{"role":"implementer","scope":"bot"}"#).expect("args"),
+            json.parse(r#"{"role":"some free text role","scope":"bot"}"#).expect("args"),
             chief_tctx,
         )
         .expect("exec")
@@ -553,7 +568,7 @@ class MockRoomRoleCapture {
     bodies: List[str]
 }
 
-test "M13 3: room-scoped role override gives bob researcher prompt & toolset in #discovery while keeping implementer/coding in #backend and DMs" {
+test "M13 3: room-scoped role text appears in the prompt in #discovery while toolset stays bot-wide; no-role bots get the set_role onboarding prompt" {
     let tmp = fs.make_temp_dir("flora_m13_room_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -575,7 +590,9 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
         .expect("backend")
 
     // bob is researcher in #discovery, implementer in #backend
-    let _ = fdb.add_room_member(discovery.id, bob.id, "researcher").expect("add discovery")
+    let _ = fdb
+        .add_room_member(discovery.id, bob.id, "invoice pagination researcher")
+        .expect("add discovery")
     let _ = fdb.add_room_member(backend.id, bob.id, "implementer").expect("add backend")
 
     let cap = MockRoomRoleCapture { step: 0, bodies: [] }
@@ -592,10 +609,10 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
                 "text/event-stream",
                 fn(w) {
                     if idx == 1 {
-                        // Turn 1 (#discovery): try calling write_file -> should be blocked by research toolset
+                        // Turn 1 (#discovery): write_file stays allowed: the toolset is bot-wide, not role-derived
                         w.write_str(
                             sse_chunk(
-                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rm_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"blocked.txt\",\"content\":\"nope\"}"}}]},"finish_reason":null}]}"#,
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_rm_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"disc.txt\",\"content\":\"hello discovery\"}"}}]},"finish_reason":null}]}"#,
                             ),
                         )?
                         w.write_str(
@@ -695,18 +712,14 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
 
     let disc_sys = extract_system_prompt(cap.bodies[0])
     assert(disc_sys.contains("## Active Room Role"))
-    assert(disc_sys.contains("researcher"))
+    assert(disc_sys.contains("invoice pagination researcher"))
+    assert(!disc_sys.contains("active toolset"))
     let disc_tools = extract_tool_names(cap.bodies[0])
     assert(disc_tools.contains("http_fetch"))
     assert(disc_tools.contains("set_role"))
-    assert(!disc_tools.contains("write_file"))
-    assert(!disc_tools.contains("run_shell"))
-
-    let disc_msgs = fdb.list_messages(thr_disc.id, 20).expect("disc msgs")
-    let disc_tool_msgs = disc_msgs.filter(fn(m) => m.role == "tool")
-    assert_eq(disc_tool_msgs.len(), 1)
-    assert(disc_tool_msgs[0].content.contains("is not allowed in toolset 'research'"))
-    assert(!fs.is_file(path.join(path.join(bob.profile_dir, "workspace"), "blocked.txt")))
+    assert(disc_tools.contains("write_file"))
+    assert(disc_tools.contains("run_shell"))
+    assert(fs.is_file(path.join(path.join(bob.profile_dir, "workspace"), "disc.txt")))
 
     // 2. Run turn in #backend
     let thr_be = fdb
@@ -733,6 +746,7 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
 
     let be_sys = extract_system_prompt(cap.bodies[2])
     assert(!be_sys.contains("Active Room Role"))
+    assert(be_sys.contains("Your role: implementer"))
     let be_tools = extract_tool_names(cap.bodies[2])
     assert(be_tools.contains("write_file"))
     assert(be_tools.contains("run_shell"))
@@ -753,7 +767,6 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
             4,
         )
         .expect("turn dm")
-    mock_srv.stop(0.0)
     assert_eq(out_dm.text, "DM done.")
 
     let dm_sys = extract_system_prompt(cap.bodies[4])
@@ -761,10 +774,34 @@ test "M13 3: room-scoped role override gives bob researcher prompt & toolset in 
     let dm_tools = extract_tool_names(cap.bodies[4])
     assert(dm_tools.contains("write_file"))
     assert(dm_tools.contains("run_shell"))
+    assert(dm_sys.contains("Your role: implementer"))
+
+    // 4. A bot with no role yet is told to ask the user and then call set_role
+    let dan = create_test_bot(tmp, fdb, "dan", "", false, "readonly", "balanced")
+    let thr_dan = fdb
+        .create_thread(db.ThreadRecord { bot_id: some(dan.id), title: "Dan" })
+        .expect("thr_dan")
+    let _ = native_loop
+        .run_native_turn(
+            loop_ctx,
+            dan,
+            thr_dan.id,
+            "Hi",
+            none,
+            harness.CancelFlag.new(),
+            4,
+        )
+        .expect("turn dan")
+    let dan_sys = extract_system_prompt(cap.bodies[5])
+    assert(dan_sys.contains("## No Role Yet"))
+    assert(dan_sys.contains("set_role"))
+    assert(!dan_sys.contains("Role:"))
+    assert(!fs.read(path.join(dan.profile_dir, "SOUL.md")).expect("soul").contains("Role:"))
 }
 
 // ============================================================================
-// Test 4: PATCH /v1/bots/:id auto-syncs toolset & optional model, logs audit, rejects coordinator
+// Test 4: bots start with no role; PATCH/POST take free-text roles, never touch toolset/model
+// implicitly, log audit, emit bot_role_updated, and protect the coordinator word
 // ============================================================================
 
 fn client_test4_patch_bot(
@@ -781,70 +818,162 @@ fn client_test4_patch_bot(
     let hdrs = auth_headers(token)
     let (_sub_id, ev_ch) = ctx.bus.subscribe()
 
-    // Create worker bot carol
+    // Create worker bot carol with just a name: no role, readonly tools, default model.
     let create_b = json_util.obj()
     create_b.set_str("name", "carol")
-    create_b.set_str("role", "implementer")
-    create_b.set_str("model", "deepseek/deepseek-chat")
     let create_resp = http
         .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
         .expect("POST /v1/bots")
     assert_eq(create_resp.status, 201)
     let carol_j = json.parse(create_resp.body).expect("parse carol")
     let carol_id = json_util.get_str(carol_j, "id").expect("carol id")
-    assert_eq(json_util.get_str(carol_j, "toolset"), some("coding"))
+    assert_eq(json_util.get_str(carol_j, "role"), some(""))
+    assert_eq(json_util.get_str(carol_j, "toolset"), some("readonly"))
+    let default_model = config.resolve_alias(ctx.config, ctx.config.default_model)
+    assert_eq(json_util.get_str(carol_j, "model"), some(default_model))
+    assert_eq(json_util.get_bool(carol_j, "is_coordinator"), some(false))
 
-    // PATCH with role=researcher & sync_model=true
+    // The new SOUL.md does not embed a role (it would go stale).
+    let carol_rec = ctx.db.get_bot_by_id(carol_id).expect("get carol").expect("carol exists")
+    assert(!fs.read(path.join(carol_rec.profile_dir, "SOUL.md")).expect("soul").contains("Role:"))
+
+    // PATCH with a free-text role leaves toolset and model alone, even with legacy sync flags.
     let p1 = json_util.obj()
-    p1.set_str("role", "researcher")
+    p1.set_str("role", "  invoice pagination researcher: find how other APIs paginate  ")
     p1.set_bool("sync_model", true)
+    p1.set_bool("sync_toolset", true)
     let r1 = http
         .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p1.to_stable_json())
-        .expect("PATCH researcher")
+        .expect("PATCH free text role")
     assert_eq(r1.status, 200)
     let j1 = json.parse(r1.body).expect("parse r1")
-    assert_eq(json_util.get_str(j1, "role"), some("researcher"))
-    assert_eq(json_util.get_str(j1, "toolset"), some("research"))
-    assert_eq(json_util.get_str(j1, "model"), some("deepseek/deepseek-reasoner"))
-    assert_eq(json_util.get_str(j1, "provider_id"), some("deepseek"))
+    assert_eq(
+        json_util.get_str(j1, "role"),
+        some("invoice pagination researcher: find how other APIs paginate"),
+    )
+    assert_eq(json_util.get_str(j1, "toolset"), some("readonly"))
+    assert_eq(json_util.get_str(j1, "model"), some(default_model))
 
     // Verify audit log & EventBus bot_role_updated
     let audits = ctx.db.list_audit_log(20).expect("audits")
     assert(audits.any(fn(a) => a.event_type == "bot_role_updated" && a.bot_id == some(carol_id)))
-
     let evs = collect_events(ev_ch)
     assert(evs.any(fn(e) => e.event_type == "bot_role_updated" && e.bot_id == some(carol_id)))
 
-    // PATCH with role=reviewer & sync_toolset=false preserves existing toolset
+    // Toolset and model change only when passed explicitly.
     let p2 = json_util.obj()
-    p2.set_str("role", "reviewer")
-    p2.set_bool("sync_toolset", false)
+    p2.set_str("role", "Reviewer")
+    p2.set_str("toolset", "research")
+    p2.set_str("model", "@reasoning")
     let r2 = http
         .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p2.to_stable_json())
-        .expect("PATCH reviewer")
+        .expect("PATCH explicit")
     assert_eq(r2.status, 200)
     let j2 = json.parse(r2.body).expect("parse r2")
-    assert_eq(json_util.get_str(j2, "role"), some("reviewer"))
+    assert_eq(json_util.get_str(j2, "role"), some("Reviewer"))
     assert_eq(json_util.get_str(j2, "toolset"), some("research"))
+    assert_eq(json_util.get_str(j2, "model"), some("deepseek/deepseek-reasoner"))
 
-    // PATCH promoting carol to coordinator -> 400
+    // Bulk model switch matches role text case-insensitively (exact after trim).
+    let bulk = json_util.obj()
+    bulk.set_str("role", "  reviewer ")
+    bulk.set_str("model", "deepseek/deepseek-chat")
+    let rb = http
+        .request("POST", "{base}/v1/bots/bulk-model", hdrs, bulk.to_stable_json())
+        .expect("bulk model by role")
+    assert_eq(rb.status, 200)
+    assert_eq(json_util.get_int(json.parse(rb.body).expect("parse bulk"), "updated"), some(1))
+    let bulk_miss = json_util.obj()
+    bulk_miss.set_str("role", "review")
+    bulk_miss.set_str("model", "deepseek/deepseek-chat")
+    let rbm = http
+        .request("POST", "{base}/v1/bots/bulk-model", hdrs, bulk_miss.to_stable_json())
+        .expect("bulk model partial role")
+    assert_eq(json_util.get_int(json.parse(rbm.body).expect("parse bulk miss"), "updated"), some(0))
+
+    // Invalid free text: too long, or containing a newline.
+    let p_long = json_util.obj()
+    p_long.set_str("role", "x".repeat(201))
+    let r_long = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p_long.to_stable_json())
+        .expect("PATCH too long")
+    assert_eq(r_long.status, 400)
+    let p_nl = json_util.obj()
+    p_nl.set_str("role", "line one\nline two")
+    let r_nl = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p_nl.to_stable_json())
+        .expect("PATCH newline")
+    assert_eq(r_nl.status, 400)
+
+    // Clearing the role is allowed ("" means no role).
+    let p_clear = json_util.obj()
+    p_clear.set_str("role", "")
+    let r_clear = http
+        .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p_clear.to_stable_json())
+        .expect("PATCH clear")
+    assert_eq(r_clear.status, 200)
+    assert_eq(json_util.get_str(json.parse(r_clear.body).expect("parse clear"), "role"), some(""))
+
+    // PATCH promoting carol to coordinator -> 400 (any casing)
     let p3 = json_util.obj()
-    p3.set_str("role", "coordinator")
+    p3.set_str("role", "Coordinator")
     let r3 = http
         .request("PATCH", "{base}/v1/bots/{carol_id}", hdrs, p3.to_stable_json())
         .expect("PATCH promote coordinator")
     assert_eq(r3.status, 400)
 
-    // PATCH demoting chief away from coordinator -> 400
+    // PATCH changing the chief's role -> 400
     let p4 = json_util.obj()
     p4.set_str("role", "implementer")
     let r4 = http
         .request("PATCH", "{base}/v1/bots/chief", hdrs, p4.to_stable_json())
         .expect("PATCH demote coordinator")
     assert_eq(r4.status, 400)
+
+    // POST a non-chief bot with the reserved role -> 400
+    let c_bad = json_util.obj()
+    c_bad.set_str("name", "mallory")
+    c_bad.set_str("role", "coordinator")
+    c_bad.set_bool("is_coordinator", false)
+    let rc_bad = http
+        .request("POST", "{base}/v1/bots", hdrs, c_bad.to_stable_json())
+        .expect("POST coordinator role")
+    assert_eq(rc_bad.status, 400)
+
+    // Room members: role defaults to the bot's role; free text and "" are accepted;
+    // "coordinator" is rejected for non-chief bots.
+    let grp = ctx.db.create_room_group(db.RoomGroupRecord { name: "alpha" }).expect("group")
+    let room = ctx.db
+        .create_room(db.RoomRecord { group_id: some(grp.id), name: "billing" })
+        .expect("room")
+    let m1 = json_util.obj()
+    m1.set_str("bot", "carol")
+    m1.set_str("role", "billing summary writer")
+    let rm1 = http
+        .request("POST", "{base}/v1/rooms/{room.id}/members", hdrs, m1.to_stable_json())
+        .expect("add member free text")
+    assert_eq(rm1.status, 201)
+    let mem = ctx.db.get_room_member(room.id, carol_id).expect("member").expect("exists")
+    assert_eq(mem.role, "billing summary writer")
+    let m2 = json_util.obj()
+    m2.set_str("bot", "carol")
+    m2.set_str("role", "")
+    let rm2 = http
+        .request("POST", "{base}/v1/rooms/{room.id}/members", hdrs, m2.to_stable_json())
+        .expect("add member empty role")
+    assert_eq(rm2.status, 201)
+    let mem2 = ctx.db.get_room_member(room.id, carol_id).expect("member").expect("exists")
+    assert_eq(mem2.role, "")
+    let m3 = json_util.obj()
+    m3.set_str("bot", "carol")
+    m3.set_str("role", "coordinator")
+    let rm3 = http
+        .request("POST", "{base}/v1/rooms/{room.id}/members", hdrs, m3.to_stable_json())
+        .expect("add member coordinator")
+    assert_eq(rm3.status, 400)
 }
 
-test "M13 4: PATCH /v1/bots/:id syncs toolset and role_models tier, logs audit, emits bot_role_updated, and rejects coordinator promotion" {
+test "M13 4: bots start with no role; PATCH/POST accept free-text roles, never sync toolset/model implicitly, log audit, emit bot_role_updated, and protect the coordinator word" {
     let tmp = fs.make_temp_dir("flora_m13_http_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -867,4 +996,125 @@ test "M13 4: PATCH /v1/bots/:id syncs toolset and role_models tier, logs audit, 
     g.go(server_guard(srv, ctx.bus, 10.0))
     g.go(client_test4_patch_bot(base, token, ctx, srv))
     g.join_all()
+}
+
+// ============================================================================
+// Test 5: set_role tool semantics (direct execution): bot vs room scope, validation
+// ============================================================================
+
+test "M13 5: set_role applies role+toolset+model without approval; room scope keeps role text room-only; validates role, toolset and coordinator" {
+    let tmp = fs.make_temp_dir("flora_m13_setrole_").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    memory.ensure_home_files(tmp).expect("ensure home")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bus = events.EventBus.new(capacity: 64)
+    let (_sub_id, ev_ch) = bus.subscribe()
+    let rules = approvals.load_policy_rules(tmp).expect("rules")
+
+    let erin = create_test_bot(tmp, fdb, "erin", "", false, "readonly", "strict")
+    assert_eq(erin.role, "")
+    let grp = fdb.create_room_group(db.RoomGroupRecord { name: "g" }).expect("group")
+    let room = fdb.create_room(db.RoomRecord { group_id: some(grp.id), name: "r" }).expect("room")
+
+    let ctx_for = fn(room_id: str?) => tool.ToolContext {
+        home: tmp,
+        bot_id: erin.id,
+        bot_name: erin.name,
+        profile_dir: erin.profile_dir,
+        workspace_dir: path.join(erin.profile_dir, "workspace"),
+        thread_id: "thr_erin",
+        room_id: room_id,
+        db: fdb,
+        drafts: drafts.DraftStore.new(fdb, bus),
+        rules: rules,
+        bus: some(bus),
+    }
+    let run = fn(args: str, room_id: str?) => role_tool
+        .execute_role_tool("set_role", json.parse(args).expect("args"), ctx_for(room_id))
+        .expect("exec")
+
+    // set_role is classified readonly, so the gatekeeper never prompts, even under Strict.
+    assert_eq(role_tool.set_role_spec().risk_level, "readonly")
+    let gk = approvals.ApprovalGatekeeper.new(tmp, fdb, bus)
+    let dec = gk
+        .evaluate_static(
+            types.ApprovalPolicy.Strict,
+            rules,
+            erin.id,
+            "thr_erin",
+            "set_role",
+            role_tool.set_role_spec().risk_level,
+            none,
+            none,
+            true,
+        )
+        .expect("decision")
+    assert_eq(dec.tier, types.ActionTier.Allow)
+
+    // Bot scope: role, toolset and model all apply at once.
+    let r1 = run(
+        r#"{"role":"invoice pagination researcher: find how other APIs paginate","toolset":"research","model":"@reasoning","scope":"bot"}"#,
+        none,
+    )
+    assert(!r1.is_error)
+    let b1 = fdb.get_bot_by_id(erin.id).expect("get").expect("exists")
+    assert_eq(b1.role, "invoice pagination researcher: find how other APIs paginate")
+    assert_eq(b1.toolset, "research")
+    assert_eq(b1.model, "deepseek/deepseek-reasoner")
+    assert_eq(fdb.list_approvals(none).expect("approvals").len(), 0)
+    let audits = fdb.list_audit_log(20).expect("audits")
+    assert_eq(audits.filter(fn(a) => a.event_type == "bot_role_updated").len(), 1)
+    let evs = collect_events(ev_ch)
+    let role_evs = evs.filter(fn(e) => e.event_type == "bot_role_updated")
+    assert_eq(role_evs.len(), 1)
+    let evp = json.parse(role_evs[0].payload_json).expect("event payload")
+    assert_eq(json_util.get_str(evp, "prev_role"), some(""))
+    assert_eq(json_util.get_str(evp, "toolset"), some("research"))
+    assert_eq(json_util.get_str(evp, "model"), some("deepseek/deepseek-reasoner"))
+    assert_eq(json_util.get_str(evp, "scope"), some("bot"))
+
+    // Room scope: the role text is room-only, toolset and model still apply to the bot.
+    let r2 = run(
+        r#"{"role":"billing summary writer","toolset":"coding","model":"deepseek/deepseek-chat"}"#,
+        some(room.id),
+    )
+    assert(!r2.is_error)
+    let b2 = fdb.get_bot_by_id(erin.id).expect("get").expect("exists")
+    assert_eq(b2.role, "invoice pagination researcher: find how other APIs paginate")
+    assert_eq(b2.toolset, "coding")
+    assert_eq(b2.model, "deepseek/deepseek-chat")
+    let mem = fdb.get_room_member(room.id, erin.id).expect("member").expect("exists")
+    assert_eq(mem.role, "billing summary writer")
+    let evs2 = collect_events(ev_ch)
+    let ev2 = json
+        .parse(evs2.filter(fn(e) => e.event_type == "bot_role_updated")[0].payload_json)
+        .expect("payload")
+    assert_eq(json_util.get_str(ev2, "scope"), some("room"))
+    assert_eq(json_util.get_str(ev2, "room_id"), some(room.id))
+
+    // Validation: nothing changes on rejected calls.
+    let bad_toolset = run(r#"{"role":"x","toolset":"coordinator"}"#, none)
+    assert(bad_toolset.is_error)
+    assert(bad_toolset.content.contains("invalid toolset"))
+    let bad_toolset2 = run(r#"{"role":"x","toolset":"root"}"#, none)
+    assert(bad_toolset2.is_error)
+    let long_args = json_util.obj()
+    long_args.set_str("role", "y".repeat(201))
+    let too_long = run(long_args.to_stable_json(), none)
+    assert(too_long.is_error)
+    let newline = run(r#"{"role":"two\nlines"}"#, none)
+    assert(newline.is_error)
+    let coord = run(r#"{"role":"Coordinator"}"#, none)
+    assert(coord.is_error)
+    assert(coord.content.contains("coordinator"))
+    let empty = run(r#"{"role":"   "}"#, none)
+    assert(empty.is_error)
+    let b3 = fdb.get_bot_by_id(erin.id).expect("get").expect("exists")
+    assert_eq(b3.role, "invoice pagination researcher: find how other APIs paginate")
+    assert_eq(b3.toolset, "coding")
 }
