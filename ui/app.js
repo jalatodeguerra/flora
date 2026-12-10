@@ -14,12 +14,10 @@ const KANBAN_COLUMNS = [
   { key: "done", apiStatus: "done", label: "Done", next: null, nextLabel: null },
 ];
 const BUILTIN_BLUEPRINTS = ["fullstack-squad", "research-desk", "security-audit"];
-const BOT_ROLES = ["lead", "implementer", "reviewer", "tester", "researcher", "observer"];
-// The 7 fixed roles. `coordinator` belongs to the coordinator bot only and cannot be assigned.
-const ALL_ROLES = ["coordinator", "lead", "implementer", "reviewer", "tester", "researcher", "observer"];
-const ASSIGNABLE_ROLES = ALL_ROLES.slice(1);
-// Mirrors tools/role_tool.colibri default_toolset_for_role.
-const ROLE_TOOLSET = { coordinator: "coordinator", researcher: "research", reviewer: "readonly", observer: "readonly", lead: "coding", implementer: "coding", tester: "coding" };
+// Roles are free text in the user's own words. Only "coordinator" is reserved (chief bot).
+const SELF_TOOLSETS = ["readonly", "coding", "research", "ops"];
+const NO_ROLE = "no role yet";
+function roleText(role) { return role && String(role).trim() ? String(role).trim() : NO_ROLE; }
 // Mirrors the built-in TOML in orchestrator/blueprints.colibri (rooms, leads, members, blackboard).
 const BLUEPRINTS = [
   { key: "fullstack-squad", description: "Full-stack engineering squad with #coord, #backend, #frontend, and #qa",
@@ -45,7 +43,6 @@ const BLUEPRINTS = [
     ],
     docs: [["THREAT_MODEL.md", true]] },
 ];
-const MODEL_SCOPE_ROLES = ["coordinator", "lead", "implementer", "reviewer", "tester", "researcher", "observer"];
 
 // Avatar letter: skip a "<group>-" prefix so payments-api-dev shows "A", not "P".
 function botInitial(name) {
@@ -467,7 +464,7 @@ function handleGlobalEvent({ event, data }) {
   } else if (t === "bot_role_updated") {
     if (p.room_id) state.roomMembers.delete(p.room_id);
     const rb = p.bot_id ? getBotById(p.bot_id) : null;
-    pushRecent(`@${p.name || (rb && rb.name) || "bot"}`, `now ${p.role || "updated"}`);
+    pushRecent(`@${p.name || (rb && rb.name) || "bot"}`, `now ${roleChangeText(p)}`);
     if (route === "bots") swallow(refreshBotsView());
   }
 }
@@ -1243,18 +1240,24 @@ function approvalCommand(a) {
   return a.tool_name;
 }
 
+// Text for a bot_role_updated payload: the new role plus toolset/model when the event carries them.
+function roleChangeText(p) {
+  const extra = [p.toolset ? `toolset ${p.toolset}` : "", p.model ? `model ${p.model}` : ""].filter(Boolean).join(", ");
+  return `${p.role || "updated"}${extra ? ` (${extra})` : ""}`;
+}
+
 function roomMemberRole(c, botId) {
   const m = c && c.detail && (c.detail.members || []).find((x) => x.bot_id === botId);
   return m ? m.role : null;
 }
 
-// set_role approvals carry {role, scope, sync_toolset, reason}; shows "implementer -> researcher (toolset research)".
+// Legacy pending set_role approvals carry {role, scope, sync_toolset, reason}. New set_role calls never need approval.
 function roleChangeInfo(a) {
   const args = parseJsonSafe(a.args || a.args_json);
   if (a.tool_name !== "set_role" || !args || typeof args !== "object" || !args.role) return null;
   const bot = a.bot_id ? getBotById(a.bot_id) : null;
   const room = a.room_id ? getRoomById(a.room_id) : null;
-  const role = String(args.role).toLowerCase();
+  const role = String(args.role).trim();
   const scope = String(args.scope || (a.room_id ? "room" : "bot")).toLowerCase();
   let prev = bot ? bot.role : "";
   const c = state.chat;
@@ -1263,7 +1266,7 @@ function roleChangeInfo(a) {
     const cached = (state.roomMembers.get(a.room_id) || []).find((m) => m.bot_id === a.bot_id);
     prev = live || (cached && cached.role) || prev;
   }
-  const toolset = args.sync_toolset === false ? null : ROLE_TOOLSET[role];
+  const toolset = typeof args.toolset === "string" && args.toolset ? args.toolset : null;
   return { role, scope, prev, toolset, room, reason: typeof args.reason === "string" ? args.reason.trim() : "" };
 }
 
@@ -1667,7 +1670,8 @@ function handleThreadEvent(c, event, data) {
     swallow(refreshHandoffs());
   } else if (event === "bot_role_updated") {
     const room = data.room_id ? getRoomById(data.room_id) : null;
-    c.events.push({ name: "bot_role_updated", text: `@${data.name || "bot"} is now ${data.role || "updated"}${room ? ` in #${room.name}` : ""}` });
+    const who = data.name || (data.bot_id && (getBotById(data.bot_id) || {}).name) || "bot";
+    c.events.push({ name: "bot_role_updated", text: `@${who} is now ${roleChangeText(data)}${room ? ` in #${room.name}` : ""}` });
     renderTranscript();
   } else if (event === "done") {
     c.running = false;
@@ -1776,7 +1780,7 @@ function renderRoomAside() {
   const x = c.extra || { loaded: false, tasks: [], docs: [], spend: null };
   const inRoom = new Set(members.map((m) => m.bot_id));
   const candidates = state.bots.filter((b) => !inRoom.has(b.id));
-  const sel = el("select", { className: "sel-input", attrs: { "aria-label": "Add member" } }, candidates.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` })));
+  const sel = el("select", { className: "sel-input", attrs: { "aria-label": "Add member" } }, candidates.map((b) => el("option", { value: b.id, text: `@${b.name} (${roleText(b.role)})` })));
   const add = el("button", { type: "button", className: "btn btn-sm", text: "Add" });
   add.addEventListener("click", async () => {
     if (!sel.value) return;
@@ -1789,11 +1793,11 @@ function renderRoomAside() {
   const memberRow = (m) => {
     const bot = getBotById(m.bot_id);
     const isLead = room.lead_bot_id === m.bot_id;
-    const override = bot && m.role !== bot.role && !(isLead && m.role === "lead");
+    const override = bot && m.role && m.role !== bot.role && !(isLead && m.role === "lead");
     return el("div", { className: "member-row" }, [
       el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(bot ? bot.name : "?") }),
       el("div", { className: "who" }, [
-        el("span", {}, [el("span", { className: "n", text: `@${bot ? bot.name : m.bot_id}` }), " ", el("span", { className: "role", text: m.role }), isLead ? el("span", { className: "faint-tag", text: "lead" }) : null, override ? el("span", { className: "faint-tag", title: `The bot's own role is ${bot.role}`, text: "room override" }) : null]),
+        el("span", {}, [el("span", { className: "n", text: `@${bot ? bot.name : m.bot_id}` }), " ", el("span", { className: "role", text: roleText(m.role) }), isLead ? el("span", { className: "faint-tag", text: "lead" }) : null, override ? el("span", { className: "faint-tag", title: `The bot's own role is ${roleText(bot.role)}`, text: "room override" }) : null]),
         bot ? el("span", { className: "eng", text: memberEngine(bot) }) : null,
       ]),
     ]);
@@ -1896,7 +1900,7 @@ async function loadRoomAudit(c) {
       .map((r) => {
         const d = r.detail || {};
         const b = getBotById(d.bot_id || r.bot_id);
-        return { at: r.created_at, node: eventLine("bot_role_updated", `@${b ? b.name : "bot"} is now ${d.role || "updated"} in #${c.roomName}`) };
+        return { at: r.created_at, node: eventLine("bot_role_updated", `@${b ? b.name : "bot"} is now ${roleChangeText(d)} in #${c.roomName}`) };
       });
     renderTranscript();
   } catch { /* audit is optional context */ }
@@ -1946,20 +1950,21 @@ async function viewRoom(token, roomId, soft) {
   if (!isPhone()) composer.textarea.focus();
 }
 
-// `/role <bot> <role>` calls POST /v1/rooms/:id/members, the same call the CLI REPL makes
-// (a room-scoped override; the bot's own role is unchanged). Human action, no approval.
+// `/role <bot> <role text...>` calls POST /v1/rooms/:id/members, the same call the CLI REPL makes
+// (a room-scoped role text; the bot's own role is unchanged). Human action, no approval.
 async function roomRoleCommand(c, text) {
-  const parts = text.trim().split(/\s+/);
-  const usage = `usage: /role <bot> <role> (roles: ${ASSIGNABLE_ROLES.join(", ")})`;
+  const m = /^\/role\s+@?(\S+)\s+([\s\S]+)$/.exec(text.trim());
+  const usage = "usage: /role <bot> <role text> (free text, e.g. /role @alice invoice pagination researcher)";
   const fail = (detail) => { c.errors.push({ title: "/role", detail }); renderTranscript(); };
-  if (parts.length !== 3) return fail(usage);
-  const name = parts[1].replace(/^@/, "");
-  const role = parts[2].toLowerCase();
+  if (!m) return fail(usage);
+  const name = m[1];
+  const role = m[2].trim();
   const bot = getBotByName(name);
-  const member = bot && (c.detail.members || []).find((m) => m.bot_id === bot.id);
+  const member = bot && (c.detail.members || []).find((x) => x.bot_id === bot.id);
   if (!bot || !member) return fail(`@${name} is not a member of #${c.roomName}. Add it from the Members panel first.`);
-  if (!ASSIGNABLE_ROLES.includes(role)) return fail(`Invalid role '${parts[2]}'. ${usage}`);
-  if (member.role === role) return fail(`@${bot.name} is already ${role} in #${c.roomName}.`);
+  if (role.length > 200 || /[\r\n]/.test(role)) return fail("A role is one line of at most 200 characters.");
+  if (role.toLowerCase() === "coordinator") return fail("The coordinator role is reserved for the chief bot.");
+  if (member.role === role) return fail(`@${bot.name} already has that role in #${c.roomName}.`);
   try {
     await apiRequest(`/v1/rooms/${encodeURIComponent(c.roomId)}/members`, { method: "POST", body: { bot: bot.id, role } });
     await reloadRoomDetail(c);
@@ -2350,7 +2355,7 @@ function toggleNewTask() {
   if (!state.selectedGroupId) { showToast("Create or select a group first", "warn"); return; }
   const title = el("input", { type: "text", attrs: { placeholder: "Title", required: true } });
   const desc = el("textarea", { className: "field", attrs: { rows: 2, placeholder: "Description (optional)" } });
-  const assignee = el("select", { className: "sel-input", attrs: { "aria-label": "Assignee" } }, [el("option", { value: "", text: "(Unassigned)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name} (${b.role})` }))]);
+  const assignee = el("select", { className: "sel-input", attrs: { "aria-label": "Assignee" } }, [el("option", { value: "", text: "(Unassigned)" }), ...state.bots.map((b) => el("option", { value: b.id, text: `@${b.name} (${roleText(b.role)})` }))]);
   const room = el("select", { className: "sel-input", attrs: { "aria-label": "Room" } }, [el("option", { value: "", text: "(No room)" }), ...state.rooms.filter((r) => r.group_id === state.selectedGroupId).map((r) => el("option", { value: r.id, text: `#${r.name}` }))]);
   const status = el("select", { className: "sel-input", attrs: { "aria-label": "Status" } }, KANBAN_COLUMNS.map((c) => el("option", { value: c.apiStatus, text: c.label })));
   const picked = new Set();
@@ -2595,7 +2600,7 @@ async function viewRooms() {
 function roomCard(r) {
   const members = roomsUi.members.get(r.id) || [];
   const lead = r.lead_bot_id ? getBotById(r.lead_bot_id) : null;
-  const overrides = members.map((m) => ({ m, bot: getBotById(m.bot_id) })).filter(({ m, bot }) => bot && m.role !== bot.role && !(m.bot_id === r.lead_bot_id && m.role === "lead"));
+  const overrides = members.map((m) => ({ m, bot: getBotById(m.bot_id) })).filter(({ m, bot }) => bot && m.role && m.role !== bot.role && !(m.bot_id === r.lead_bot_id && m.role === "lead"));
   const limits = [`max_hops ${r.max_hops}`, typeof r.budget_usd_limit === "number" ? `budget ${fmtUsd(r.budget_usd_limit)}` : null].filter(Boolean).join(" · ");
   const pause = el("button", { type: "button", className: "sel btn btn-sm btn-quiet", text: r.paused ? "Resume" : "Pause", attrs: { "aria-label": `${r.paused ? "Resume" : "Pause"} #${r.name}` } });
   pause.addEventListener("click", async () => {
@@ -2615,7 +2620,7 @@ function roomCard(r) {
       el("span", { className: "avatars" }, members.map((m) => { const b = getBotById(m.bot_id); return el("span", { className: "avatar sm", title: b ? `@${b.name}` : "", text: botInitial(b ? b.name : "?") }); })),
       lead ? el("span", { className: "faint small" }, ["lead ", el("span", { className: "mono", text: `@${lead.name}` })]) : el("span", { className: "faint small", text: members.length ? "no lead" : "" }),
     ]),
-    ...overrides.map(({ m, bot }) => el("div", { className: "rc-override small muted" }, [el("span", { className: "mono", text: `@${bot.name} ${m.role}` }), el("span", { className: "faint-tag", text: "room override" }), el("span", { className: "faint", text: `bot role ${bot.role}` })])),
+    ...overrides.map(({ m, bot }) => el("div", { className: "rc-override small muted" }, [el("span", { className: "mono", text: `@${bot.name} ${m.role}` }), el("span", { className: "faint-tag", text: "room override" }), el("span", { className: "faint", text: `bot role ${roleText(bot.role)}` })])),
     el("div", { className: "rc-limits", text: limits }),
     el("div", { className: "rc-foot" }, [
       el("span", { className: "faint small", text: `${members.length} member${members.length === 1 ? "" : "s"}` }),
@@ -2723,10 +2728,11 @@ async function loadBotsMeta() {
   botsUi.rooms = byBot;
 }
 
-// A member role that differs from the bot's own role wins inside that room (harness/native_loop.colibri).
+// A non-empty member role that differs from the bot's own role is the role text used inside that room
+// (harness/native_loop.colibri). Toolset and model are bot-wide.
 function botOverrides(bot) {
   if (bot.is_coordinator) return [];
-  return (botsUi.rooms.get(bot.id) || []).filter((m) => m.role !== bot.role && m.role !== "coordinator" && ALL_ROLES.includes(m.role));
+  return (botsUi.rooms.get(bot.id) || []).filter((m) => m.role && m.role !== bot.role && m.role.toLowerCase() !== "coordinator");
 }
 
 function botGroupName(bot) {
@@ -2801,7 +2807,7 @@ function renderBotsRoster() {
       const row = el("button", { type: "button", className: "sel bot-row", attrs: { "aria-current": b.id === state.selectedBotId ? "true" : "false", "data-bot": b.id, title: status } }, [
         el("span", { className: statusDot(status), attrs: { "aria-hidden": "true" } }),
         el("span", { className: "main" }, [
-          el("span", { className: "l1" }, [el("span", { className: "mono name", text: `@${b.name}` }), el("span", { className: "role", text: b.role })]),
+          el("span", { className: "l1" }, [el("span", { className: "mono name", text: `@${b.name}` }), el("span", { className: "role", text: roleText(b.role) })]),
           el("span", { className: "eng mono", text: `${b.engine || "native"} · ${b.model}` }),
         ]),
       ]);
@@ -2852,7 +2858,7 @@ function closeRolePop() {
 }
 
 function openRolePop(bot) {
-  botsUi.role = { pick: bot.role === "coordinator" ? "implementer" : bot.role, scope: "bot", sync: true };
+  botsUi.role = { text: bot.role || "", scope: "bot", toolset: bot.toolset === "coordinator" ? "readonly" : bot.toolset, model: "" };
   if (botsUi.popAbort) botsUi.popAbort.abort();
   botsUi.popAbort = new AbortController();
   const sig = { signal: botsUi.popAbort.signal };
@@ -2861,9 +2867,9 @@ function openRolePop(bot) {
 }
 
 function botRoleIn(bot, scope) {
-  if (scope === "bot") return bot.role;
+  if (scope === "bot") return bot.role || "";
   const m = (botsUi.rooms.get(bot.id) || []).find((x) => x.room.id === scope);
-  return m ? m.role : bot.role;
+  return m ? m.role : bot.role || "";
 }
 
 function rolePopNode(bot) {
@@ -2871,26 +2877,27 @@ function rolePopNode(bot) {
   const ms = botsUi.rooms.get(bot.id) || [];
   const cur = botRoleIn(bot, r.scope);
   const repaint = () => renderBotHead();
-  const roles = el("div", { className: "roles", attrs: { role: "listbox", "aria-label": "Role" } }, ALL_ROLES.map((role) => {
-    const o = el("button", { type: "button", className: "sel opt plain", text: role, attrs: { role: "option", "aria-selected": String(r.pick === role), disabled: role === "coordinator" || null, title: role === "coordinator" ? "The coordinator role cannot be assigned" : null } });
-    o.addEventListener("click", () => { r.pick = role; repaint(); });
-    return o;
-  }));
+  const apply = btn("Apply", "btn-primary", () => swallow(applyBotRole(bot)));
+  const valid = () => { const t = r.text.trim(); return t.length > 0 && t.length <= 200 && !/[\r\n]/.test(t) && t.toLowerCase() !== "coordinator"; };
+  const changed = () => r.text.trim() !== cur || r.toolset !== bot.toolset || !!r.model.trim();
+  const sync = () => { apply.disabled = !(valid() && changed()); };
+  const role = el("input", { type: "text", className: "role-input", value: r.text, attrs: { placeholder: "e.g. invoice pagination researcher: find how other APIs paginate", "aria-label": "Role", maxlength: 200, autocomplete: "off" } });
+  role.addEventListener("input", () => { r.text = role.value; sync(); });
+  const toolset = el("select", { className: "sel-input", attrs: { "aria-label": "Toolset" } }, SELF_TOOLSETS.map((t) => el("option", { value: t, text: t })));
+  toolset.value = SELF_TOOLSETS.includes(r.toolset) ? r.toolset : "readonly";
+  toolset.addEventListener("change", () => { r.toolset = toolset.value; sync(); });
+  const model = el("input", { type: "text", className: "mono", value: r.model, attrs: { list: "model-list", placeholder: `model or @alias (now ${bot.model})`, "aria-label": "Model (optional)", autocomplete: "off" } });
+  model.addEventListener("input", () => { r.model = model.value; sync(); });
   const scopes = [["bot", "bot"], ...ms.map((m) => [m.room.id, roomLabel(m.room.id) || `#${m.room.name}`])];
   const scopeRow = el("div", { className: "scopes", attrs: { role: "group", "aria-label": "Scope" } }, [
     el("span", { className: "faint small", text: "scope" }),
-    ...scopes.map(([key, label]) => el("button", { type: "button", className: "sel chip mono", text: label, attrs: { "aria-pressed": String(r.scope === key) }, onClick: () => { r.scope = key; r.pick = botRoleIn(bot, key); repaint(); } })),
+    ...scopes.map(([key, label]) => el("button", { type: "button", className: "sel chip mono", text: label, attrs: { "aria-pressed": String(r.scope === key) }, onClick: () => { r.scope = key; r.text = botRoleIn(bot, key); repaint(); } })),
   ]);
-  const sync = r.scope === "bot" ? el("div", { className: "switch-row" }, [
-    el("button", { type: "button", className: "switch", attrs: { role: "switch", "aria-checked": String(r.sync), "aria-labelledby": "sync-lbl" }, onClick: () => { r.sync = !r.sync; repaint(); } }, [el("span", { attrs: { "aria-hidden": "true" } })]),
-    el("span", { id: "sync-lbl", text: `sync toolset (${r.sync ? `to ${ROLE_TOOLSET[r.pick] || "coding"}` : "keep " + bot.toolset})` }),
-  ]) : null;
   const note = r.scope === "bot"
-    ? `PATCH /v1/bots/:id. Applies at once with no approval and is recorded in the audit log as bot_role_updated. ${r.sync ? "The toolset follows the new role." : "The toolset stays as it is."}`
-    : "POST /v1/rooms/:id/members. Applies at once with no approval; the bot keeps its own role everywhere else, and its toolset in this room follows the room role.";
-  const apply = btn("Apply role", "btn-primary", () => swallow(applyBotRole(bot)));
-  apply.disabled = r.pick === cur;
-  const pop = el("div", { className: "popover down role-pop", attrs: { role: "dialog", "aria-label": `Set role for @${bot.name}` } }, [roles, scopeRow, sync, el("div", { className: "note faint small", text: note }), apply]);
+    ? "PATCH /v1/bots/:id. Applies at once with no approval and is recorded in the audit log as bot_role_updated. The role is free text. Toolset and model apply to the bot everywhere."
+    : "POST /v1/rooms/:id/members. Applies at once with no approval. Only the role text is room-specific; toolset and model still apply to the bot everywhere.";
+  sync();
+  const pop = el("div", { className: "popover down role-pop", attrs: { role: "dialog", "aria-label": `Set role for @${bot.name}` } }, [role, el("div", { className: "field-row" }, [el("label", { className: "faint small", text: "toolset" }), toolset]), model, scopeRow, el("div", { className: "note faint small", text: note }), apply]);
   pop.addEventListener("click", (e) => e.stopPropagation());
   return pop;
 }
@@ -2898,13 +2905,26 @@ function rolePopNode(bot) {
 async function applyBotRole(bot) {
   const r = botsUi.role;
   if (!r) return;
+  const text = r.text.trim();
+  const model = r.model.trim();
+  const toolsetChanged = r.toolset !== bot.toolset;
   try {
-    if (r.scope === "bot") await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "PATCH", body: { role: r.pick, sync_toolset: r.sync } });
-    else await apiRequest(`/v1/rooms/${enc(r.scope)}/members`, { method: "POST", body: { bot: bot.id, role: r.pick } });
+    if (r.scope === "bot") {
+      const body = { role: text };
+      if (toolsetChanged) body.toolset = r.toolset;
+      if (model) body.model = model;
+      await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "PATCH", body });
+    } else {
+      await apiRequest(`/v1/rooms/${enc(r.scope)}/members`, { method: "POST", body: { bot: bot.id, role: text } });
+      const body = {};
+      if (toolsetChanged) body.toolset = r.toolset;
+      if (model) body.model = model;
+      if (Object.keys(body).length) await apiRequest(`/v1/bots/${enc(bot.id)}`, { method: "PATCH", body });
+    }
     const where = r.scope === "bot" ? "" : ` in ${roomLabel(r.scope)}`;
     closeRolePop();
     await refreshBotsView();
-    showToast(`@${bot.name} is now ${r.pick}${where}`);
+    showToast(`@${bot.name} is now ${text}${where}`);
   } catch (err) { showToast(err.message, "error"); }
 }
 
@@ -2966,7 +2986,7 @@ function renderBotHead() {
     el("div", { className: "bot-id" }, [
       el("span", { className: "avatar lg", attrs: { "aria-hidden": "true" }, text: botInitial(bot.name) }),
       el("div", { className: "bot-title" }, [
-        el("div", { className: "l1" }, [el("h2", { className: "bot-name", text: `@${bot.name}` }), el("span", { className: "muted", text: bot.role }), el("span", { className: "bot-status" }, [el("span", { className: statusDot(status), attrs: { "aria-hidden": "true" } }), status])]),
+        el("div", { className: "l1" }, [el("h2", { className: "bot-name", text: `@${bot.name}` }), el("span", { className: "muted", text: roleText(bot.role) }), el("span", { className: "bot-status" }, [el("span", { className: statusDot(status), attrs: { "aria-hidden": "true" } }), status])]),
         el("div", { className: "bot-rooms" }, ms.length ? ms.map((m) => el("span", { className: "bot-room" }, [
           el("span", { className: "mono muted", text: roomLabel(m.room.id) || `#${m.room.name}` }),
           overrides.includes(m) ? el("span", { className: "faint-tag", text: `room override: ${m.role}` }) : null,
@@ -2986,7 +3006,7 @@ function renderBotHead() {
     el("div", { className: "bot-tools" }, [
       el("div", { className: "ib-label", text: `Tools in ${bot.toolset} · ${tools.length}` }),
       el("p", { className: "mono", text: tools.join(", ") }),
-      ...overrides.map((m) => el("div", { className: "faint small" }, [`In ${roomLabel(m.room.id) || `#${m.room.name}`} the room role ${m.role} applies: toolset `, el("span", { className: "mono", text: ROLE_TOOLSET[m.role] || "coding" }), ", model unchanged."])),
+      ...overrides.map((m) => el("div", { className: "faint small" }, [`In ${roomLabel(m.room.id) || `#${m.room.name}`} the room role "${m.role}" applies. Toolset and model are the bot's own.`])),
     ]),
   );
 }
@@ -3505,17 +3525,10 @@ function openNewRoomDialog(initialMode = "blank") {
 
   const memberRow = (m) => {
     const bot = getBotById(m.botId);
-    const roleBtn = el("button", { type: "button", className: "sel nr-role", attrs: { "aria-haspopup": "listbox", "aria-expanded": String(f.roleOpen === m.botId), "aria-label": `Role of @${bot.name}` } }, [m.role, icon("chevron", 14)]);
-    roleBtn.addEventListener("click", (e) => { e.stopPropagation(); f.roleOpen = f.roleOpen === m.botId ? "" : m.botId; f.addOpen = false; render(); });
-    const wrap = el("div", { className: "nr-pop-wrap" }, [roleBtn]);
-    if (f.roleOpen === m.botId) {
-      wrap.appendChild(el("div", { className: "popover down narrow-pop", attrs: { role: "listbox", "aria-label": "Roles" } }, ALL_ROLES.map((r) => {
-        const locked = r === "coordinator" && !bot.is_coordinator;
-        const o = el("button", { type: "button", className: "sel opt plain", text: r, attrs: { role: "option", "aria-selected": String(r === m.role), disabled: locked || null, title: locked ? "Only the coordinator bot can hold this role" : null } });
-        o.addEventListener("click", (e) => { e.stopPropagation(); m.role = r; f.roleOpen = ""; render(); });
-        return o;
-      })));
-    }
+    const roleIn = el("input", { type: "text", className: "nr-role-input", value: m.role, attrs: { placeholder: "role (free text, optional)", "aria-label": `Role of @${bot.name}`, maxlength: 200, autocomplete: "off" } });
+    roleIn.addEventListener("input", () => { m.role = roleIn.value; });
+    roleIn.addEventListener("click", (e) => e.stopPropagation());
+    const wrap = el("div", { className: "nr-pop-wrap" }, [roleIn]);
     const rm = iconButton("close", `Remove @${bot.name}`, () => { f.members = f.members.filter((x) => x !== m); if (f.lead === m.botId) f.lead = (f.members[0] || {}).botId || ""; render(); }, "dim");
     return el("div", { className: "nr-member" }, [
       el("span", { className: "avatar", attrs: { "aria-hidden": "true" }, text: botInitial(bot.name) }),
@@ -3617,7 +3630,7 @@ function openNewRoomDialog(initialMode = "blank") {
       section("Will be created"),
       pvBox,
       el("div", { className: "nr-pv" }, [el("div", { className: "mono nm", text: "Blackboard" }), ...b.docs.map(([n, l]) => el("div", { className: "nr-doc" }, [el("span", { className: "mono", text: n }), l ? el("span", { className: "tag", text: "locked" }) : null]))]),
-      el("div", { className: "faint small", text: "Bots missing from this install are created with models from your role defaults; existing bots are reused." }),
+      el("div", { className: "faint small", text: "Bots missing from this install are created with the blueprint's models and roles; existing bots are reused." }),
     ];
   };
 
@@ -3684,7 +3697,7 @@ function openNewRoomDialog(initialMode = "blank") {
 }
 
 // New bot dialog (NewBot mockup). POST /v1/bots {name, engine, acp_harness, model, fast_model, fallback_models,
-// toolset, approval_policy, workspace_path}; role is not offered (new bots are implementers), rooms are joined
+// toolset, approval_policy, workspace_path}; role is not offered (new bots start with no role), rooms are joined
 // afterwards with POST /v1/rooms/:id/members (the member role defaults to the bot's role).
 const NEWBOT_TOOLSETS = [
   ["coding", "Read, write and edit files, run_shell, http_fetch, connectors, browser, memory, skill_save, draft_create, request_handoff, set_role, plus send_to_room, blackboard and task_update."],
@@ -3698,7 +3711,7 @@ const NEWBOT_POLICIES = [
 ];
 
 function openBotModal() {
-  const f = { name: "", engine: "native", harness: "", model: "", fast: "", fbs: [], toolset: "coding", policy: "balanced", workspace: "", rooms: new Set(), open: "", q: "", busy: false, done: null };
+  const f = { name: "", engine: "native", harness: "", model: "", fast: "", fbs: [], toolset: "readonly", policy: "balanced", workspace: "", rooms: new Set(), open: "", q: "", busy: false, done: null };
   const body = el("div", { className: "nr nb" });
   const footer = el("div", { className: "dialog-foot" });
   const slug = () => f.name.trim();
@@ -3760,7 +3773,7 @@ function openBotModal() {
     const b = el("button", { type: "button", className: "btn btn-primary", text: f.busy ? "Creating…" : "Create bot" });
     b.disabled = !canCreate();
     b.addEventListener("click", () => swallow(create()));
-    footer.append(el("span", { className: "nr-summary", text: slug() ? `@${slug()} · implementer · ${f.rooms.size} room${f.rooms.size === 1 ? "" : "s"}` : "Name your bot to continue" }), btn("Cancel", "sel", () => dlg.close()), b);
+    footer.append(el("span", { className: "nr-summary", text: slug() ? `@${slug()} · no role yet · ${f.rooms.size} room${f.rooms.size === 1 ? "" : "s"}` : "Name your bot to continue" }), btn("Cancel", "sel", () => dlg.close()), b);
   };
 
   const render = () => {
@@ -3786,7 +3799,7 @@ function openBotModal() {
     }
     kids.push(
       section("Model"),
-      el("div", { className: "field-row" }, [el("label", { text: "Model" }), modelField("main", "Model", () => f.model, (v) => { f.model = v; }, { blank: "Default for implementer (from config)" })]),
+      el("div", { className: "field-row" }, [el("label", { text: "Model" }), modelField("main", "Model", () => f.model, (v) => { f.model = v; }, { blank: "Default model (from config)" })]),
       el("div", { className: "field-row" }, [el("label", { text: "Fast model" }), modelField("fast", "Fast model", () => f.fast, (v) => { f.fast = v; }, { blank: "None (no auto-review or skill distillation)" })]),
       el("div", { className: "field-row" }, [el("label", { text: "Fallbacks" })]),
     );
@@ -3825,7 +3838,7 @@ function openBotModal() {
       b.addEventListener("click", (e) => { e.stopPropagation(); if (on) f.rooms.delete(r.id); else f.rooms.add(r.id); render(); });
       return b;
     }) : [el("div", { className: "empty", text: "No rooms yet. You can add the bot to a room later." })]));
-    kids.push(el("div", { className: "hint", text: "A new bot is an implementer and joins each room with that role. The role can change later: the bot can call set_role, which you approve, or you can set it from its profile or with /role." }));
+    kids.push(el("div", { className: "hint", text: "A new bot starts with no role. It asks you what you want it to do, then picks its own role, toolset and model with set_role (applied at once, no approval). You can also set it from its profile or with /role." }));
     body.replaceChildren(...kids);
     paintFoot();
     const s = body.querySelector(".nb-pop input");
@@ -3905,7 +3918,7 @@ function openModelSwitcher(scope = "bot", targetId = null) {
     } else if (s === "room") {
       for (const r of state.rooms) target.appendChild(el("option", { value: r.id, text: `#${r.name}` }));
     } else if (s === "role") {
-      for (const r of MODEL_SCOPE_ROLES) target.appendChild(el("option", { value: r, text: r }));
+      for (const r of [...new Set(state.bots.map((b) => (b.role || "").trim()).filter(Boolean))].sort()) target.appendChild(el("option", { value: r, text: r }));
     }
   };
   scopeSel.addEventListener("change", () => { targetId = null; syncTargets(); });
@@ -4209,7 +4222,7 @@ async function setModels(host, live) {
   fill(host,
     setRow("Catalog", `${state.models.length} model${state.models.length === 1 ? "" : "s"} cached by the daemon. Read-only; refresh it in Providers.`, null, { cmd: "GET /v1/models" }),
     q, list,
-    setRow("Defaults", "default_model, the [role_models] table (one model per role) and [aliases] such as @fast are stored in config.toml. No endpoint returns or edits them, so they are not shown here.", null, { cmd: 'default_model = "<provider>/<model>" · [role_models] lead = "<provider>/<model>" · [aliases] fast = "<provider>/<model>"' }),
+    setRow("Defaults", "default_model and [aliases] such as @fast are stored in config.toml. No endpoint returns or edits them, so they are not shown here. Bots pick their own role, toolset and model through chat.", null, { cmd: 'default_model = "<provider>/<model>" · [aliases] fast = "<provider>/<model>"' }),
     setNote("Fast model and fallbacks are set per bot, in Bots. Switch a bot's, a role's or every bot's model from the model button in a chat or the Bots page."),
   );
 }

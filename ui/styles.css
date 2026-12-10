@@ -562,7 +562,9 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--font-
 .row-card .d { font-size: 13.5px; overflow-wrap: anywhere; }
 input.recall-q { max-width: 420px; }
 .popover.role-pop { right: 0; left: auto; width: 288px; max-width: none; max-height: none; overflow: visible; padding: 12px; gap: 10px; background: var(--bg); }
-.role-pop .roles { display: flex; flex-direction: column; gap: 1px; }
+.role-pop input { width: 100%; }
+.role-pop .field-row { flex-direction: row; align-items: center; gap: 8px; }
+.nr-role-input { width: 180px; max-width: 100%; }
 .role-pop .scopes { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .role-pop .chip { height: 26px; padding: 0 10px; font-size: 12px; }
 .switch-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }

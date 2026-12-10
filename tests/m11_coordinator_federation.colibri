@@ -313,7 +313,6 @@ fn client_test2_live_coord_federation(
         daemon_host: base_cfg.daemon_host,
         daemon_port: base_cfg.daemon_port,
         aliases: base_cfg.aliases,
-        role_models: base_cfg.role_models,
         providers: {
             "deepseek": config.ProviderEntry {
                 id: "deepseek",

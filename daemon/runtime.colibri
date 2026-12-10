@@ -76,7 +76,7 @@ pub fn ensure_coordinator_bot(
     }
 
     let profile_dir = memory.ensure_bot_profile(home, coord_name, "coordinator", true)?
-    let raw_model = cfg.role_models.get("coordinator") or cfg.default_model
+    let raw_model = cfg.default_model
     let model = config.resolve_alias(cfg, raw_model)
     let (parsed_pid, _) = registry.parse_model_ref(model)
     let provider_id = if parsed_pid.is_empty() { "command-code" } else { parsed_pid }

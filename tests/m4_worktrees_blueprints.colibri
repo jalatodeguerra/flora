@@ -188,7 +188,7 @@ test "M4 worktrees: real git repo provision, isolated edit, diff, remove, and re
 
 // ---- Test 2: Built-in TOML Room Blueprints & Role-Tiered Bots ----
 
-test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, role tiers, locked blackboard, multi-group isolation" {
+test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, explicit per-bot models, locked blackboard, multi-group isolation" {
     let tmp = fs.make_temp_dir("flora_m4_bp_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -196,9 +196,6 @@ test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, role tiers, loc
 
     memory.ensure_home_files(tmp).expect("home files")
     let cfg = config.FloraConfig.default()
-    cfg.role_models["reviewer"] = "openrouter/anthropic/claude-sonnet-4.5"
-    cfg.role_models["implementer"] = "opencode-go/deepseek-v4.1-flash"
-    cfg.role_models["tester"] = "deepseek/deepseek-chat"
 
     let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
     defer {
@@ -243,7 +240,7 @@ test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, role tiers, loc
     assert(room_names.contains("frontend"))
     assert(room_names.contains("qa"))
 
-    // Verify role-tiered models and toolsets + SOUL.md/MEMORY.md profiles
+    // Verify explicit blueprint models and toolsets + SOUL.md/MEMORY.md profiles
     let api_dev = fdb.get_bot_by_name("payments-api-dev").expect("q api").expect("api-dev exists")
     assert_eq(api_dev.role, "implementer")
     assert_eq(api_dev.model, "opencode-go/deepseek-v4.1-flash")
@@ -261,7 +258,7 @@ test "M4 blueprints: spawn_group_from_blueprint fullstack-squad, role tiers, loc
 
     let qa_bot = fdb.get_bot_by_name("payments-qa-bot").expect("q qa").expect("qa-bot exists")
     assert_eq(qa_bot.role, "tester")
-    assert_eq(qa_bot.model, "deepseek/deepseek-chat")
+    assert_eq(qa_bot.model, "opencode-go/deepseek-v4.1-flash")
     assert_eq(qa_bot.toolset, "coding")
 
     // Verify chief was reused rather than duplicated
@@ -394,11 +391,13 @@ content = "# Canonical Warehouse Schema\\n"
     assert(rep.rooms.any(fn(r) => r.name == "etl" && r.max_hops == 8))
 
     let eng = fdb.get_bot_by_name("warehouse-data-eng").expect("q eng").expect("eng exists")
-    assert_eq(eng.toolset, "coding")
+    // Custom blueprint without explicit toolset/model: readonly tools and the default model.
+    assert_eq(eng.toolset, "readonly")
+    assert_eq(eng.model, cfg.default_model)
     let res = fdb.get_bot_by_name("warehouse-data-researcher").expect("q res").expect("res exists")
     assert_eq(res.role, "researcher")
-    assert_eq(res.toolset, "research")
-    assert_eq(res.model, cfg.role_models["researcher"])
+    assert_eq(res.toolset, "readonly")
+    assert_eq(res.model, cfg.default_model)
 
     let schema_doc = fdb
         .get_blackboard_doc(rep.group.id, "SCHEMA.md")

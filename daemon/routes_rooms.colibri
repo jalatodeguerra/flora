@@ -669,7 +669,12 @@ fn handle_create_room(ctx: context.DaemonContext, req: httpd.Request) -> Result[
     )?
 
     if let some(lid) = lead_bot_id {
-        let _ = ctx.db.add_room_member(created.id, lid, "lead")?
+        // The lead is a room setting (`rooms.lead_bot_id`), not a role: it joins with its own role text.
+        let lead_role = match ctx.db.get_bot_by_id(lid)? {
+            some(lb) => lb.role
+            none     => ""
+        }
+        let _ = ctx.db.add_room_member(created.id, lid, lead_role)?
     }
 
     let r_val = ctx.room_to_json(created)
@@ -715,7 +720,17 @@ fn handle_add_room_member(
         none    => return err(httpd.fail(400, "missing required string field 'bot'"))
     }
     let bot = resolve_bot_ref(ctx, bot_ref)?
-    let role = (opt_str_param(body, "role")?) or bot.role
+    // Member roles are free text; omitted means the bot's own role, "" means no room-specific role.
+    let role = match json_util.get_str(body, "role") {
+        some(r) => match types.normalize_role(r) {
+            ok(rt) => rt
+            err(e) => return err(httpd.fail(400, e.message()))
+        }
+        none => bot.role
+    }
+    if types.is_coordinator_role(role) && !bot.is_coordinator {
+        return err(httpd.fail(400, "the role 'coordinator' is reserved for the chief bot"))
+    }
 
     let member = ctx.db.add_room_member(room.id, bot.id, role)?
     let m_val = ctx.room_member_to_json(member)

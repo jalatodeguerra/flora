@@ -117,6 +117,7 @@ fn client_test1_crud_blackboard_and_dag(
     let b1 = json_util.obj()
     b1.set_str("name", "api-dev")
     b1.set_str("role", "implementer")
+    b1.set_str("toolset", "coding")
     b1.set_str("model", "deepseek/deepseek-chat")
     let r_b1 = http.request("POST", "{base}/v1/bots", hdrs, b1.to_stable_json()).expect("bot 1")
     assert_eq(r_b1.status, 201)
@@ -510,6 +511,7 @@ fn client_test2_live_cross_room_sse(
     let b_api = json_util.obj()
     b_api.set_str("name", "api-dev")
     b_api.set_str("role", "implementer")
+    b_api.set_str("toolset", "coding")
     b_api.set_str("model", "deepseek/deepseek-chat")
     b_api.set_str("approval_policy", "auto")
     let r_api = http
@@ -523,6 +525,7 @@ fn client_test2_live_cross_room_sse(
     let b_ui = json_util.obj()
     b_ui.set_str("name", "ui-dev")
     b_ui.set_str("role", "implementer")
+    b_ui.set_str("toolset", "coding")
     b_ui.set_str("model", "deepseek/deepseek-chat")
     b_ui.set_str("approval_policy", "auto")
     let r_ui = http
