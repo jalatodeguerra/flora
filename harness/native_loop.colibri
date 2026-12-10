@@ -22,7 +22,7 @@ import tools.toolsets
 const COMPACT_TRIGGER_COUNT = 60
 const COMPACT_KEEP_TAIL = 20
 
-fn parse_str_list_json(raw: str) -> List[str] {
+pub fn parse_str_list_json(raw: str) -> List[str] {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         return []
@@ -100,7 +100,7 @@ fn expand_bot_allowlist_for_server(server_name: str, bot_allowlist: List[str]) -
     return out
 }
 
-fn parse_mcp_server_configs(
+pub fn parse_mcp_server_configs(
     raw_json: str,
     bot_allowlist: List[str],
 ) -> Result[List[mcp_client.McpServerConfig]] {
@@ -366,7 +366,7 @@ pub fn build_frozen_system_prompt(
     return sections.join("\n\n")
 }
 
-fn encode_tool_calls_json(calls: List[types.ToolCall]) -> str {
+pub fn encode_tool_calls_json(calls: List[types.ToolCall]) -> str {
     let items: List[json.Value] = []
     for tc in calls {
         let b = json_util.obj()
@@ -378,7 +378,7 @@ fn encode_tool_calls_json(calls: List[types.ToolCall]) -> str {
     return json_util.stable_encode(json.Value.list(items))
 }
 
-fn decode_tool_calls_json(raw_opt: str?) -> List[types.ToolCall] {
+pub fn decode_tool_calls_json(raw_opt: str?) -> List[types.ToolCall] {
     let raw = match raw_opt {
         some(s) => s.trim()
         none    => return []
@@ -412,7 +412,7 @@ fn decode_tool_calls_json(raw_opt: str?) -> List[types.ToolCall] {
     return out
 }
 
-fn usage_to_json_value(u: types.Usage) -> json.Value {
+pub fn usage_to_json_value(u: types.Usage) -> json.Value {
     let b = json_util.obj()
     b.set_int("input_tokens", u.input_tokens)
     b.set_int("cache_read_tokens", u.cache_read_tokens)
@@ -423,9 +423,9 @@ fn usage_to_json_value(u: types.Usage) -> json.Value {
     return b.build()
 }
 
-fn encode_usage_json(u: types.Usage) -> str => json_util.stable_encode(usage_to_json_value(u))
+pub fn encode_usage_json(u: types.Usage) -> str => json_util.stable_encode(usage_to_json_value(u))
 
-fn db_messages_to_chat_history(rows: List[db.MessageRecord]) -> List[provider.ChatMsg] {
+pub fn db_messages_to_chat_history(rows: List[db.MessageRecord]) -> List[provider.ChatMsg] {
     let out: List[provider.ChatMsg] = []
     for m in rows {
         let tcs = decode_tool_calls_json(m.tool_calls_json)
@@ -442,7 +442,7 @@ fn db_messages_to_chat_history(rows: List[db.MessageRecord]) -> List[provider.Ch
     return out
 }
 
-fn compact_history(msgs: List[provider.ChatMsg]) -> List[provider.ChatMsg] {
+pub fn compact_history(msgs: List[provider.ChatMsg]) -> List[provider.ChatMsg] {
     if msgs.len() <= COMPACT_TRIGGER_COUNT {
         return msgs
     }
@@ -464,7 +464,7 @@ fn compact_history(msgs: List[provider.ChatMsg]) -> List[provider.ChatMsg] {
     return out
 }
 
-fn build_tail_context(workspace_dir: str, tainted: bool) -> str {
+pub fn build_tail_context(workspace_dir: str, tainted: bool) -> str {
     let iso = datetime.to_iso(datetime.now())
     let date_only = if iso.len() >= 10 { iso[0..10] } else { iso }
     let sb = StrBuilder()
@@ -480,7 +480,7 @@ fn build_tail_context(workspace_dir: str, tainted: bool) -> str {
     return sb.to_str()
 }
 
-fn build_candidate_models(
+pub fn build_candidate_models(
     cfg: config.FloraConfig,
     primary_model: str,
     fallback_models_json: str,
@@ -502,7 +502,7 @@ fn build_candidate_models(
     return candidates
 }
 
-fn is_default_remote_url(spec: provider.ProviderSpec) -> bool {
+pub fn is_default_remote_url(spec: provider.ProviderSpec) -> bool {
     let base = match spec.wire {
         OpenAiChat        => spec.openai_base_url
         AnthropicMessages => spec.anthropic_base_url
@@ -510,7 +510,7 @@ fn is_default_remote_url(spec: provider.ProviderSpec) -> bool {
     return base.starts_with("https://")
 }
 
-fn maybe_auto_review(
+pub fn maybe_auto_review(
     ctx: harness.LoopContext,
     bot: db.BotRecord,
     thread_id: str,
@@ -620,7 +620,7 @@ Reply with a single word on the first line: allow, ask, or deny."""
     }
 }
 
-fn emit_done_event(
+pub fn emit_done_event(
     ctx: harness.LoopContext,
     bot_id: str,
     thread_id: str,
@@ -660,7 +660,7 @@ fn emit_tool_result_event(
     )
 }
 
-fn summarize_args(args_json: str) -> str {
+pub fn summarize_args(args_json: str) -> str {
     let trimmed = args_json.trim()
     if trimmed.len() <= 120 {
         return trimmed
@@ -675,7 +675,7 @@ fn summarize_args(args_json: str) -> str {
     return "{sb.to_str()}..."
 }
 
-fn mark_thread_tainted(fdb: db.FloraDb, thread_id: str) -> Result[()] {
+pub fn mark_thread_tainted(fdb: db.FloraDb, thread_id: str) -> Result[()] {
     let now = datetime.to_iso(datetime.now())
     let _ = fdb.raw().execute(
         "UPDATE threads SET tainted = 1, updated_at = ? WHERE id = ?",

@@ -16,7 +16,7 @@ pub struct BotRecord {
     pub role: str
     pub is_coordinator: bool = false
     pub profile_dir: str = ""
-    pub engine: str = "native"
+    pub engine: str = "mora"
     pub provider_id: str
     pub model: str
     pub fast_model: str? = none

@@ -1,4 +1,5 @@
-/// Unified bot turn dispatcher routing between Flora's Native loop and external ACP harnesses.
+/// Unified bot turn dispatcher: embedded mora (the default), Flora's native loop (`engine = "native"`,
+/// kept as a fallback) and external ACP harnesses (`engine = "acp"`).
 import datetime
 import fs
 import json
@@ -9,6 +10,7 @@ import core.json_util
 import core.types
 import harness.acp_client
 import harness.harness
+import harness.mora_loop
 import harness.native_loop
 import storage.db
 
@@ -239,8 +241,9 @@ pub fn resolve_acp_config(
     return err("unknown ACP harness: '{key}'")
 }
 
-/// Executes a single turn for `bot` on `thread_id`, dispatching either to the Native loop
-/// or to an external ACP harness subprocess depending on `bot.engine`.
+/// Executes a single turn for `bot` on `thread_id`, dispatching on `bot.engine`: `acp` runs an
+/// external ACP harness subprocess, `native` Flora's own loop (a fallback for one release), and
+/// anything else (`mora`, empty, unknown) the embedded mora agent.
 pub fn run_bot_turn(
     lctx: harness.LoopContext,
     bot: db.BotRecord,
@@ -250,8 +253,20 @@ pub fn run_bot_turn(
     cancel: harness.CancelFlag,
     max_steps: int = 12,
 ) -> Result[harness.TurnOutcome] {
-    if bot.engine.trim().to_lower() != "acp" {
+    let engine = bot.engine.trim().to_lower()
+    if engine == "native" {
         return native_loop.run_native_turn(
+            lctx,
+            bot,
+            thread_id,
+            user_text,
+            turn_model_override,
+            cancel,
+            max_steps,
+        )
+    }
+    if engine != "acp" {
+        return mora_loop.run_mora_turn(
             lctx,
             bot,
             thread_id,
