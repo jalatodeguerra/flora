@@ -3,8 +3,8 @@
 
 [git.mora]
 url = "https://github.com/jalatodeguerra/mora"
-rev = "6aacdb60092435ce9d22249a31c02e21e6663872"
-commit = "6aacdb60092435ce9d22249a31c02e21e6663872"
+rev = "26c1751"
+commit = "26c17516d19dbe9c06f9200e2a7f4c4cc2bc54ca"
 
 [git.sqlite]
 url = "https://github.com/jalatodeguerra/Colibri"
