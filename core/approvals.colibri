@@ -183,23 +183,31 @@ pub fn parse_auto_review_verdict(raw_text: str) -> types.ActionTier {
     return types.ActionTier.Ask
 }
 
+/// The home directory `~` stands for: `$HOME`, then `$USERPROFILE` (Windows rarely sets `HOME`,
+/// while the file tools resolve `~` against the profile directory).
+fn tilde_home() -> str? {
+    for name in ["HOME", "USERPROFILE"] {
+        if let some(home) = os.env(name) {
+            let h = home.trim()
+            if !h.is_empty() {
+                return some(path.from_native(h))
+            }
+        }
+    }
+    return none
+}
+
 fn expand_tilde_path(p: str) -> str {
     let trimmed = path.from_native(p.trim())
     if trimmed == "~" {
-        if let some(home) = os.env("HOME") {
-            let h = home.trim()
-            if !h.is_empty() {
-                return path.normalize(path.from_native(h))
-            }
+        if let some(h) = tilde_home() {
+            return path.normalize(h)
         }
         return "~"
     }
     if trimmed.starts_with("~/") {
-        if let some(home) = os.env("HOME") {
-            let h = home.trim()
-            if !h.is_empty() {
-                return path.normalize(path.join(path.from_native(h), trimmed[2..trimmed.len()]))
-            }
+        if let some(h) = tilde_home() {
+            return path.normalize(path.join(h, trimmed[2..trimmed.len()]))
         }
     }
     return path.normalize(trimmed)

@@ -5,6 +5,7 @@ import json
 import os
 import core.json_util
 import core.redaction
+import mora.util.platform as mplatform
 import providers.provider
 import tools.tool
 
@@ -149,9 +150,21 @@ fn run_shell_impl(args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolOu
         raw_timeout
     }
 
+    // `/bin/sh` elsewhere; on Windows mora's resolver: `MORA_SHELL`, then Git Bash (never WSL's
+    // System32 `bash.exe`), else PowerShell.
+    let shell = if mplatform.is_windows() {
+        mplatform.resolve_shell()
+    } else {
+        mplatform.Shell { program: "/bin/sh", args: ["-c"], label: "sh", posix: true }
+    }
+    let shell_args: List[str] = []
+    for a in shell.args {
+        shell_args.push(a)
+    }
+    shell_args.push(command)
     let child = flora_native.pipe_spawn(
-        program: "/bin/sh",
-        args: ["-c", command],
+        program: shell.program,
+        args: shell_args,
         cwd: some(ctx.workspace_dir),
         env_overrides: safe_shell_env(),
         clear_env: true,
@@ -230,7 +243,9 @@ pub fn shell_tool_specs() -> List[tool.ToolSpec] {
                 description: "Execute a shell command inside the bot workspace with scrubbed environment variables and automatic secret redaction.",
                 input_schema: tool.object_schema(
                     {
-                        "command": tool.str_prop("Shell command passed to /bin/sh -c"),
+                        "command": tool.str_prop(
+                            "Shell command passed to /bin/sh -c (Git Bash on Windows)",
+                        ),
                         "timeout_secs": tool.float_prop(
                             "Optional timeout in seconds (default 30.0, max 300.0)",
                         ),
