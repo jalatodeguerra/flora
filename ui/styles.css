@@ -86,6 +86,37 @@ svg.ic { flex: none; }
 .nav-room:hover, .nav-room[aria-current="page"] { color: var(--text); }
 .nav-room .hash { color: var(--faint); }
 .nav-empty { padding: 4px 10px; font-size: 12.5px; color: var(--faint); }
+.nav-group > summary { position: relative; }
+.nav-group-add { background: transparent; border: 0; width: 20px; height: 20px; border-radius: 6px; color: var(--faint); display: inline-flex; align-items: center; justify-content: center; padding: 0; flex: none; margin-left: auto; opacity: 0; }
+.nav-group > summary:hover .nav-group-add, .nav-group-add:focus-visible { opacity: 1; }
+.nav-group-add:hover { color: var(--text); background: var(--line); }
+.nav-group-add + .count { margin-left: 0; }
+.nav-new-room { display: flex; flex-direction: column; gap: 4px; padding: 2px 4px 6px; }
+.nav-new-input { width: 100%; box-sizing: border-box; padding: 5px 8px; font-size: 13.5px; border-radius: 6px; }
+.nav-new-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px; font-size: 12px; color: var(--faint); }
+.nav-new-target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-new-more { background: transparent; border: 0; font-size: 12px; color: var(--faint); padding: 0; white-space: nowrap; }
+.nav-new-more:hover { color: var(--text); text-decoration: underline; }
+.nav-bots { display: flex; flex-direction: column; gap: 4px; }
+.nav-bot-list { display: flex; flex-direction: column; gap: 1px; max-height: 260px; overflow-y: auto; }
+.nav-bot { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; font-size: 13.5px; color: var(--muted); cursor: grab; min-width: 0; }
+.nav-bot:hover { color: var(--text); }
+.nav-bot:active { cursor: grabbing; }
+.nav-bot-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.nav-bot .meta { margin-left: auto; font-size: 12px; color: var(--faint); white-space: nowrap; }
+.nav-bot .avatar { width: 20px; height: 20px; border-radius: 10px; font-size: 10.5px; background: var(--line); }
+.nav-bot:hover .avatar { background: var(--surface); }
+.nav-room.drop-over, .members-drop.drop-over { background: var(--raised); color: var(--text); outline: 1px dashed var(--muted); outline-offset: -1px; }
+.members-drop { border-radius: 8px; }
+.members-drop.drop-over { outline-offset: 4px; }
+body.dragging-bot .nav-room, body.dragging-bot .members-drop, body.dragging-bot .nav-bot:not(.drag-src) { outline: 1px dashed var(--line); outline-offset: -1px; }
+body.dragging-bot .nav-room.drop-over, body.dragging-bot .members-drop.drop-over, body.dragging-bot .nav-bot.drop-over { outline-color: var(--muted); }
+body.dragging-bot .members-drop { outline-offset: 4px; }
+.nav-bot.drop-over { background: var(--raised); color: var(--text); }
+.nav-bot.drag-src { opacity: .5; }
+.nav-new-bots { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 4px; font-size: 12px; }
+.nav-new-chip { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.nav-new-chip .avatar { width: 16px; height: 16px; border-radius: 8px; font-size: 9.5px; background: var(--line); }
 .nav-bottom { margin-top: auto; }
 .nav-icons { display: flex; align-items: center; gap: 2px; padding: 0 2px; }
 .nav-icon { width: 36px; height: 36px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
@@ -726,7 +757,11 @@ input:focus-visible, textarea.field:focus-visible { box-shadow: 0 0 0 1px var(--
   .nav-close { display: inline-flex; margin-left: auto; width: 44px; height: 44px; color: var(--muted); }
   .nav-item { min-height: 44px; }
   .nav-icon { width: 44px; height: 44px; }
-  .nav-group > summary, .nav-room { min-height: 44px; }
+  .nav-group > summary, .nav-room, .nav-bot { min-height: 44px; }
+  .nav-group-add { width: 44px; height: 44px; opacity: 1; }
+  .nav-new-input { min-height: 44px; font-size: 16px; }
+  .nav-new-more { min-height: 44px; }
+  .nav-bot-list { max-height: none; }
   .nav-rooms-head .icon-btn { width: 44px; height: 44px; }
   .nav-bottom { padding-top: 8px; }
 
