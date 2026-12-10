@@ -13,7 +13,7 @@ When started with `--remote`, `florad`:
 1. **Requires an explicit bearer token** via `--token <token>` or `FLORA_API_TOKEN` (refusing to start without one).
 2. **Isolates secrets inside `florad`**: provider API keys (`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `COMMANDCODE_API_KEY`, `OPENCODE_API_KEY`) live only in `florad` and are scrubbed from tool subprocesses.
 3. **Authenticates webhooks independently** via `POST /v1/hooks/:name` using per-hook HMAC-SHA256 signatures (`X-Hub-Signature-256` / `X-Flora-Signature`) or `X-Flora-Hook-Secret` — **never** exposing your daemon bearer token to external webhook senders.
-4. **Never returns secrets** over `/v1/providers` or `/v1/routines`.
+4. **Never returns secrets** over `/v1/providers` or `/v1/routines`. Provider keys can be set write-only via `PUT /v1/providers/:id/key` (bearer token required; stored in `config.toml` like `flora auth set`; over a remote bind, use TLS so the key is not sent in cleartext).
 
 > **Always front remote `florad` with HTTPS** (Tailscale Serve, Caddy, or Nginx) before exposing it outside localhost.
 

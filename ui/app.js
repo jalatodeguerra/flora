@@ -3734,7 +3734,7 @@ function openModelSwitcher(scope = "bot", targetId = null) {
 const SETTINGS_SECTIONS = [
   { key: "general", label: "General", sub: "Daemon connection for this browser, and what the daemon reports.", render: setGeneral, offline: true },
   { key: "daemon", label: "Daemon", sub: "Where florad listens, how it is reached and how to stop it.", render: setDaemon },
-  { key: "providers", label: "Providers", sub: "Built-in and custom providers. Keys are set from the CLI, never from the browser.", render: setProviders },
+  { key: "providers", label: "Providers", sub: "Built-in and custom providers. Keys are write-only: saved to the daemon, never shown again.", render: setProviders },
   { key: "models", label: "Models", sub: "The catalog your connected providers offer, and where defaults live.", render: setModels },
   { key: "rules", label: "Rules & approvals", sub: "rules.toml, and each bot's approval policy.", render: setRules },
   { key: "budgets", label: "Budgets", sub: "Limits live on groups and rooms, not in config.toml. A hit stops the turn and pauses the room.", render: setBudgets },
@@ -3941,6 +3941,50 @@ async function setDaemon(host, live) {
 // ---- Providers
 let providerRefreshNote = "";
 
+// Human-readable key source; the daemon reports only the source, never the key.
+function providerKeySource(p) {
+  switch (p.key_source) {
+    case "config": return "Key set · config.toml";
+    case "env": return `Key set · env ${p.api_key_env}`;
+    case "auth_file": return "Key set · ~/.commandcode/auth.json";
+    default: return p.configured ? "Key set" : "No key";
+  }
+}
+
+// Write-only key form: the input is never prefilled and is cleared on save, cancel, and error.
+function providerKeyForm(p, rerender) {
+  const wrap = el("div", { className: "key-form" });
+  const open = p.key_source && p.key_source !== "none";
+  const toggle = btn(open ? "Replace key" : "Set key", "sel", () => show());
+  const input = el("input", { type: "password", className: "field", attrs: { autocomplete: "off", spellcheck: "false", "aria-label": `API key for ${p.id}`, placeholder: "Paste API key" } });
+  const note = p.key_source === "env" ? el("div", { className: "d", text: `A key saved here takes precedence over ${p.api_key_env}.` }) : null;
+  const form = el("div", { className: "key-edit hidden" });
+  const clear = () => { input.value = ""; };
+  const hide = () => { clear(); form.classList.add("hidden"); toggle.classList.remove("hidden"); };
+  function show() { form.classList.remove("hidden"); toggle.classList.add("hidden"); input.focus(); }
+  const save = btn("Save", "btn-primary", async () => {
+    const key = input.value.trim();
+    clear();
+    if (!key) { showToast("Enter an API key first.", "error"); return; }
+    save.disabled = true;
+    try {
+      const r = await apiRequest(`/v1/providers/${encodeURIComponent(p.id)}/key`, { method: "PUT", body: { api_key: key } });
+      showToast(r.refresh_error ? `Key saved for ${p.id}. Model refresh failed: ${r.refresh_error}` : `Key saved for ${p.id}. ${r.models_updated ?? 0} model${r.models_updated === 1 ? "" : "s"} updated.`, r.refresh_error ? "warn" : "info");
+      await refreshModels();
+      await rerender();
+    } catch (err) {
+      clear();
+      showToast(err.message, "error");
+    } finally { save.disabled = false; }
+  });
+  const cancel = btn("Cancel", "sel", hide);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); save.click(); } else if (e.key === "Escape") hide(); });
+  form.append(input, el("div", { className: "toolbar" }, [save, cancel]));
+  wrap.append(toggle, form);
+  if (note) wrap.append(note);
+  return wrap;
+}
+
 async function setProviders(host, live) {
   const [prov, models] = await Promise.all([apiRequest("/v1/providers"), apiRequest("/v1/models").catch(() => ({ models: [] }))]);
   if (!live()) return;
@@ -3951,7 +3995,8 @@ async function setProviders(host, live) {
   const rows = (prov.providers || []).map((p) => {
     const n = counts.get(p.id) || 0;
     const statusText = `${p.configured ? "Configured" : "Not set"}${p.enabled ? "" : " · disabled"}${n ? ` · ${n} model${n === 1 ? "" : "s"}` : ""}`;
-    return setRow(p.id, `${p.base_url} · wire ${p.wire}`, statusLine(p.configured && p.enabled ? "ok" : "", statusText), { mono: true, cmd: `flora auth set ${p.id} <key> · or export ${p.api_key_env}` });
+    const src = providerKeySource(p);
+    return setRow(p.id, `${p.base_url} · wire ${p.wire}`, [statusLine(p.configured && p.enabled ? "ok" : "", statusText), el("div", { className: "d", text: src }), providerKeyForm(p, again)], { mono: true, cmd: `flora auth set ${p.id} <key> · or export ${p.api_key_env}` });
   });
   const refreshBtn = btn("Refresh model catalog", "", async () => {
     refreshBtn.disabled = true;
@@ -3966,7 +4011,7 @@ async function setProviders(host, live) {
   fill(host,
     ...rows,
     prov.providers && prov.providers.length ? null : el("p", { className: "empty", text: "No providers returned." }),
-    setRow("Set a key", "Keys are never typed into the browser or returned by the API. Put the key in the provider's api_key_env variable, or store it with the CLI. Custom OpenAI- or Anthropic-compatible providers are added as [providers.<id>] in config.toml.", null, { cmd: "flora auth set <provider> <key>" }),
+    setRow("Set a key", "Use Set key on a provider above: the key is sent once to the daemon, stored in config.toml, and never shown again. A key saved here takes precedence over the provider's environment variable. You can also use the CLI or export the api_key_env variable. Custom OpenAI- or Anthropic-compatible providers are added as [providers.<id>] in config.toml.", null, { cmd: "PUT /v1/providers/:id/key · flora auth set <provider> <key>" }),
     setRow("Model catalog", providerRefreshNote || "Live list from every connected provider, cached in the daemon. Refresh after adding a key.", [el("div", { className: "toolbar" }, [refreshBtn])], { cmd: "POST /v1/models/refresh · flora models refresh" }),
   );
 }

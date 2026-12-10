@@ -4,6 +4,7 @@ import flora_native
 import fs
 import json
 import os
+import core.config
 import core.json_util
 import core.types
 import providers.cache_policy
@@ -239,6 +240,77 @@ pub fn resolve_api_key(spec: provider.ProviderSpec, explicit_key: str?) -> str? 
         }
     }
     return none
+}
+
+/// Reports where `resolve_api_key` finds the key: `config`, `env`, `auth_file`, or `none`.
+/// Never returns the key itself.
+pub fn key_source(spec: provider.ProviderSpec, explicit_key: str?) -> str {
+    if let some(k) = explicit_key {
+        if k.len() > 0 {
+            return "config"
+        }
+    }
+    if spec.api_key_env.len() > 0 {
+        if let some(ek) = os.env(spec.api_key_env) {
+            if ek.len() > 0 {
+                return "env"
+            }
+        }
+    }
+    if spec.id == "command-code" {
+        if let some(home) = os.env("HOME") {
+            if read_command_code_auth_file("{home}/.commandcode/auth.json").is_some() {
+                return "auth_file"
+            }
+        }
+    }
+    return "none"
+}
+
+/// Builds the `[providers.<id>]` entry that stores `api_key`, starting from the existing config
+/// entry, else the built-in preset, else a blank custom entry. Shared by `flora auth set` and
+/// `PUT /v1/providers/:id/key`; always enabled.
+pub fn provider_entry_with_key(
+    cfg: config.FloraConfig,
+    provider_id: str,
+    api_key: str,
+) -> config.ProviderEntry {
+    let base = match cfg.providers.get(provider_id) {
+        some(e) => e
+        none => match get_builtin_provider(provider_id) {
+            some(b) => config.ProviderEntry {
+                id: b.id,
+                base_url: if b.openai_base_url.is_empty() {
+                    b.anthropic_base_url
+                } else {
+                    b.openai_base_url
+                },
+                wire: match b.wire {
+                    OpenAiChat        => "openai"
+                    AnthropicMessages => "anthropic"
+                },
+                api_key_env: b.api_key_env,
+                api_key: none,
+                enabled: true,
+            }
+            none => config.ProviderEntry {
+                id: provider_id,
+                base_url: "",
+                wire: "openai",
+                api_key_env: "",
+                api_key: none,
+                enabled: true,
+            }
+        }
+    }
+    return config.ProviderEntry {
+        id: base.id,
+        base_url: base.base_url,
+        wire: base.wire,
+        api_key_env: base.api_key_env,
+        api_key: some(api_key),
+        enabled: true,
+    }
 }
 
 /// Resolves the target OpenAI Chat Completions URL from a provider's OpenAI base URL.

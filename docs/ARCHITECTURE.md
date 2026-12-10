@@ -374,7 +374,8 @@ Built in Colibri on top of `httpd` (streamed responses + coroutine concurrency):
 |---|---|
 | `GET /v1/health` · `GET /v1/stats` | Health, mode, active bots/rooms, token & cache hit-rate / cost stats |
 | `GET / PUT /v1/user` · `GET / PUT /v1/rules` | Inspect & edit shared `USER.md` and 3-tier/Auto-Review `rules.toml` |
-| `GET /v1/providers` · `GET /v1/models` · `POST /v1/models/refresh` | Providers & unified searchable live model catalog |
+| `GET /v1/providers` · `GET /v1/models` · `POST /v1/models/refresh` | Providers (with `configured` and `key_source`: `config`, `env`, `auth_file`, `none`; never the key) & unified searchable live model catalog |
+| `PUT /v1/providers/:id/key` | Write-only API key set: body `{"api_key": "..."}`; stores it in `config.toml` like `flora auth set`, applies it to the running daemon, audits `provider_key_set`, emits `provider_key_updated`, refreshes that provider's models; responds `{id, configured, key_source, models_updated, refresh_error?}` |
 | `GET / POST /v1/bots` · `GET / PATCH / DELETE /v1/bots/:id` · `POST /v1/bots/bulk-model` | Bot CRUD, role/toolset/model assignment, single or fleet-wide model switching |
 | `GET / PUT /v1/bots/:id/soul` · `/memory` · `GET / POST /v1/bots/:id/skills` · `/recall?q=` | Remote `SOUL.md`/`MEMORY.md` editing, skills, and FTS5 recall |
 | `GET / POST /v1/groups` · `POST /v1/groups/spawn` · `GET /v1/groups/:id/standup` | Room Groups, blueprint spawning, and Coordinator standup digests |

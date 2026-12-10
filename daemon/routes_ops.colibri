@@ -11,6 +11,7 @@ import core.connectors
 import core.egress
 import core.events
 import core.json_util
+import core.redaction
 import daemon.context
 import providers.provider
 import providers.registry
@@ -214,6 +215,7 @@ fn handle_list_providers(ctx: context.DaemonContext, req: httpd.Request) -> Resu
             pb.set_str("api_key_env", entry.api_key_env)
             pb.set_bool("enabled", entry.enabled)
             pb.set_bool("configured", configured)
+            pb.set_str("key_source", registry.key_source(spec, entry.api_key))
             items.push(pb.build())
         }
     }
@@ -236,6 +238,112 @@ fn handle_list_models(ctx: context.DaemonContext, req: httpd.Request) -> Result[
     let b = json_util.obj()
     b.set_list("models", items)
     return ok(ctx.json_ok(b.build()))
+}
+
+/// Fetches the live model list for one provider and upserts it into the model cache,
+/// returning the number of cached models updated.
+fn refresh_provider_models(ctx: context.DaemonContext, entry: config.ProviderEntry) -> Result[int] {
+    let spec = entry_to_spec(entry)
+    let infos = registry.fetch_provider_models(spec, entry.api_key, 15.0)?
+    let records: List[db.ModelCacheRecord] = []
+    for info in infos {
+        records.push(model_info_to_cache(info))
+    }
+    return ctx.db.upsert_cached_models(entry.id, records)
+}
+
+const MAX_API_KEY_LEN = 4096
+
+/// Returns true when `key` contains control characters (including newlines and DEL).
+fn has_control_chars(key: str) -> bool {
+    for c in key.chars() {
+        if c < ' ' || c == '\u{7f}' {
+            return true
+        }
+    }
+    return false
+}
+
+/// `PUT /v1/providers/:id/key`: stores a provider API key write-only (same storage as
+/// `flora auth set`), updates the running daemon's config, and refreshes that provider's models.
+/// SECURITY: the key is never echoed in responses, audit rows, events, or error messages.
+fn handle_set_provider_key(
+    ctx: context.DaemonContext,
+    req: httpd.Request,
+) -> Result[httpd.Response] {
+    ctx.require_auth(req)?
+    let pid = (req.param("id") or "").trim()
+    let body = ctx.parse_json_body(req)?
+    let api_key = (json_util.get_str(body, "api_key") or "").trim()
+    if api_key.is_empty() {
+        return err(httpd.fail(400, "api_key must not be empty"))
+    }
+    if api_key.len() > MAX_API_KEY_LEN {
+        return err(httpd.fail(400, "api_key is too long"))
+    }
+    if has_control_chars(api_key) {
+        return err(httpd.fail(400, "api_key must not contain control characters or newlines"))
+    }
+
+    let known = pid.len() > 0
+        && (
+            registry.get_builtin_provider(pid).is_some()
+                || merged_provider_entries(ctx.config).get(pid).is_some()
+        )
+    if !known {
+        return err(httpd.fail(404, "provider not found: {pid}"))
+    }
+
+    // Persist from the on-disk config so hand edits are preserved, exactly like the CLI.
+    let disk_cfg = config.load_config(ctx.home)?
+    // The running daemon's entry wins as the template so its base_url/wire survive.
+    let template = if ctx.config.providers.get(pid).is_some() { ctx.config } else { disk_cfg }
+    let entry = registry.provider_entry_with_key(template, pid, api_key)
+    disk_cfg.providers[pid] = entry
+    config.save_config(ctx.home, disk_cfg)?
+
+    // `ctx.config.providers` is the same reference-counted Map the orchestrator and
+    // `loop_context()` hold, so mutating it in place is visible to running turns.
+    ctx.config.providers[pid] = entry
+
+    let audit_detail = json_util.obj()
+    audit_detail.set_str("provider_id", pid)
+    let audit_json = audit_detail.to_stable_json()
+    ctx.db.insert_audit_log(
+        none,
+        none,
+        none,
+        "provider_key_set",
+        "api:put_provider_key",
+        audit_json,
+    )?
+    let ev_b = json_util.obj()
+    ev_b.set_str("provider_id", pid)
+    ev_b.set_bool("configured", true)
+    let _ = ctx.bus.publish("provider_key_updated", none, none, none, ev_b.to_stable_json())
+
+    let out = json_util.obj()
+    out.set_str("id", pid)
+    out.set_bool("configured", true)
+    out.set_str("key_source", "config")
+    match refresh_provider_models(ctx, entry) {
+        ok(count) => {
+            out.set_int("models_updated", count)
+            if count > 0 {
+                let mb = json_util.obj()
+                mb.set_int("updated", count)
+                mb.set_list("providers", [json.Value.str(pid)])
+                let _ = ctx.bus.publish("models_refreshed", none, none, none, mb.to_stable_json())
+            }
+        }
+        err(e) => {
+            // A refresh failure never fails the save; scrub the key in case the upstream echoed it.
+            let msg = redaction.scrub_text(e.message().replace(api_key, "[REDACTED]")).text
+            out.set_int("models_updated", 0)
+            out.set_str("refresh_error", msg)
+        }
+    }
+    return ok(ctx.json_ok(out.build()))
 }
 
 fn handle_refresh_models(ctx: context.DaemonContext, req: httpd.Request) -> Result[httpd.Response] {
@@ -282,14 +390,8 @@ fn handle_refresh_models(ctx: context.DaemonContext, req: httpd.Request) -> Resu
     let mut has_errors = false
 
     for entry in to_fetch {
-        let spec = entry_to_spec(entry)
-        match registry.fetch_provider_models(spec, entry.api_key, 15.0) {
-            ok(infos) => {
-                let records: List[db.ModelCacheRecord] = []
-                for info in infos {
-                    records.push(model_info_to_cache(info))
-                }
-                let count = ctx.db.upsert_cached_models(entry.id, records)?
+        match refresh_provider_models(ctx, entry) {
+            ok(count) => {
                 total_updated += count
                 refreshed.push(json.Value.str(entry.id))
             }
@@ -688,6 +790,7 @@ pub fn register(router: httpd.Router, ctx: context.DaemonContext) {
     router.put("/v1/rules", fn(req) => handle_put_rules(ctx, req))
     router.get("/v1/providers", fn(req) => handle_list_providers(ctx, req))
     router.get("/v1/models", fn(req) => handle_list_models(ctx, req))
+    router.put("/v1/providers/:id/key", fn(req) => handle_set_provider_key(ctx, req))
     router.post("/v1/models/refresh", fn(req) => handle_refresh_models(ctx, req))
     router.get("/v1/egress/credentials", fn(req) => handle_list_egress_credentials(ctx, req))
     router.post("/v1/egress/credentials", fn(req) => handle_register_egress_credential(ctx, req))

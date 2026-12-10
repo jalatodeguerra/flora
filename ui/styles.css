@@ -820,3 +820,7 @@ input:focus-visible, textarea.field:focus-visible { box-shadow: 0 0 0 1px var(--
 }
 
 .dialog:focus { outline: 0; }
+
+/* Write-only provider key form (Settings > Providers) */
+.key-form { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.key-form .key-edit { display: flex; flex-direction: column; gap: 8px; width: 100%; }

@@ -533,42 +533,7 @@ fn cmd_auth(parsed: ParsedArgs, emit: fn(str)) -> Result[()] {
             }
 
             let cfg = config.load_config(home)?
-            let base = match cfg.providers.get(pid) {
-                some(e) => e
-                none => match registry.get_builtin_provider(pid) {
-                    some(b) => config.ProviderEntry {
-                        id: b.id,
-                        base_url: if b.openai_base_url.is_empty() {
-                            b.anthropic_base_url
-                        } else {
-                            b.openai_base_url
-                        },
-                        wire: match b.wire {
-                            OpenAiChat        => "openai"
-                            AnthropicMessages => "anthropic"
-                        },
-                        api_key_env: b.api_key_env,
-                        api_key: none,
-                        enabled: true,
-                    }
-                    none => config.ProviderEntry {
-                        id: pid,
-                        base_url: "",
-                        wire: "openai",
-                        api_key_env: "",
-                        api_key: none,
-                        enabled: true,
-                    }
-                }
-            }
-            cfg.providers[pid] = config.ProviderEntry {
-                id: base.id,
-                base_url: base.base_url,
-                wire: base.wire,
-                api_key_env: base.api_key_env,
-                api_key: some(api_key),
-                enabled: true,
-            }
+            cfg.providers[pid] = registry.provider_entry_with_key(cfg, pid, api_key)
             config.save_config(home, cfg)?
             emit(
                 format.green(

@@ -1,0 +1,298 @@
+/// Write-only provider API keys over HTTP: `PUT /v1/providers/:id/key`, `key_source` on
+/// `GET /v1/providers`, persistence to config.toml, in-memory propagation, audit, and leak checks.
+import http
+import httpd
+import json
+import path
+import fs
+import core.config
+import core.events
+import core.json_util
+import core.memory
+import daemon.context
+import daemon.runtime
+import daemon.server
+import harness.native_loop
+import storage.db
+
+const SECRET = "sk-test-WRITEONLY-0123456789abcdef"
+
+fn server_guard(srv: httpd.Server, bus: events.EventBus, seconds: float) {
+    wait(seconds)
+    bus.close_all()
+    srv.stop(0.0)
+}
+
+fn auth_headers(token: str) -> Map[str, str] {
+    return {
+        "authorization": "Bearer {token}",
+        "content-type": "application/json",
+    }
+}
+
+fn new_ctx(tmp: str, token: str, cfg: config.FloraConfig) -> context.DaemonContext {
+    memory.ensure_home_files(tmp).expect("ensure home files")
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open sqlite db")
+    let _ = runtime.ensure_coordinator_bot(tmp, cfg, fdb).expect("ensure chief")
+    let bus = events.EventBus.new()
+    return context.DaemonContext.new(tmp, cfg, fdb, bus, token, "local", "0.1.0")
+}
+
+fn key_body(key: str) -> str {
+    let b = json_util.obj()
+    b.set_str("api_key", key)
+    return b.to_stable_json()
+}
+
+fn mock_entry(base_url: str) -> config.ProviderEntry {
+    return config.ProviderEntry {
+        id: "mock-openai",
+        base_url: base_url,
+        wire: "openai",
+        api_key_env: "",
+        api_key: none,
+        enabled: true,
+    }
+}
+
+fn provider_item(base: str, token: str, pid: str) -> (str, json.Value) {
+    let resp = http
+        .request("GET", "{base}/v1/providers", auth_headers(token), "")
+        .expect("GET /v1/providers")
+    assert_eq(resp.status, 200)
+    let items = json_util
+        .get_list(json.parse(resp.body).expect("parse providers"), "providers")
+        .expect("providers list")
+    for it in items {
+        if json_util.get_str(it, "id") == some(pid) {
+            return (resp.body, it)
+        }
+    }
+    assert(false)
+    return (resp.body, json.Value.null())
+}
+
+fn client_set_key(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+    seen_auth: List[str],
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+    let hdrs = auth_headers(token)
+    let url = "{base}/v1/providers/mock-openai/key"
+
+    // Unauthenticated -> 401
+    let r401 = http
+        .request("PUT", url, {"content-type": "application/json"}, key_body(SECRET))
+        .expect("PUT unauth")
+    assert_eq(r401.status, 401)
+    assert(!r401.body.contains(SECRET))
+
+    // Unknown provider -> 404
+    let r404 = http
+        .request("PUT", "{base}/v1/providers/no-such-provider/key", hdrs, key_body(SECRET))
+        .expect("PUT unknown")
+    assert_eq(r404.status, 404)
+    assert(!r404.body.contains(SECRET))
+
+    // Empty / whitespace / control chars / absurd length -> 400
+    let r_empty = http.request("PUT", url, hdrs, key_body("   ")).expect("PUT empty")
+    assert_eq(r_empty.status, 400)
+    let r_nl = http.request("PUT", url, hdrs, key_body("abc\ndef")).expect("PUT newline")
+    assert_eq(r_nl.status, 400)
+    let r_ctl = http.request("PUT", url, hdrs, key_body("abc\u{1}def")).expect("PUT control")
+    assert_eq(r_ctl.status, 400)
+    let r_long = http.request("PUT", url, hdrs, key_body("k".repeat(4097))).expect("PUT long")
+    assert_eq(r_long.status, 400)
+    let r_missing = http.request("PUT", url, hdrs, r"{}").expect("PUT missing")
+    assert_eq(r_missing.status, 400)
+    assert(!fs.exists(path.join(ctx.home, "config.toml")))
+
+    // Before: not configured, key_source none
+    let (_, before) = provider_item(base, token, "mock-openai")
+    assert_eq(json_util.get_bool(before, "configured"), some(false))
+    assert_eq(json_util.get_str(before, "key_source"), some("none"))
+
+    // Success (key is trimmed)
+    let ok_resp = http.request("PUT", url, hdrs, key_body("  {SECRET}  ")).expect("PUT key")
+    assert_eq(ok_resp.status, 200)
+    assert(!ok_resp.body.contains(SECRET))
+    let ok_json = json.parse(ok_resp.body).expect("parse put")
+    assert_eq(json_util.get_str(ok_json, "id"), some("mock-openai"))
+    assert_eq(json_util.get_bool(ok_json, "configured"), some(true))
+    assert_eq(json_util.get_str(ok_json, "key_source"), some("config"))
+    assert_eq(json_util.get_int(ok_json, "models_updated"), some(2))
+    assert(json_util.get_str(ok_json, "refresh_error").is_none())
+
+    // The model refresh used the new key
+    assert_eq(seen_auth.len(), 1)
+    assert_eq(seen_auth[0], "Bearer {SECRET}")
+
+    // Persisted to config.toml exactly like `flora auth set`
+    let disk = config.load_config(ctx.home).expect("reload config")
+    let disk_entry = disk.providers.get("mock-openai").expect("entry persisted")
+    assert_eq(disk_entry.api_key, some(SECRET))
+    assert(disk_entry.enabled)
+    assert(disk_entry.base_url.contains("/v1"))
+
+    // GET shows configured + key_source config, and never the key
+    let (get_body, after) = provider_item(base, token, "mock-openai")
+    assert(!get_body.contains(SECRET))
+    assert_eq(json_util.get_bool(after, "configured"), some(true))
+    assert_eq(json_util.get_str(after, "key_source"), some("config"))
+    assert(json_util.get_str(after, "api_key").is_none())
+
+    // The running daemon sees the key without restart, through every path a turn uses
+    let live_entry = ctx.config.providers.get("mock-openai").expect("in-memory entry")
+    assert_eq(live_entry.api_key, some(SECRET))
+    let lc = ctx.loop_context()
+    let lc_entry = lc.config.providers.get("mock-openai").expect("loop_context entry")
+    assert_eq(lc_entry.api_key, some(SECRET))
+    let orch_entry = ctx.orchestrator.config.providers.get("mock-openai").expect("orch entry")
+    assert_eq(orch_entry.api_key, some(SECRET))
+    let (_, resolved) = native_loop.resolve_provider_spec(lc.config, "mock-openai")
+    assert_eq(resolved, some(SECRET))
+
+    // Audit has provider_id only; no key anywhere
+    let rows = ctx.db.list_audit_log(50).expect("audit rows")
+    let mut found = false
+    for row in rows {
+        assert(!row.detail_json.contains(SECRET))
+        assert(!row.actor.contains(SECRET))
+        if row.event_type == "provider_key_set" {
+            found = true
+            assert_eq(row.detail_json, r#"{"provider_id":"mock-openai"}"#)
+        }
+    }
+    assert(found)
+}
+
+test "M14 provider keys: PUT /v1/providers/:id/key validates, persists, propagates, audits, never leaks" {
+    let tmp = fs.make_temp_dir("flora_pk_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let seen_auth: List[str] = []
+    let mock_router = httpd.Router()
+    mock_router.get(
+        "/v1/models",
+        fn(req) {
+            seen_auth.push(req.header("authorization") or "")
+            let resp = httpd.text(
+                200,
+                r#"{"data":[{"id":"mock-turbo-v2","name":"Mock Turbo v2","context_length":128000},{"id":"mock-mini","name":"Mock Mini","context_length":32000}]}"#,
+            )
+            resp.header("content-type", "application/json")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock provider")
+    let cfg = config.FloraConfig.default()
+    cfg.providers["mock-openai"] = mock_entry("http://{mock_srv.addr()}/v1")
+
+    let token = "pk-bearer-token"
+    let ctx = new_ctx(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon server")
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(server_guard(daemon_srv, ctx.bus, 20.0))
+    group.go(
+        client_set_key("http://{daemon_srv.addr()}", token, ctx, daemon_srv, mock_srv, seen_auth),
+    )
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}
+
+fn client_refresh_failure(
+    base: str,
+    token: str,
+    ctx: context.DaemonContext,
+    daemon_srv: httpd.Server,
+    mock_srv: httpd.Server,
+) {
+    defer {
+        ctx.bus.close_all()
+        daemon_srv.stop(0.0)
+        mock_srv.stop(0.0)
+    }
+    let hdrs = auth_headers(token)
+
+    // Upstream rejects the key and echoes it back: save still succeeds, error is scrubbed.
+    let echo = http
+        .request("PUT", "{base}/v1/providers/mock-echo/key", hdrs, key_body(SECRET))
+        .expect("PUT echo")
+    assert_eq(echo.status, 200)
+    assert(!echo.body.contains(SECRET))
+    let echo_json = json.parse(echo.body).expect("parse echo")
+    assert_eq(json_util.get_bool(echo_json, "configured"), some(true))
+    assert_eq(json_util.get_str(echo_json, "key_source"), some("config"))
+    assert(json_util.get_str(echo_json, "refresh_error").is_some())
+    assert_eq(json_util.get_int(echo_json, "models_updated"), some(0))
+    let disk = config.load_config(ctx.home).expect("reload config")
+    assert_eq(disk.providers.get("mock-echo").expect("persisted").api_key, some(SECRET))
+
+    // Unreachable provider: still 200 with refresh_error.
+    let down = http
+        .request("PUT", "{base}/v1/providers/mock-down/key", hdrs, key_body(SECRET))
+        .expect("PUT down")
+    assert_eq(down.status, 200)
+    assert(!down.body.contains(SECRET))
+    let down_json = json.parse(down.body).expect("parse down")
+    assert_eq(json_util.get_bool(down_json, "configured"), some(true))
+    assert(json_util.get_str(down_json, "refresh_error").is_some())
+}
+
+test "M14 provider keys: model refresh failure still saves the key and scrubs the error" {
+    let tmp = fs.make_temp_dir("flora_pk2_").expect("make temp dir")
+    defer {
+        let _ = fs.remove_tree(tmp)
+    }
+    let mock_router = httpd.Router()
+    mock_router.get(
+        "/v1/models",
+        fn(_req) {
+            let resp = httpd.text(401, "invalid api key {SECRET}")
+            return ok(resp)
+        },
+    )
+    let mock_srv = httpd.listen("127.0.0.1:0").expect("listen mock provider")
+    let cfg = config.FloraConfig.default()
+    cfg.providers["mock-echo"] = config.ProviderEntry {
+        id: "mock-echo",
+        base_url: "http://{mock_srv.addr()}/v1",
+        wire: "openai",
+        api_key_env: "",
+        api_key: none,
+        enabled: true,
+    }
+    cfg.providers["mock-down"] = config.ProviderEntry {
+        id: "mock-down",
+        base_url: "http://127.0.0.1:1/v1",
+        wire: "openai",
+        api_key_env: "",
+        api_key: none,
+        enabled: true,
+    }
+    let token = "pk-bearer-token-2"
+    let ctx = new_ctx(tmp, token, cfg)
+    defer {
+        let _ = ctx.db.close()
+    }
+    let daemon_srv = server.start_server(ctx, "127.0.0.1", 0).expect("start daemon server")
+    let group = CoGroup()
+    group.go(mock_srv.serve(mock_router.handler()))
+    group.go(server_guard(daemon_srv, ctx.bus, 30.0))
+    group.go(client_refresh_failure("http://{daemon_srv.addr()}", token, ctx, daemon_srv, mock_srv))
+    daemon_srv.serve(server.build_handler(ctx)).expect("serve daemon")
+    group.cancel()
+}

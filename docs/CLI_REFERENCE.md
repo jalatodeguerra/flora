@@ -65,7 +65,7 @@ Configure and inspect LLM provider credentials (`command-code`, `opencode-go`, `
 
 | Command | Flags & Options | Description |
 |---|---|---|
-| `flora auth set <provider> <api_key>` | `[--home <dir>]` | Save `<api_key>` for `<provider>` in `<home>/config.toml`. |
+| `flora auth set <provider> <api_key>` | `[--home <dir>]` | Save `<api_key>` for `<provider>` in `<home>/config.toml`. The web UI does the same via `PUT /v1/providers/:id/key`. |
 | `flora auth list` | `[--home <dir>]` | List providers, wire protocol, credential source (`config.toml`, `env:...`, `~/.commandcode/auth.json`), and masked keys. |
 
 ### `models`
