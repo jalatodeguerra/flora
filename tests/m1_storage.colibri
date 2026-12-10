@@ -21,16 +21,15 @@ test "M1 migrations create full v1 schema and are idempotent" {
     assert_eq(migrations.current_version(raw_db).expect("initial version"), 0)
 
     let first = migrations.migrate(raw_db).expect("first migrate")
-    assert_eq(first, 1)
-    assert_eq(migrations.current_version(raw_db).expect("v1 version"), 1)
+    assert_eq(first, 2)
+    assert_eq(migrations.current_version(raw_db).expect("latest version"), 2)
 
     let second = migrations.migrate(raw_db).expect("second migrate")
     assert_eq(second, 0)
 
-    let table_rows = raw_db
-        .query(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') ORDER BY name ASC",
-        )
+    let table_rows = raw_db.query(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') ORDER BY name ASC",
+    )
         .expect("list schema objects")
     let names: List[str] = []
     for r in table_rows {
@@ -64,23 +63,21 @@ test "M1 migrations create full v1 schema and are idempotent" {
     }
 
     // Verify blackboard_docs.locked defaults to 0
-    raw_db
-        .execute(
-            "INSERT INTO room_groups (id, name, created_at) VALUES (?, ?, ?)",
-            [.Str("grp_1"), .Str("payments"), .Str("2026-01-01T00:00:00Z")],
-        )
+    raw_db.execute(
+        "INSERT INTO room_groups (id, name, created_at) VALUES (?, ?, ?)",
+        [.Str("grp_1"), .Str("payments"), .Str("2026-01-01T00:00:00Z")],
+    )
         .expect("insert group")
-    raw_db
-        .execute(
-            "INSERT INTO blackboard_docs (id, group_id, name, path, updated_at) VALUES (?, ?, ?, ?, ?)",
-            [
-                .Str("doc_1"),
-                .Str("grp_1"),
-                .Str("API_CONTRACT.md"),
-                .Str("blackboard/API_CONTRACT.md"),
-                .Str("2026-01-01T00:00:00Z"),
-            ],
-        )
+    raw_db.execute(
+        "INSERT INTO blackboard_docs (id, group_id, name, path, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            .Str("doc_1"),
+            .Str("grp_1"),
+            .Str("API_CONTRACT.md"),
+            .Str("blackboard/API_CONTRACT.md"),
+            .Str("2026-01-01T00:00:00Z"),
+        ],
+    )
         .expect("insert blackboard doc")
     let doc_row = raw_db
         .query_one("SELECT locked, version FROM blackboard_docs WHERE id = ?", [.Str("doc_1")])
@@ -96,54 +93,50 @@ test "M1 FloraDb bot CRUD and bulk model updates by role, names, and all" {
         let _ = fdb.close()
     }
 
-    let chief = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "chief",
-                display_name: "Chief",
-                role: "coordinator",
-                is_coordinator: true,
-                profile_dir: "/tmp/bots/chief",
-                provider_id: "command-code",
-                model: "command-code/kimi-k3",
-            },
-        )
+    let chief = fdb.create_bot(
+        db.BotRecord {
+            name: "chief",
+            display_name: "Chief",
+            role: "coordinator",
+            is_coordinator: true,
+            profile_dir: "/tmp/bots/chief",
+            provider_id: "command-code",
+            model: "command-code/kimi-k3",
+        },
+    )
         .expect("create chief")
-    let api_dev = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "api-dev",
-                display_name: "API Dev",
-                role: "implementer",
-                profile_dir: "/tmp/bots/api-dev",
-                provider_id: "opencode-go",
-                model: "opencode-go/deepseek-v4.1-flash",
-            },
-        )
+    let api_dev = fdb.create_bot(
+        db.BotRecord {
+            name: "api-dev",
+            display_name: "API Dev",
+            role: "implementer",
+            profile_dir: "/tmp/bots/api-dev",
+            provider_id: "opencode-go",
+            model: "opencode-go/deepseek-v4.1-flash",
+        },
+    )
         .expect("create api-dev")
-    let ui_dev = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "ui-dev",
-                display_name: "UI Dev",
-                role: "implementer",
-                profile_dir: "/tmp/bots/ui-dev",
-                provider_id: "opencode-go",
-                model: "opencode-go/deepseek-v4.1-flash",
-            },
-        )
+    let ui_dev = fdb.create_bot(
+        db.BotRecord {
+            name: "ui-dev",
+            display_name: "UI Dev",
+            role: "implementer",
+            profile_dir: "/tmp/bots/ui-dev",
+            provider_id: "opencode-go",
+            model: "opencode-go/deepseek-v4.1-flash",
+        },
+    )
         .expect("create ui-dev")
-    let qa = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "qa-bot",
-                display_name: "QA",
-                role: "reviewer",
-                profile_dir: "/tmp/bots/qa-bot",
-                provider_id: "openrouter",
-                model: "openrouter/anthropic/claude-sonnet-4.5",
-            },
-        )
+    let qa = fdb.create_bot(
+        db.BotRecord {
+            name: "qa-bot",
+            display_name: "QA",
+            role: "reviewer",
+            profile_dir: "/tmp/bots/qa-bot",
+            provider_id: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.5",
+        },
+    )
         .expect("create qa-bot")
 
     assert(fdb.get_bot_by_id(chief.id).expect("get by id").is_some())
@@ -159,8 +152,7 @@ test "M1 FloraDb bot CRUD and bulk model updates by role, names, and all" {
 
     // Single bot model update
     assert(
-        fdb
-            .update_bot_model(qa.id, "command-code/kimi-k3", some("command-code"))
+        fdb.update_bot_model(qa.id, "command-code/kimi-k3", some("command-code"))
             .expect("update qa"),
     )
     let qa_after = fdb.get_bot_by_id(qa.id).expect("get qa").expect("qa exists")
@@ -168,12 +160,11 @@ test "M1 FloraDb bot CRUD and bulk model updates by role, names, and all" {
     assert_eq(qa_after.provider_id, "command-code")
 
     // Bulk update by role
-    let role_count = fdb
-        .bulk_update_models(
-            model: "deepseek/deepseek-chat",
-            role: some("implementer"),
-            provider_id: some("deepseek"),
-        )
+    let role_count = fdb.bulk_update_models(
+        model: "deepseek/deepseek-chat",
+        role: some("implementer"),
+        provider_id: some("deepseek"),
+    )
         .expect("bulk by role")
     assert_eq(role_count, 2)
     assert_eq(
@@ -190,12 +181,11 @@ test "M1 FloraDb bot CRUD and bulk model updates by role, names, and all" {
     )
 
     // Bulk update by bot_names
-    let names_count = fdb
-        .bulk_update_models(
-            model: "openrouter/openai/gpt-5",
-            bot_names: some(["chief", "ui-dev"]),
-            provider_id: some("openrouter"),
-        )
+    let names_count = fdb.bulk_update_models(
+        model: "openrouter/openai/gpt-5",
+        bot_names: some(["chief", "ui-dev"]),
+        provider_id: some("openrouter"),
+    )
         .expect("bulk by names")
     assert_eq(names_count, 2)
     assert_eq(
@@ -208,8 +198,7 @@ test "M1 FloraDb bot CRUD and bulk model updates by role, names, and all" {
     )
 
     // Bulk update all
-    let all_count = fdb
-        .bulk_update_models(model: "deepseek/deepseek-reasoner", all: true)
+    let all_count = fdb.bulk_update_models(model: "deepseek/deepseek-reasoner", all: true)
         .expect("bulk all")
     assert_eq(all_count, 4)
     for b in fdb.list_bots().expect("list after all") {
@@ -228,43 +217,42 @@ test "M1 threads, messages, and FTS5 BM25 recall with sync triggers" {
         let _ = fdb.close()
     }
 
-    let bot_a = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "chief",
-                display_name: "Chief",
-                role: "coordinator",
-                is_coordinator: true,
-                profile_dir: "/tmp/chief",
-                provider_id: "deepseek",
-                model: "deepseek/deepseek-chat",
-            },
-        )
+    let bot_a = fdb.create_bot(
+        db.BotRecord {
+            name: "chief",
+            display_name: "Chief",
+            role: "coordinator",
+            is_coordinator: true,
+            profile_dir: "/tmp/chief",
+            provider_id: "deepseek",
+            model: "deepseek/deepseek-chat",
+        },
+    )
         .expect("create bot_a")
-    let bot_b = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "other",
-                display_name: "Other",
-                role: "researcher",
-                profile_dir: "/tmp/other",
-                provider_id: "deepseek",
-                model: "deepseek/deepseek-chat",
-            },
-        )
+    let bot_b = fdb.create_bot(
+        db.BotRecord {
+            name: "other",
+            display_name: "Other",
+            role: "researcher",
+            profile_dir: "/tmp/other",
+            provider_id: "deepseek",
+            model: "deepseek/deepseek-chat",
+        },
+    )
         .expect("create bot_b")
 
-    let t1 = fdb
-        .create_thread(db.ThreadRecord { bot_id: some(bot_a.id), title: "Caching architecture" })
+    let t1 = fdb.create_thread(
+        db.ThreadRecord { bot_id: some(bot_a.id), title: "Caching architecture" },
+    )
         .expect("create t1")
-    let t2 = fdb
-        .create_thread(db.ThreadRecord { bot_id: some(bot_b.id), title: "Other bot thread" })
+    let t2 = fdb.create_thread(
+        db.ThreadRecord { bot_id: some(bot_b.id), title: "Other bot thread" },
+    )
         .expect("create t2")
 
     assert(fdb.update_thread_model(t1.id, some("command-code/kimi-k3")).expect("set thread model"))
     assert(
-        fdb
-            .update_thread_status(t1.id, "handoff_required", some("Complete 2FA login"))
+        fdb.update_thread_status(t1.id, "handoff_required", some("Complete 2FA login"))
             .expect("set thread status"),
     )
     assert(fdb.update_thread_prefix_hash(t1.id, "sha256_deadbeef").expect("set prefix hash"))
@@ -276,38 +264,35 @@ test "M1 threads, messages, and FTS5 BM25 recall with sync triggers" {
     assert_eq(t1_loaded.last_prefix_hash, some("sha256_deadbeef"))
     assert_eq(fdb.list_bot_threads(bot_a.id).expect("list bot_a threads").len(), 1)
 
-    let m1 = fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t1.id),
-                sender_type: "user",
-                role: "user",
-                content: "Let us carefully document our general notes about prompt design and caching strategy across all providers and rooms in this repository.",
-            },
-        )
+    let m1 = fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t1.id),
+            sender_type: "user",
+            role: "user",
+            content: "Let us carefully document our general notes about prompt design and caching strategy across all providers and rooms in this repository.",
+        },
+    )
         .expect("append m1")
-    let m2 = fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t1.id),
-                sender_type: "bot",
-                sender_bot_id: some(bot_a.id),
-                role: "assistant",
-                content: "Prompt caching: prompt caching uses 4-layer prompt caching breakpoints.",
-                reasoning_content: some("Consider KV prefix hash guard stability"),
-            },
-        )
+    let m2 = fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t1.id),
+            sender_type: "bot",
+            sender_bot_id: some(bot_a.id),
+            role: "assistant",
+            content: "Prompt caching: prompt caching uses 4-layer prompt caching breakpoints.",
+            reasoning_content: some("Consider KV prefix hash guard stability"),
+        },
+    )
         .expect("append m2")
-    let _m3 = fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t2.id),
-                sender_type: "bot",
-                sender_bot_id: some(bot_b.id),
-                role: "assistant",
-                content: "Prompt caching in another isolated bot thread should not leak.",
-            },
-        )
+    let _m3 = fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t2.id),
+            sender_type: "bot",
+            sender_bot_id: some(bot_b.id),
+            role: "assistant",
+            content: "Prompt caching in another isolated bot thread should not leak.",
+        },
+    )
         .expect("append m3")
 
     let msgs = fdb.list_messages(t1.id).expect("list t1 messages")
@@ -338,8 +323,7 @@ test "M1 threads, messages, and FTS5 BM25 recall with sync triggers" {
     assert_eq(after_update.len(), 0)
 
     fdb.raw().execute("DELETE FROM messages WHERE id = ?", [.Str(m2.id)]).expect("delete m2")
-    let after_delete = fdb
-        .recall_messages(bot_a.id, "prompt caching", 10)
+    let after_delete = fdb.recall_messages(bot_a.id, "prompt caching", 10)
         .expect("recall after delete")
     assert_eq(after_delete.len(), 0)
 }
@@ -350,29 +334,27 @@ test "M1 UsageStats aggregates tokens, estimated USD, and cache_hit_pct" {
         let _ = fdb.close()
     }
 
-    let b1 = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "b1",
-                display_name: "B1",
-                role: "implementer",
-                profile_dir: "/tmp/b1",
-                provider_id: "deepseek",
-                model: "deepseek/deepseek-chat",
-            },
-        )
+    let b1 = fdb.create_bot(
+        db.BotRecord {
+            name: "b1",
+            display_name: "B1",
+            role: "implementer",
+            profile_dir: "/tmp/b1",
+            provider_id: "deepseek",
+            model: "deepseek/deepseek-chat",
+        },
+    )
         .expect("b1")
-    let b2 = fdb
-        .create_bot(
-            db.BotRecord {
-                name: "b2",
-                display_name: "B2",
-                role: "reviewer",
-                profile_dir: "/tmp/b2",
-                provider_id: "openrouter",
-                model: "openrouter/anthropic/claude-sonnet-4.5",
-            },
-        )
+    let b2 = fdb.create_bot(
+        db.BotRecord {
+            name: "b2",
+            display_name: "B2",
+            role: "reviewer",
+            profile_dir: "/tmp/b2",
+            provider_id: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.5",
+        },
+    )
         .expect("b2")
 
     let t1 = fdb.create_thread(db.ThreadRecord { bot_id: some(b1.id) }).expect("t1")
@@ -400,41 +382,38 @@ test "M1 UsageStats aggregates tokens, estimated USD, and cache_hit_pct" {
         estimated_usd: 0.005,
     }
 
-    fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t1.id),
-                sender_type: "bot",
-                sender_bot_id: some(b1.id),
-                role: "assistant",
-                content: "resp 1",
-                usage_json: some(json.encode(u1).expect("encode u1")),
-            },
-        )
+    fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t1.id),
+            sender_type: "bot",
+            sender_bot_id: some(b1.id),
+            role: "assistant",
+            content: "resp 1",
+            usage_json: some(json.encode(u1).expect("encode u1")),
+        },
+    )
         .expect("m1")
-    fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t1.id),
-                sender_type: "bot",
-                sender_bot_id: some(b1.id),
-                role: "assistant",
-                content: "resp 2",
-                usage_json: some(json.encode(u2).expect("encode u2")),
-            },
-        )
+    fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t1.id),
+            sender_type: "bot",
+            sender_bot_id: some(b1.id),
+            role: "assistant",
+            content: "resp 2",
+            usage_json: some(json.encode(u2).expect("encode u2")),
+        },
+    )
         .expect("m2")
-    fdb
-        .append_message(
-            db.MessageRecord {
-                thread_id: some(t2.id),
-                sender_type: "bot",
-                sender_bot_id: some(b2.id),
-                role: "assistant",
-                content: "resp 3",
-                usage_json: some(json.encode(u3).expect("encode u3")),
-            },
-        )
+    fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t2.id),
+            sender_type: "bot",
+            sender_bot_id: some(b2.id),
+            role: "assistant",
+            content: "resp 3",
+            usage_json: some(json.encode(u3).expect("encode u3")),
+        },
+    )
         .expect("m3")
 
     let b1_stats = fdb.get_usage_stats(some(b1.id)).expect("b1 stats")
@@ -463,57 +442,54 @@ test "M1 model_cache upsert and search filters" {
         let _ = fdb.close()
     }
 
-    let inserted = fdb
-        .upsert_cached_models(
-            "command-code",
-            [
-                db.ModelCacheRecord {
-                    provider_id: "command-code",
-                    model_id: "kimi-k3",
-                    display_name: "Kimi K3",
-                    context_length: 128000,
-                    supported_endpoints_json: r#"["/chat/completions"]"#,
-                },
-                db.ModelCacheRecord {
-                    provider_id: "command-code",
-                    model_id: "claude-sonnet-4.5",
-                    display_name: "Claude Sonnet 4.5",
-                    context_length: 200000,
-                    supported_endpoints_json: r#"["/messages"]"#,
-                },
-            ],
-        )
+    let inserted = fdb.upsert_cached_models(
+        "command-code",
+        [
+            db.ModelCacheRecord {
+                provider_id: "command-code",
+                model_id: "kimi-k3",
+                display_name: "Kimi K3",
+                context_length: 128000,
+                supported_endpoints_json: r#"["/chat/completions"]"#,
+            },
+            db.ModelCacheRecord {
+                provider_id: "command-code",
+                model_id: "claude-sonnet-4.5",
+                display_name: "Claude Sonnet 4.5",
+                context_length: 200000,
+                supported_endpoints_json: r#"["/messages"]"#,
+            },
+        ],
+    )
         .expect("upsert command-code")
     assert_eq(inserted, 2)
 
-    fdb
-        .upsert_cached_models(
-            "deepseek",
-            [
-                db.ModelCacheRecord {
-                    provider_id: "deepseek",
-                    model_id: "deepseek-reasoner",
-                    display_name: "DeepSeek Reasoner",
-                    context_length: 64000,
-                },
-            ],
-        )
+    fdb.upsert_cached_models(
+        "deepseek",
+        [
+            db.ModelCacheRecord {
+                provider_id: "deepseek",
+                model_id: "deepseek-reasoner",
+                display_name: "DeepSeek Reasoner",
+                context_length: 64000,
+            },
+        ],
+    )
         .expect("upsert deepseek")
 
     // Upsert update on conflict
-    fdb
-        .upsert_cached_models(
-            "command-code",
-            [
-                db.ModelCacheRecord {
-                    provider_id: "command-code",
-                    model_id: "kimi-k3",
-                    display_name: "Kimi K3 Turbo",
-                    context_length: 256000,
-                    supported_endpoints_json: r#"["/chat/completions"]"#,
-                },
-            ],
-        )
+    fdb.upsert_cached_models(
+        "command-code",
+        [
+            db.ModelCacheRecord {
+                provider_id: "command-code",
+                model_id: "kimi-k3",
+                display_name: "Kimi K3 Turbo",
+                context_length: 256000,
+                supported_endpoints_json: r#"["/chat/completions"]"#,
+            },
+        ],
+    )
         .expect("update kimi-k3")
 
     let all = fdb.search_cached_models().expect("search all")
@@ -524,8 +500,10 @@ test "M1 model_cache upsert and search filters" {
     assert_eq(kimi[0].display_name, "Kimi K3 Turbo")
     assert_eq(kimi[0].context_length, 256000)
 
-    let ds_only = fdb
-        .search_cached_models(provider_filter: some("deepseek"), query: some("reasoner"))
+    let ds_only = fdb.search_cached_models(
+        provider_filter: some("deepseek"),
+        query: some("reasoner"),
+    )
         .expect("search deepseek reasoner")
     assert_eq(ds_only.len(), 1)
     assert_eq(ds_only[0].model_id, "deepseek-reasoner")
@@ -618,15 +596,13 @@ test "M1 memory profiles manage USER.md, rules.toml, SOUL.md, MEMORY.md, and ski
         "# User\n- Prefers Colibri.\n",
     )
 
-    let chief_dir = memory
-        .ensure_bot_profile(tmp, "chief", "coordinator", true)
+    let chief_dir = memory.ensure_bot_profile(tmp, "chief", "coordinator", true)
         .expect("chief profile")
     assert(fs.is_dir(path.join(chief_dir, "skills")))
     assert(fs.is_dir(path.join(chief_dir, "workspace")))
     assert(memory.read_bot_soul(chief_dir).expect("chief soul").contains("Chief of Staff"))
 
-    let dev_dir = memory
-        .ensure_bot_profile(tmp, "api-dev", "implementer", false)
+    let dev_dir = memory.ensure_bot_profile(tmp, "api-dev", "implementer", false)
         .expect("dev profile")
     memory.write_bot_soul(dev_dir, "# API Dev\nFocus on REST APIs.\n").expect("write soul")
     memory.write_bot_memory(dev_dir, "- Use cursor pagination.\n").expect("write memory")
@@ -639,10 +615,9 @@ test "M1 memory profiles manage USER.md, rules.toml, SOUL.md, MEMORY.md, and ski
     fs.create_dir(skill1_dir).expect("mkdir skill1")
     fs.create_dir(skill2_dir).expect("mkdir skill2")
 
-    fs
-        .write(
-            path.join(skill1_dir, "SKILL.md"),
-            """---
+    fs.write(
+        path.join(skill1_dir, "SKILL.md"),
+        """---
 name: "sqlite-fts"
 description: "Query SQLite FTS5 tables with BM25 ranking"
 ---
@@ -650,17 +625,16 @@ description: "Query SQLite FTS5 tables with BM25 ranking"
 # Details
 Use `bm25(messages_fts)` ordering.
 """,
-        )
+    )
         .expect("write skill1")
 
-    fs
-        .write(
-            path.join(skill2_dir, "SKILL.md"),
-            """# Cursor Pagination
+    fs.write(
+        path.join(skill2_dir, "SKILL.md"),
+        """# Cursor Pagination
 
 Implement keyset pagination using opaque cursors.
 """,
-        )
+    )
         .expect("write skill2")
 
     let summaries = memory.list_bot_skill_summaries(dev_dir).expect("list skills")
@@ -679,18 +653,17 @@ test "M1 file-backed FloraDb open persists across reopen" {
 
     let db_path = path.join(tmp, "nested/flora.db")
     let db1 = db.FloraDb.open(db_path).expect("open file db 1")
-    let created = db1
-        .create_bot(
-            db.BotRecord {
-                name: "chief",
-                display_name: "Chief",
-                role: "coordinator",
-                is_coordinator: true,
-                profile_dir: path.join(tmp, "bots/chief"),
-                provider_id: "command-code",
-                model: "command-code/kimi-k3",
-            },
-        )
+    let created = db1.create_bot(
+        db.BotRecord {
+            name: "chief",
+            display_name: "Chief",
+            role: "coordinator",
+            is_coordinator: true,
+            profile_dir: path.join(tmp, "bots/chief"),
+            provider_id: "command-code",
+            model: "command-code/kimi-k3",
+        },
+    )
         .expect("create bot in file db")
     db1.close().expect("close db1")
 
@@ -701,4 +674,117 @@ test "M1 file-backed FloraDb open persists across reopen" {
     let loaded = db2.get_bot_by_id(created.id).expect("load bot").expect("bot persisted")
     assert_eq(loaded.name, "chief")
     assert_eq(loaded.model, "command-code/kimi-k3")
+}
+
+fn insert_bot_row(db: sqlite.Database, name: str, engine: str?) {
+    let cols = if engine.is_some() { ", engine" } else { "" }
+    let marks = if engine.is_some() { ", ?" } else { "" }
+    let params: List[sqlite.Value] = [.Str("id-{name}"), .Str(name)]
+    if let some(e) = engine {
+        params.push(.Str(e))
+    }
+    db.execute(
+        "INSERT INTO bots (id, name, display_name, role, profile_dir, provider_id, model, created_at, updated_at{cols}) VALUES (?, ?, 'D', 'r', '/p', 'deepseek', 'm', 't', 't'{marks})",
+        params,
+    )
+        .expect("insert bot row")
+}
+
+fn engine_of(db: sqlite.Database, name: str) -> str {
+    let row = db.query_one("SELECT engine FROM bots WHERE name = ?", [.Str(name)]).expect("query")
+    return row.expect("bot row").get_str("engine").expect("engine")
+}
+
+test "M1 migration v2 moves native (and empty-engine) bots to mora, leaves acp, keeps explicit native later" {
+    let raw_db = sqlite.open_memory().expect("open memory sqlite")
+    defer {
+        let _ = raw_db.close()
+    }
+    assert_eq(migrations.migrate_up_to(raw_db, 1).expect("v1 only"), 1)
+    assert_eq(migrations.current_version(raw_db).expect("version"), 1)
+    // a Flora database from before: the v1 column default made `native` the engine
+    insert_bot_row(raw_db, "old_default", none)
+    insert_bot_row(raw_db, "old_native", some("native"))
+    insert_bot_row(raw_db, "old_empty", some(""))
+    insert_bot_row(raw_db, "old_acp", some("acp"))
+    insert_bot_row(raw_db, "old_mora", some("mora"))
+    raw_db.execute(
+        "INSERT INTO messages (id, role, content, created_at) VALUES ('m-old', 'tool', 'x', 't')",
+    )
+        .expect("old message")
+
+    assert_eq(migrations.migrate(raw_db).expect("v2"), 1)
+    assert_eq(migrations.current_version(raw_db).expect("version"), 2)
+    assert_eq(engine_of(raw_db, "old_default"), "mora")
+    assert_eq(engine_of(raw_db, "old_native"), "mora")
+    assert_eq(engine_of(raw_db, "old_empty"), "mora")
+    assert_eq(engine_of(raw_db, "old_acp"), "acp")
+    assert_eq(engine_of(raw_db, "old_mora"), "mora")
+    let old_msg = raw_db
+        .query_one("SELECT is_error FROM messages WHERE id = 'm-old'")
+        .expect("query")
+        .expect("row")
+    assert_eq(old_msg.get_int("is_error").expect("is_error"), 0)
+
+    // an explicit `native` afterwards (the fallback engine) is not touched by a re-run
+    insert_bot_row(raw_db, "new_native", some("native"))
+    assert_eq(migrations.migrate(raw_db).expect("again"), 0)
+    assert_eq(engine_of(raw_db, "new_native"), "native")
+}
+
+test "M1 messages remember the tool error flag; FloraDb creates bots with their own engine" {
+    let fdb = db.FloraDb.open_memory().expect("open db")
+    defer {
+        let _ = fdb.close()
+    }
+    let bot = fdb.create_bot(
+        db.BotRecord {
+            name: "e",
+            display_name: "E",
+            role: "r",
+            profile_dir: "/p",
+            provider_id: "deepseek",
+            model: "m",
+        },
+    )
+        .expect("bot")
+    assert_eq(bot.engine, "mora")
+    let nat = fdb.create_bot(
+        db.BotRecord {
+            name: "n",
+            display_name: "N",
+            role: "r",
+            profile_dir: "/p",
+            provider_id: "deepseek",
+            model: "m",
+            engine: "native",
+        },
+    )
+        .expect("bot")
+    assert_eq(nat.engine, "native")
+    let t = fdb.create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "t" }).expect("thread")
+    let _ = fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t.id),
+            role: "tool",
+            content: "boom",
+            tool_call_id: some("c1"),
+            is_error: true,
+        },
+    )
+        .expect("append")
+    let _ = fdb.append_message(
+        db.MessageRecord {
+            thread_id: some(t.id),
+            role: "tool",
+            content: "fine",
+            tool_call_id: some("c2"),
+        },
+    )
+        .expect("append")
+    let ms = fdb.list_messages(t.id, 10).expect("list")
+    assert(ms[0].is_error)
+    assert(!ms[1].is_error)
+    let hits = fdb.recall_messages(bot.id, "boom", 5).expect("recall")
+    assert(hits.len() <= 1)
 }

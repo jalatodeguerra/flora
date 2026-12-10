@@ -14,7 +14,7 @@ import core.scheduler
 import core.types
 import daemon.context
 import harness.harness
-import harness.native_loop
+import harness.dispatch
 import storage.db
 
 /// Serializes a `RoutineRecord` to JSON while NEVER exposing `hook_secret_hash` or raw secrets.
@@ -222,7 +222,7 @@ fn run_routine_turn(
         let _ = ctx.active_cancels.remove(thread_id)
     }
 
-    let outcome = match native_loop.run_native_turn(
+    let outcome = match dispatch.run_bot_turn(
         ctx.loop_context(),
         bot,
         thread_id,

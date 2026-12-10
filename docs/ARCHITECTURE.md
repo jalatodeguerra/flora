@@ -222,7 +222,8 @@ flora/
 │   └── registry.colibri         # Provider resolution, role tiers, fallback failover, live /models sync
 ├── harness/
 │   ├── harness.colibri          # Unified Harness interface (run_turn, cancel, resume, status)
-│   ├── native_loop.colibri      # Built-in tool-calling agent loop + batched compaction + learning nudge
+│   ├── mora_loop.colibri        # Default engine: the `mora` coding agent embedded in-process (library)
+│   ├── native_loop.colibri      # Fallback tool-calling agent loop + batched compaction + learning nudge
 │   └── acp_client.colibri       # ACP v1/v2 JSON-RPC 2.0 client over stdio pipes
 ├── tools/
 │   ├── tool.colibri             # Tool interface, JSON Schema defs, risk level & untrusted-output tags
@@ -325,6 +326,15 @@ In multi-bot rooms and long coding loops, **prompt caching saves 70–95% of inp
 
 ### 6.4 ACP (Agent Client Protocol) Harness Bridge
 
+### Embedded mora engine (default)
+
+`harness/mora_loop.colibri` (`run_mora_turn`) runs a bot turn with the [mora](https://github.com/jalatodeguerra/mora) coding agent used as a Colibri library (`[dependencies] mora = { git = ..., rev = ... }`), in-process, with the same observable behaviour as `native_loop` (DB rows, thread status, EventBus events, `done` / `handoff_required`, taint, cancel, approvals, Auto-Review, redaction, usage). `run_bot_turn` picks it for every engine that is not `acp` or `native` (`mora`, empty, unknown); `engine = "native"` keeps Flora's own loop as a fallback for one release.
+
+- **Providers:** Flora's provider config stays the source of truth. `resolve_provider_spec` results become mora `ProviderSpec`s (same endpoints, headers, wire choice, caching) and the API key is handed to mora's `Registry.set_keys` in memory. The fallback models become mora's model chain (any error moves on to the next model: `AgentConfig.fallback_on_error`). `routing_id` is the thread id, so the OpenCode Go `x-opencode-session` header keeps its per-thread semantics.
+- **Tools:** the toolset decides which of mora's coding tools exist (`read`, `write`, `edit`, `bash` + `bash_output` / `bash_kill`, `grep`, `find`, `ls`; `readonly` has no `bash` / `write` / `edit`); Flora-only tools (memory, skills, drafts, handoff, room, blackboard, task and coordinator tools) and MCP tools are wrapped as mora tools over Flora's existing executors, keeping `marks_tainted` and `handoff_requested`. mora's `todo` (a per-turn plan) is offered; its web tools are not.
+- **Approvals:** a mora `Hooks.before_tool` runs `ApprovalGatekeeper.evaluate_static` (hard `[never]` rules, grants, taint, policy), Auto-Review and `request_and_wait` under Flora's names (`bash` -> `run_shell`, `write` -> `write_file`, `edit` -> `edit_file`, `read` -> `read_file`, `ls` -> `list_dir`, `find` -> `glob`), so existing grants and rules apply. The file tools stay confined to the workspace (`fs_tools.resolve_workspace_path`). mora vets a whole tool batch before running it, so a call that follows an MCP call in the same message is treated as tainted.
+- **History:** Flora's DB is the single source of truth. The model context is rebuilt from the thread's rows every turn (tool calls and results included, `compact_history` for long threads) into an in-memory mora store; the rows are deterministic, so the prompt prefix is byte-stable between turns, and rows written by rooms, handoff resume or other bots are seen without a second store to keep in sync. mora's own compaction is off.
+
 A bot with `engine = "acp"` runs any ACP v1/v2 harness as a managed subprocess via `flora_native.PipeChild`:
 
 ```toml
@@ -363,7 +373,7 @@ MORA_HOME = "/srv/flora/mora"
 
 Stored at `~/.flora/flora.db` (local) or `/var/lib/flora/flora.db` (remote):
 
-- **`bots`**: `id`, `name` (unique slug), `display_name`, `role`, `is_coordinator` (bool), `profile_dir`, `engine` (`native` | `acp`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
+- **`bots`**: `id`, `name` (unique slug), `display_name`, `role`, `is_coordinator` (bool), `profile_dir`, `engine` (`mora` (default) | `native` | `acp`; empty or unknown means `mora`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
 - **`room_groups`**: `id`, `name` (unique slug), `description`, `repo_path`, `blueprint`, `budget_usd_limit`, `budget_token_limit`, `created_at`
 - **`rooms`**: `id`, `group_id` (nullable for global rooms), `name`, `purpose`, `lead_bot_id`, `paused` (bool), `max_hops`, `budget_usd_limit`, `created_at`
 - **`room_members`**: `room_id`, `bot_id`, `role`, `joined_at`

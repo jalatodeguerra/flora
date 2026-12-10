@@ -177,7 +177,7 @@ fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
             }
             et
         }
-        none => "native"
+        none => "mora"
     }
 
     let approval_policy = match json_util.get_str(body, "approval_policy") {

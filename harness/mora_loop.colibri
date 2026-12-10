@@ -1,0 +1,1102 @@
+/// Mora agent turn: runs a bot turn with the `mora` coding agent embedded in-process as a library.
+///
+/// `run_mora_turn` has the signature and the observable behaviour of `native_loop.run_native_turn`
+/// (DB messages, thread status, EventBus events, done / handoff, taint, cancel, approvals,
+/// Auto-Review, redaction, usage), but the model loop, the streaming, the retries, the model
+/// fallback and the coding tools are mora's.
+///
+/// What is Flora's and what is mora's:
+/// - Provider config, API keys, model resolution and the frozen system prompt stay Flora's (keys
+///   are handed to mora's `Registry` in memory, never through the environment or a file).
+/// - Coding tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) are mora's, with the
+///   working directory set to the bot workspace. Flora's toolset decides which of them exist.
+/// - Flora-only tools (memory, drafts, handoff, room / blackboard / coordinator tools and MCP
+///   tools) are wrapped as mora `Tool`s over Flora's existing executors.
+/// - Approvals, grants, hard `[never]` rules, Auto-Review and workspace confinement run in a mora
+///   `Hooks.before_tool`, under Flora's tool names (`run_shell`, `write_file`, ...), so existing
+///   grants and rules apply to mora's tools.
+///
+/// History: Flora's DB stays the single source of truth. Each turn the model context is rebuilt
+/// from the thread's DB rows (tool calls and tool results included) into a fresh in-memory mora
+/// store; the rows are deterministic, so the prefix the provider sees stays byte-stable between
+/// turns (prompt cache), and everything else that writes to a thread (rooms, handoff resume,
+/// drafts, other bots) is seen without a second store that could diverge. mora's automatic
+/// compaction is off (Flora's `compact_history` keeps the tail), like the native loop.
+import fs
+import json
+import path
+import core.approvals
+import core.config
+import core.json_util
+import core.redaction
+import core.types
+import harness.harness
+import harness.native_loop
+import providers.cache_policy
+import providers.provider
+import providers.registry
+import storage.db
+import tools.fs_tools
+import tools.mcp_client
+import tools.shell_tool
+import tools.tool
+import tools.toolsets
+import mora.agent.compaction as mcompaction
+import mora.agent.events as mevents
+import mora.agent.hooks as mhooks
+import mora.agent.loop as mloop
+import mora.agent.provider as mprovider
+import mora.agent.store as mstore
+import mora.agent.tool as mtool
+import mora.ai.providers as mproviders
+import mora.ai.types as mtypes
+import mora.cli.prompt as mprompt
+import mora.tools.all as mall
+import mora.tools.sandbox as msandbox
+import mora.tools.support as msupport
+import mora.util.envscrub as menvscrub
+import mora.util.redact as mredact
+
+/// Flora tool names that mora's coding tools replace.
+const FS_SHELL_NAMES = [
+    "read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "run_shell",
+]
+
+/// The name Flora's grants, rules, audit log and approval prompts know a mora tool by (see
+/// `acp_client.canonical_tool_name`). Any other name (Flora-only and MCP tools) is its own identity.
+pub fn flora_identity(mora_name: str) -> str {
+    return match mora_name {
+        "bash"  => "run_shell"
+        "write" => "write_file"
+        "edit"  => "edit_file"
+        "read"  => "read_file"
+        "ls"    => "list_dir"
+        "find"  => "glob"
+        other   => other
+    }
+}
+
+/// The mora coding tool that stands for the Flora tool `flora_name`, if there is one.
+fn mora_name_of(flora_name: str) -> str? {
+    return match flora_name {
+        "run_shell"  => some("bash")
+        "write_file" => some("write")
+        "edit_file"  => some("edit")
+        "read_file"  => some("read")
+        "list_dir"   => some("ls")
+        "glob"       => some("find")
+        "grep"       => some("grep")
+        _            => none
+    }
+}
+
+fn is_fs_shell_name(name: str) -> bool {
+    for n in FS_SHELL_NAMES {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------------------------
+
+/// Maps a Flora `ProviderSpec` to mora's (same endpoints, headers, wire choice and caching).
+/// `has_key`: Flora found an API key; a remote endpoint without one fails early with a clear error.
+pub fn to_mora_spec(spec: provider.ProviderSpec, has_key: bool) -> mproviders.ProviderSpec {
+    let gateway = spec.id == "opencode-go" || spec.id == "command-code"
+    let session_header = if spec.send_opencode_session || spec.id == "opencode-go" {
+        "x-opencode-session"
+    } else {
+        ""
+    }
+    let wire = match spec.wire {
+        OpenAiChat        => mproviders.Wire.OpenAi
+        AnthropicMessages => mproviders.Wire.Anthropic
+    }
+    return mproviders.ProviderSpec {
+        id: spec.id,
+        openai_base: spec.openai_base_url,
+        anthropic_base: spec.anthropic_base_url,
+        models_url: spec.models_url,
+        headers: spec.default_headers,
+        session_header: session_header,
+        anthropic_auth: if gateway { "bearer" } else { "x-api-key" },
+        default_wire: wire,
+        claude_on_anthropic: gateway,
+        explicit_cache: spec.explicit_cache_control,
+        requires_key: !has_key && native_loop.is_default_remote_url(spec),
+    }
+}
+
+/// The mora models for Flora's candidate model strings (primary first), with each provider
+/// registered in `reg` and its key given in memory. Secret values are collected in `secrets`.
+fn mora_models(
+    cfg: config.FloraConfig,
+    bot: db.BotRecord,
+    candidates: List[str],
+    reg: mproviders.Registry,
+    secrets: List[str],
+) -> List[mtypes.ModelRef] {
+    let models: List[mtypes.ModelRef] = []
+    for candidate in candidates {
+        let (parsed_pid, model_id) = registry.parse_model_ref(candidate)
+        let pid = if parsed_pid.is_empty() { bot.provider_id } else { parsed_pid }
+        let (spec, api_key) = native_loop.resolve_provider_spec(cfg, pid)
+        reg.add(to_mora_spec(spec, api_key.is_some()))
+        if let some(k) = api_key {
+            reg.set_keys(spec.id, [k])
+            secrets.push(k)
+        }
+        models.push(mtypes.ModelRef { provider: spec.id, model: model_id })
+    }
+    return models
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-turn state
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the tools, the hooks and the event handler of one turn share.
+class TurnState {
+    ctx: harness.LoopContext
+    bot: db.BotRecord
+    thread_id: str
+    room_id: str?
+    profile_dir: str
+    workspace_dir: str
+    rules: approvals.PolicyRules
+    bot_policy: types.ApprovalPolicy
+    /// Flora identity -> spec (risk level, policy argument names), for every tool the bot may call.
+    specs: Map[str, tool.ToolSpec]
+    /// MCP tools by name: their calls can taint the thread.
+    mcp_clients: Map[str, mcp_client.McpClient]
+    /// The tool calls of the model message being executed (set at `TurnEnd`).
+    batch: List[mtypes.ToolCall] = []
+    /// Ids of the tool calls that ended with a result row (the rest of a cancelled batch has none).
+    ended: Set[str] = Set[str]()
+    /// `request_handoff` and friends: call id -> note, set by the tool, read by `after_tool`.
+    handoffs: Map[str, str] = Map[str, str]()
+    handoff_note: str? = none
+    handoff_text: str = ""
+    last_reasoning: str = ""
+}
+
+impl TurnState {
+    fn tainted(self) -> bool {
+        return match self.ctx.db.get_thread(self.thread_id) {
+            ok(some(t)) => t.tainted
+            _           => false
+        }
+    }
+
+    fn current_room(self) -> str? {
+        return match self.ctx.db.get_thread(self.thread_id) {
+            ok(some(t)) => t.room_id
+            _           => self.room_id
+        }
+    }
+
+    fn tool_context(self) -> tool.ToolContext {
+        return tool.ToolContext {
+            home: self.ctx.home,
+            bot_id: self.bot.id,
+            bot_name: self.bot.name,
+            profile_dir: self.profile_dir,
+            workspace_dir: self.workspace_dir,
+            thread_id: self.thread_id,
+            room_id: self.current_room(),
+            db: self.ctx.db,
+            drafts: self.ctx.drafts,
+            rules: self.rules,
+        }
+    }
+
+    fn publish(self, event_type: str, payload: json_util.ObjBuilder) {
+        let _ = self.ctx.bus.publish(
+            event_type,
+            some(self.bot.id),
+            some(self.thread_id),
+            self.room_id,
+            payload.to_stable_json(),
+        )
+    }
+
+    fn append(self, rec: db.MessageRecord) {
+        let _ = self.ctx.db.append_message(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flora-only tools as mora tools
+// ---------------------------------------------------------------------------------------------
+
+/// A Flora tool (built-in memory / draft / handoff tools, the room and coordinator tools of
+/// `extra_tool_executor`, or an MCP tool) exposed to mora. It runs Flora's executor exactly as
+/// the native loop does and keeps the taint and handoff signals of `ToolOutput`.
+class FloraTool {
+    spec: tool.ToolSpec
+    st: TurnState
+}
+
+impl mtool.Tool for FloraTool {
+    fn name(self) -> str => self.spec.def.name
+
+    fn description(self) -> str => self.spec.def.description
+
+    fn schema(self) -> json.Value => self.spec.def.input_schema
+
+    /// Flora's tools touch the DB and room state: one at a time, in call order.
+    fn sequential(self) -> bool => true
+
+    fn run(self, args: json.Value, mctx: mtool.ToolContext) -> Result[mtool.ToolResult] {
+        let st = self.st
+        let name = self.spec.def.name
+        let tctx = st.tool_context()
+        let out = if let some(mc) = st.mcp_clients.get(name) {
+            match mc.call_tool(name, args) {
+                ok(o) => o
+                err(e) => tool.ToolOutput {
+                    content: "Tool execution error: {e.message()}",
+                    is_error: true,
+                    marks_tainted: true,
+                }
+            }
+        } else {
+            let mut extra_res: Result[tool.ToolOutput]? = none
+            if let some(extra_exec) = st.ctx.extra_tool_executor {
+                extra_res = extra_exec(name, args, tctx)
+            }
+            match extra_res {
+                some(res) => match res {
+                    ok(o)  => o
+                    err(e) => tool.err_out("Tool execution error: {e.message()}")
+                }
+                none => match toolsets.execute_builtin_tool(name, args, tctx) {
+                    ok(o)  => o
+                    err(e) => tool.err_out("Tool execution error: {e.message()}")
+                }
+            }
+        }
+        if out.marks_tainted {
+            native_loop.mark_thread_tainted(st.ctx.db, st.thread_id)?
+        }
+        if let some(note) = out.handoff_requested {
+            st.handoffs[mctx.call_id] = note
+        }
+        return ok(mtool.ToolResult { content: out.content, is_error: out.is_error })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Approvals and policy
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a glob pattern could reach outside the workspace.
+fn glob_escapes(pattern: str) -> bool {
+    let p = pattern.trim()
+    if p.starts_with("/") || p.starts_with("~") {
+        return true
+    }
+    for seg in p.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+/// Flora's hooks for mora: approvals, grants, `[never]` rules, Auto-Review, workspace
+/// confinement of the file tools, redaction of results and the handoff stop.
+class FloraHooks {
+    st: TurnState
+}
+
+impl FloraHooks {
+    /// A tool call earlier in the same model message may taint the thread (MCP content) before
+    /// this call runs, but mora vets the whole batch before running any call: treat the later
+    /// calls as tainted, as the native loop (which runs one call at a time) would find them.
+    fn taint_ahead(self, call: mtypes.ToolCall) -> bool {
+        for c in self.st.batch {
+            if c.id == call.id {
+                return false
+            }
+            if self.st.mcp_clients.contains_key(c.name) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether `flora_name` is one of the file tools whose `path` mora resolves itself.
+    fn is_fs_tool(flora_name: str) -> bool {
+        return flora_name == "read_file"
+            || flora_name == "write_file"
+            || flora_name == "edit_file"
+            || flora_name == "list_dir"
+            || flora_name == "glob"
+            || flora_name == "grep"
+    }
+
+    /// The path a file tool will really use: resolved exactly as mora's tools do (`~` and `~/x`
+    /// are the user's home, relative paths join the workspace, the result is normalized).
+    /// `none` for a call that has no path to resolve (mora reports the missing argument).
+    fn resolved_path(self, flora_name: str, args: json.Value) -> str? {
+        if !FloraHooks.is_fs_tool(flora_name) {
+            return none
+        }
+        let optional = flora_name == "list_dir" || flora_name == "glob" || flora_name == "grep"
+        let raw = match json_util.get_str(args, "path") {
+            some(p) => p
+            none    => if optional { "." } else { return none }
+        }
+        return some(msupport.resolve(self.st.workspace_dir, raw))
+    }
+
+    /// `none` when the resolved path `abs` (and the patterns) stay inside the workspace without
+    /// crossing a symlink, else the reason.
+    fn confinement_error(self, flora_name: str, args: json.Value, abs: str?) -> str? {
+        let st = self.st
+        if !FloraHooks.is_fs_tool(flora_name) {
+            return none
+        }
+        if let some(p) = abs {
+            match fs_tools.resolve_workspace_path(st.workspace_dir, p) {
+                ok(_)  => {}
+                err(e) => return some(e.message())
+            }
+        }
+        for key in ["pattern", "glob"] {
+            if let some(g) = json_util.get_str(args, key) {
+                if flora_name != "grep" || key == "glob" {
+                    if glob_escapes(g) {
+                        return some(
+                            "access denied: pattern '{g}' escapes workspace '{st.workspace_dir}'",
+                        )
+                    }
+                }
+            }
+        }
+        return none
+    }
+}
+
+/// `args` with `key` set to `val`, as a stable JSON text.
+fn with_arg(args: json.Value, key: str, val: json.Value) -> str {
+    let b = json_util.obj()
+    if let some(m) = args.as_map() {
+        for k in m.keys() {
+            if let some(v) = m.get(k) {
+                b.set_val(k, v)
+            }
+        }
+    }
+    b.set_val(key, val)
+    return b.to_stable_json()
+}
+
+/// The arguments of a `bash` call with its `timeout` capped to `MAX_BASH_TIMEOUT_SECS`, or `none`
+/// when the call is within the cap.
+pub fn capped_bash_args(args: json.Value) -> str? {
+    if let some(t) = msupport.arg_int(args, "timeout") {
+        if t > MAX_BASH_TIMEOUT_SECS {
+            return some(with_arg(args, "timeout", json.Value.int(MAX_BASH_TIMEOUT_SECS)))
+        }
+    }
+    return none
+}
+
+/// The longest foreground command Flora lets a bot run (seconds), as the native shell tool.
+const MAX_BASH_TIMEOUT_SECS = 300
+
+impl mhooks.Hooks for FloraHooks {
+    fn before_tool(self, call: mtypes.ToolCall) -> mhooks.ToolDecision {
+        let st = self.st
+        let flora_name = flora_identity(call.name)
+        let spec = match st.specs.get(flora_name) {
+            some(s) => s
+            // not a tool of this bot: mora answers "Unknown tool"
+            none => return mhooks.ToolDecision.Allow
+        }
+        let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+        let args_val = match json.parse(raw) {
+            ok(v) => v
+            err(e) => return mhooks.ToolDecision.Deny(
+                reason: "Invalid JSON arguments for tool '{call.name}': {e.message()}",
+            )
+        }
+        // Vet the path mora will use, not the model's spelling of it: the call runs with the
+        // absolute path that was checked (and that the policy sees), so `~` and friends cannot
+        // lead somewhere else than what was approved.
+        let abs_path = self.resolved_path(flora_name, args_val)
+        let mut run_args = call.arguments
+        let mut rewritten = false
+        if let some(ap) = abs_path {
+            run_args = with_arg(args_val, "path", json.Value.str(ap))
+            rewritten = true
+        }
+        if flora_name == "run_shell" {
+            if let some(capped) = capped_bash_args(args_val) {
+                run_args = capped
+                rewritten = true
+            }
+        }
+        let target_path: str? = if abs_path.is_some() {
+            abs_path
+        } else {
+            match spec.target_path_arg {
+                some(k) => json_util.get_str(args_val, k)
+                none    => none
+            }
+        }
+        let command: str? = match spec.command_arg {
+            some(k) => json_util.get_str(args_val, k)
+            none    => none
+        }
+
+        let room_id = st.current_room()
+        let tainted = st.tainted() || self.taint_ahead(call)
+        let static_dec = match st.ctx.gatekeeper.evaluate_static(
+            st.bot_policy,
+            st.rules,
+            st.bot.id,
+            st.thread_id,
+            flora_name,
+            spec.risk_level,
+            target_path,
+            command,
+            tainted,
+        ) {
+            ok(d) => d
+            err(e) => return mhooks.ToolDecision.Deny(
+                reason: "policy evaluation failed: {e.message()}",
+            )
+        }
+        let dec = native_loop.maybe_auto_review(
+            st.ctx,
+            st.bot,
+            st.thread_id,
+            room_id,
+            st.bot_policy,
+            st.rules,
+            tainted,
+            flora_name,
+            run_args,
+            static_dec,
+        )
+
+        if dec.tier == types.ActionTier.Never {
+            let audit_d = json_util.obj()
+            audit_d.set_str("tool_name", flora_name)
+            audit_d.set_str("reason", dec.reason)
+            audit_d.set_str("args_json", run_args)
+            let _ = st.ctx.gatekeeper.log_audit(
+                some(st.bot.id),
+                some(st.thread_id),
+                room_id,
+                "policy_blocked",
+                "bot:{st.bot.id}",
+                audit_d.to_stable_json(),
+            )
+            return mhooks.ToolDecision.Deny(reason: "Blocked by hard policy rule: {dec.reason}")
+        }
+
+        // Never ask a person about a call that cannot run anyway.
+        if let some(why) = self.confinement_error(flora_name, args_val, abs_path) {
+            return mhooks.ToolDecision.Deny(reason: why)
+        }
+
+        if dec.tier == types.ActionTier.Ask {
+            let summary = "{flora_name}({native_loop.summarize_args(run_args)})"
+            let approved = match st.ctx.gatekeeper.request_and_wait(
+                st.bot.id,
+                st.thread_id,
+                room_id,
+                flora_name,
+                summary,
+                run_args,
+            ) {
+                ok(a) => a
+                err(e) => return mhooks.ToolDecision.Deny(
+                    reason: "approval request failed: {e.message()}",
+                )
+            }
+            let _ = st.ctx.db.update_thread_status(st.thread_id, "running", none)
+            if !approved {
+                return mhooks.ToolDecision.Deny(reason: "Denied by user")
+            }
+        }
+        if rewritten {
+            return mhooks.ToolDecision.AllowWith(arguments: run_args)
+        }
+        return mhooks.ToolDecision.Allow
+    }
+
+    fn after_tool(self, call: mtypes.ToolCall, result: mtool.ToolResult) -> mhooks.AfterTool {
+        let st = self.st
+        let safe = redaction.scrub_text(result.content).text
+        if let some(note) = st.handoffs.get(call.id) {
+            st.handoff_note = some(note)
+            st.handoff_text = safe
+            return mhooks.AfterTool.Stop(reason: "handoff_required")
+        }
+        if safe == result.content {
+            return mhooks.AfterTool.Keep
+        }
+        return mhooks.AfterTool.Replace(
+            result: mtool.ToolResult {
+                content: safe,
+                is_error: result.is_error,
+                images: result.images,
+                note: result.note,
+            },
+        )
+    }
+
+    /// The volatile tail (date, workspace, taint warning) goes at the very end of what the model
+    /// sees, merged into the last user message or as a message of its own, and never into the
+    /// stored history: the prefix stays cache-stable (Flora's "Layer 4").
+    fn transform_context(self, messages: List[mtypes.Message]) -> List[mtypes.Message] {
+        let tail = native_loop.build_tail_context(self.st.workspace_dir, self.st.tainted())
+        let out = messages.clone()
+        let n = out.len()
+        if n > 0 {
+            match out[n - 1] {
+                User(text, images) => {
+                    out[n - 1] = mtypes.Message.User(text: "{text}\n\n{tail}", images: images)
+                    return out
+                }
+                _ => {}
+            }
+        }
+        out.push(mtypes.Message.user(tail))
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------------------------
+
+/// Flora's chat history (already compacted) as mora messages. A tool result takes its name from
+/// the call it answers; a tool call without a result is repaired by mora when it sends the request.
+fn to_mora_history(chat: List[provider.ChatMsg]) -> List[mtypes.Message] {
+    let out: List[mtypes.Message] = []
+    let call_names = Map[str, str]()
+    for m in chat {
+        if m.role == "assistant" {
+            let calls: List[mtypes.ToolCall] = []
+            for tc in m.tool_calls {
+                calls.push(
+                    mtypes.ToolCall { id: tc.id, name: tc.name, arguments: tc.arguments_json },
+                )
+                call_names[tc.id] = tc.name
+            }
+            out.push(
+                mtypes.Message.Assistant(
+                    msg: mtypes.AssistantMessage {
+                        text: m.content,
+                        thinking: m.reasoning_content or "",
+                        tool_calls: calls,
+                        stop: if calls.is_empty() {
+                            mtypes.StopReason.Stop
+                        } else {
+                            mtypes.StopReason.ToolUse
+                        },
+                    },
+                ),
+            )
+        } else if m.role == "tool" {
+            let id = m.tool_call_id or ""
+            out.push(
+                mtypes.Message.ToolResult(
+                    call_id: id,
+                    name: call_names.get(id) or "tool",
+                    content: m.content,
+                    is_error: m.is_error,
+                    images: [],
+                ),
+            )
+        } else {
+            out.push(mtypes.Message.user(m.content))
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events -> DB rows and EventBus
+// ---------------------------------------------------------------------------------------------
+
+fn flora_usage(u: mtypes.Usage) -> types.Usage {
+    return types.Usage {
+        input_tokens: u.input,
+        cache_read_tokens: u.cache_read,
+        cache_write_tokens: u.cache_write,
+        output_tokens: u.output,
+    }
+}
+
+fn calls_to_flora(calls: List[mtypes.ToolCall]) -> List[types.ToolCall] {
+    return calls.map(
+        fn(c) => types.ToolCall { id: c.id, name: c.name, arguments_json: c.arguments },
+    )
+}
+
+/// What mora reports while it runs, as the rows and events the native loop writes.
+fn handle_event(st: TurnState, ev: mevents.Event) {
+    match ev {
+        TextDelta(text) => {
+            let p = json_util.obj()
+            p.set_str("text", text)
+            st.publish("text_delta", p)
+        }
+        ThinkingDelta(text) => {
+            let p = json_util.obj()
+            p.set_str("text", text)
+            st.publish("reasoning_delta", p)
+        }
+        TurnEnd(msg, usage) => {
+            // a partial message (aborted or failed stream) keeps its text, not its calls
+            let partial = msg.stop == mtypes.StopReason.Aborted
+                || msg.stop == mtypes.StopReason.Error
+            let calls = if partial { [] } else { msg.tool_calls }
+            st.last_reasoning = msg.thinking
+            st.batch = calls
+            if msg.text.is_empty() && msg.thinking.is_empty() && calls.is_empty() {
+                return
+            }
+            let tc_json: str? = if calls.is_empty() {
+                none
+            } else {
+                some(native_loop.encode_tool_calls_json(calls_to_flora(calls)))
+            }
+            st.append(
+                db.MessageRecord {
+                    thread_id: some(st.thread_id),
+                    room_id: st.room_id,
+                    sender_type: "bot",
+                    sender_bot_id: some(st.bot.id),
+                    role: "assistant",
+                    content: msg.text,
+                    reasoning_content: if msg.thinking.is_empty() {
+                        none
+                    } else {
+                        some(msg.thinking)
+                    },
+                    tool_calls_json: tc_json,
+                    model_used: if msg.model.is_empty() { none } else { some(msg.model) },
+                    usage_json: some(native_loop.encode_usage_json(flora_usage(usage))),
+                },
+            )
+        }
+        ToolStart(call) => {
+            let p = json_util.obj()
+            p.set_str("id", call.id)
+            p.set_str("name", call.name)
+            p.set_str("arguments_json", call.arguments)
+            st.publish("tool_call", p)
+        }
+        ToolEnd(call, result) => {
+            st.ended.add(call.id)
+            st.append(
+                db.MessageRecord {
+                    thread_id: some(st.thread_id),
+                    room_id: st.room_id,
+                    sender_type: "tool",
+                    sender_bot_id: some(st.bot.id),
+                    role: "tool",
+                    content: result.content,
+                    tool_call_id: some(call.id),
+                    is_error: result.is_error,
+                },
+            )
+            let p = json_util.obj()
+            p.set_str("id", call.id)
+            p.set_str("name", call.name)
+            p.set_str("content", result.content)
+            p.set_bool("is_error", result.is_error)
+            st.publish("tool_result", p)
+        }
+        _ => {}
+    }
+}
+
+/// Aborts the mora run when the daemon's `CancelFlag` is raised (polled; runs as a coroutine).
+fn watch_cancel(cancel: harness.CancelFlag, agent: mloop.Agent) {
+    while true {
+        if cancel.is_cancelled() {
+            agent.abort()
+        }
+        wait(0.05)
+    }
+}
+
+/// Gives every call of the last model message that has no result a "Cancelled by user" row and
+/// `tool_result` event, as the native loop does: mora vets a whole batch before running it, and a
+/// cancel during an approval (or between two calls) ends the run without a `ToolEnd` for the rest.
+/// A history with a call and no answer would be repaired differently each turn.
+fn close_unanswered_calls(st: TurnState) {
+    for c in st.batch {
+        if st.ended.contains(c.id) {
+            continue
+        }
+        st.ended.add(c.id)
+        let msg = "Cancelled by user"
+        st.append(
+            db.MessageRecord {
+                thread_id: some(st.thread_id),
+                room_id: st.room_id,
+                sender_type: "tool",
+                sender_bot_id: some(st.bot.id),
+                role: "tool",
+                content: msg,
+                tool_call_id: some(c.id),
+                is_error: true,
+            },
+        )
+        let p = json_util.obj()
+        p.set_str("id", c.id)
+        p.set_str("name", c.name)
+        p.set_str("content", msg)
+        p.set_bool("is_error", true)
+        st.publish("tool_result", p)
+    }
+}
+
+fn fail(ctx: harness.LoopContext, thread_id: str, message: str) -> Result[harness.TurnOutcome] {
+    let _ = ctx.db.update_thread_status(thread_id, "idle", none)
+    return err(message)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The turn
+// ---------------------------------------------------------------------------------------------
+
+/// Runs a complete multi-step tool-calling agent turn for `bot` on `thread_id` with mora.
+pub fn run_mora_turn(
+    ctx: harness.LoopContext,
+    bot: db.BotRecord,
+    thread_id: str,
+    user_text: str,
+    turn_model_override: str?,
+    cancel: harness.CancelFlag,
+    max_steps: int = 12,
+) -> Result[harness.TurnOutcome] {
+    let initial_thread = match ctx.db.get_thread(thread_id)? {
+        some(t) => t
+        none    => return err("thread not found: {thread_id}")
+    }
+
+    // 1. The context so far comes from the DB; then append the user message and mark running.
+    let prior_rows = ctx.db.list_messages(thread_id, 1000)?
+    let _ = ctx.db.append_message(
+        db.MessageRecord {
+            thread_id: some(thread_id),
+            room_id: initial_thread.room_id,
+            sender_type: "user",
+            role: "user",
+            content: user_text,
+        },
+    )?
+    let _ = ctx.db.update_thread_status(thread_id, "running", none)?
+
+    // 2. Tools: mora's coding tools by toolset, Flora-only tools, MCP tools.
+    let rules = match approvals.load_policy_rules(ctx.home) {
+        ok(r)  => r
+        err(e) => return fail(ctx, thread_id, e.message())
+    }
+    let mcp_allowlist = native_loop.parse_str_list_json(bot.mcp_allowlist_json)
+    let all_specs = if ctx.extra_tool_executor.is_some() {
+        toolsets.all_tool_specs(true)
+    } else {
+        toolsets.all_builtin_tool_specs()
+    }
+    let allowed_specs = toolsets.filter_tools_for_bot(all_specs, bot.toolset, mcp_allowlist)
+    let allowed = Set[str]()
+    // Flora identity -> spec for everything the bot can call; the file and shell specs are always
+    // present (they carry the risk level and the policy arguments of mora's equivalents).
+    let specs = Map[str, tool.ToolSpec]()
+    for s in toolsets.all_builtin_tool_specs() {
+        if is_fs_shell_name(s.def.name) {
+            specs[s.def.name] = s
+        }
+    }
+    let flora_specs: List[tool.ToolSpec] = []
+    for s in allowed_specs {
+        if allowed.contains(s.def.name) {
+            continue
+        }
+        allowed.add(s.def.name)
+        specs[s.def.name] = s
+        if !is_fs_shell_name(s.def.name) {
+            flora_specs.push(s)
+        }
+    }
+    // helpers of mora's tools, under their own names (`todo` is the plan mora's prompt mentions)
+    for helper in ["bash_output", "bash_kill", "todo"] {
+        specs[helper] = tool.ToolSpec {
+            def: provider.ToolDef {
+                name: helper,
+                description: "",
+                input_schema: json.Value.null(),
+            },
+            risk_level: if helper == "bash_kill" { "write" } else { "readonly" },
+        }
+    }
+
+    let mcp_clients: List[mcp_client.McpClient] = []
+    let mora_tools_all: List[mtool.Tool] = []
+    defer {
+        for mc in mcp_clients {
+            mc.close()
+        }
+        for t in mora_tools_all {
+            t.close()
+        }
+    }
+
+    let mcp_configs = match native_loop.parse_mcp_server_configs(
+        bot.mcp_servers_json,
+        mcp_allowlist,
+    ) {
+        ok(cfgs) => cfgs
+        err(e)   => return fail(ctx, thread_id, e.message())
+    }
+    let mcp_by_tool = Map[str, mcp_client.McpClient]()
+    for mcfg in mcp_configs {
+        let client = match mcp_client.McpClient.connect(mcfg) {
+            ok(c)  => c
+            err(e) => return fail(ctx, thread_id, e.message())
+        }
+        mcp_clients.push(client)
+        let discovered = match client.list_tools() {
+            ok(ts) => ts
+            err(e) => return fail(ctx, thread_id, e.message())
+        }
+        for spec in discovered {
+            if !allowed.contains(spec.def.name) {
+                allowed.add(spec.def.name)
+                specs[spec.def.name] = spec
+                flora_specs.push(spec)
+                mcp_by_tool[spec.def.name] = client
+            }
+        }
+    }
+
+    let profile_dir = if bot.profile_dir.trim().is_empty() {
+        path.join(path.join(ctx.home, "bots"), bot.name)
+    } else {
+        bot.profile_dir
+    }
+    let workspace_dir = match bot.workspace_path {
+        some(wp) => if wp.trim().is_empty() {
+            path.join(profile_dir, "workspace")
+        } else {
+            wp.trim()
+        }
+        none => path.join(profile_dir, "workspace")
+    }
+    if let err(e) = fs.create_dir(workspace_dir) {
+        return fail(ctx, thread_id, e.message())
+    }
+
+    let st = TurnState {
+        ctx: ctx,
+        bot: bot,
+        thread_id: thread_id,
+        room_id: initial_thread.room_id,
+        profile_dir: profile_dir,
+        workspace_dir: workspace_dir,
+        rules: rules,
+        bot_policy: types.ApprovalPolicy.from_str(bot.approval_policy)
+            or types.ApprovalPolicy.Balanced,
+        specs: specs,
+        mcp_clients: mcp_by_tool,
+    }
+
+    // the bash tool runs with the same variables as Flora's native shell, and no others
+    let sb = msandbox.disabled()
+    sb.env = menvscrub.Policy { only: some(shell_tool.SAFE_ENV_NAMES) }
+    let coding = match mall.tools_with("replace", sb) {
+        ok(ts) => ts
+        err(e) => return fail(ctx, thread_id, "cannot build mora tools: {e}")
+    }
+    let picked: List[mtool.Tool] = []
+    for t in coding {
+        mora_tools_all.push(t)
+        let ident = flora_identity(t.name())
+        let wanted = if t.name() == "bash_output" || t.name() == "bash_kill" {
+            allowed.contains("run_shell")
+        } else if t.name() == "todo" {
+            allowed.contains("read_file")
+        } else {
+            is_fs_shell_name(ident) && allowed.contains(ident)
+        }
+        if wanted {
+            picked.push(t)
+        }
+    }
+    for s in flora_specs {
+        picked.push(FloraTool { spec: s, st: st })
+    }
+    let tool_list = picked.sorted_by(fn(a, b) => a.name().cmp(b.name()))
+
+    // 3. System prompt: mora's guidelines, then Flora's frozen persona / rules / skills / memory.
+    let frozen = native_loop.build_frozen_system_prompt(ctx.home, bot, rules)
+    let base = mprompt.build(tool_list, workspace_dir, [])
+    let system = if frozen.is_empty() {
+        base
+    } else {
+        "{base}\n\n# Flora bot profile\nYou run inside Flora as the bot described below. The persona, rules and memory below take precedence over the defaults above.\n\n{frozen}"
+    }
+
+    // 4. Static prefix hash stability check (tools + system), as the native loop does.
+    let hash_defs: List[provider.ToolDef] = []
+    for t in tool_list {
+        hash_defs.push(
+            provider.ToolDef {
+                name: t.name(),
+                description: t.description(),
+                input_schema: t.schema(),
+            },
+        )
+    }
+    let curr_prefix_hash = cache_policy.compute_static_prefix_hash(hash_defs, system)
+    if cache_policy.check_prefix_stability(initial_thread.last_prefix_hash, curr_prefix_hash) {
+        let mut_p = json_util.obj()
+        mut_p.set_str("prev_hash", initial_thread.last_prefix_hash or "")
+        mut_p.set_str("curr_hash", curr_prefix_hash)
+        st.publish("cache_prefix_mutation", mut_p)
+    }
+    if let err(e) = ctx.db.update_thread_prefix_hash(thread_id, curr_prefix_hash) {
+        return fail(ctx, thread_id, e.message())
+    }
+
+    // 5. Models: effective model plus fallbacks, each on its provider.
+    let effective_model = native_loop.resolve_effective_model(
+        ctx.config,
+        bot,
+        initial_thread,
+        turn_model_override,
+    )
+    let candidates = native_loop.build_candidate_models(
+        ctx.config,
+        effective_model,
+        bot.fallback_models_json,
+    )
+    if candidates.is_empty() {
+        return fail(ctx, thread_id, "no model configured for bot '{bot.name}'")
+    }
+    let reg = mproviders.Registry.new()
+    let secrets: List[str] = []
+    let models = mora_models(ctx.config, bot, candidates, reg, secrets)
+
+    // 6. The mora agent over an in-memory store seeded with the thread's history.
+    let store = mstore.MemoryStore.new()
+    let mut last_id: str? = none
+    for m in to_mora_history(
+        native_loop.compact_history(native_loop.db_messages_to_chat_history(prior_rows)),
+    ) {
+        last_id = some(
+            store.append(mstore.Entry { id: "", parent_id: last_id, message: m }) or |e| {
+                return fail(ctx, thread_id, "cannot load history: {e}")
+            },
+        )
+    }
+    let total_steps = if max_steps < 1 { 1 } else { max_steps }
+    let agent = mloop.Agent.new(
+        mloop.AgentConfig {
+            system: system,
+            models: models,
+            backend: mprovider.RegistryBackend { registry: reg },
+            store: store,
+            tools: tool_list,
+            hooks: FloraHooks { st: st },
+            max_steps: some(total_steps),
+            on_event: fn(ev: mevents.Event) { handle_event(st, ev) },
+            cwd: workspace_dir,
+            session_id: thread_id,
+            // one routing key per thread: the same sticky-session semantics (OpenCode Go
+            // `x-opencode-session`) as the native loop, which sent the thread id
+            routing_id: thread_id,
+            max_retries: 1,
+            // like the native loop, the next model of the fallback chain is tried after any error
+            fallback_on_error: true,
+            // Flora compacts the history it replays (`compact_history`); mora must not add
+            // hidden summarisation calls whose result would not persist in Flora's DB
+            compaction: mcompaction.Settings { enabled: false },
+            checkpoints: false,
+            redactor: mredact.Redactor.with_values(secrets),
+        },
+    )
+    if let err(e) = agent.resume() {
+        return fail(ctx, thread_id, "cannot load history: {e}")
+    }
+
+    // 7. Run, with the daemon's cancel flag wired to mora's abort.
+    let mut outcome: mevents.Outcome? = none
+    if !cancel.is_cancelled() {
+        let group = CoGroup()
+        group.go(watch_cancel(cancel, agent))
+        outcome = some(agent.run(user_text))
+        group.cancel()
+    }
+
+    // 8. Settle the thread: handoff, cancelled, model error, or done.
+    close_unanswered_calls(st)
+    let room_id = initial_thread.room_id
+    if let some(note) = st.handoff_note {
+        let usage = match outcome {
+            some(o) => flora_usage(o.usage)
+            none    => types.Usage.empty()
+        }
+        let _ = ctx.db.update_thread_status(thread_id, "handoff_required", some(note))?
+        let hp = json_util.obj()
+        hp.set_str("thread_id", thread_id)
+        hp.set_str("note", note)
+        st.publish("handoff_required", hp)
+        return ok(
+            harness.TurnOutcome {
+                text: st.handoff_text,
+                reasoning: st.last_reasoning,
+                finish_reason: "handoff_required",
+                usage: usage,
+                handoff_note: some(note),
+                steps: if let some(o) = outcome { o.steps } else { 0 },
+            },
+        )
+    }
+
+    let o = match outcome {
+        some(o) => o
+        none => mevents.Outcome {
+            text: "",
+            stop: mtypes.StopReason.Aborted,
+            usage: mtypes.Usage {},
+            steps: 0,
+        }
+    }
+    if o.stop == mtypes.StopReason.Error {
+        return fail(ctx, thread_id, o.reason or "model execution failed")
+    }
+    let finish = match o.stop {
+        Aborted => "cancelled"
+        Length  => if (o.reason or "").starts_with("max_steps") { "max_steps" } else { "length" }
+        _       => "stop"
+    }
+    let usage = flora_usage(o.usage)
+    let _ = ctx.db.update_thread_status(thread_id, "idle", none)?
+    native_loop.emit_done_event(ctx, bot.id, thread_id, room_id, o.text, finish, usage)
+    return ok(
+        harness.TurnOutcome {
+            text: o.text,
+            reasoning: st.last_reasoning,
+            finish_reason: finish,
+            usage: usage,
+            steps: o.steps,
+        },
+    )
+}

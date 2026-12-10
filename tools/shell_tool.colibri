@@ -12,10 +12,12 @@ const MAX_SHELL_OUTPUT_BYTES = 32768
 const DEFAULT_TIMEOUT_SECS = 30.0
 const MAX_TIMEOUT_SECS = 300.0
 
+/// The only variables a bot's shell inherits (also used for mora's bash tool).
+pub const SAFE_ENV_NAMES = ["PATH", "HOME", "LANG", "LC_ALL", "TERM"]
+
 fn safe_shell_env() -> Map[str, str] {
     let env = Map[str, str]()
-    let allowlist = ["PATH", "HOME", "LANG", "LC_ALL", "TERM"]
-    for key in allowlist {
+    for key in SAFE_ENV_NAMES {
         if let some(val) = os.env(key) {
             env[key] = val
         }

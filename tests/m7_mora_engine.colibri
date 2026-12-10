@@ -1,0 +1,1151 @@
+/// Milestone 7: mora embedded in-process as Flora's default bot engine (`harness/mora_loop.colibri`),
+/// driven through `harness.dispatch.run_bot_turn` against an in-process mock LLM (OpenAI wire).
+/// No network, no API key, no mora binary: mora is a library here.
+import fs
+import httpd
+import json
+import os
+import path
+import core.approvals
+import core.config
+import core.drafts
+import core.events
+import core.json_util
+import core.memory
+import core.types
+import harness.dispatch
+import harness.harness
+import harness.mora_loop
+import storage.db
+
+/// A scripted LLM: response `i` is the `i`-th request's answer (a list of SSE `data:` payloads);
+/// past the script it answers with a plain text. Every request body and `Authorization` header
+/// is recorded.
+class Mock {
+    script: List[List[str]]
+    bodies: List[str] = []
+    auths: List[str] = []
+    /// Seconds to wait between the chunks of the first answer (cancel tests).
+    slow: float = 0.0
+    /// Requests for these model ids are refused with a 404.
+    refuse: List[str] = []
+    refused: int = 0
+    /// Model id -> the text it always answers (a side model such as the Auto-Review classifier); these
+    /// requests do not advance the script.
+    side: Map[str, str] = Map[str, str]()
+    side_calls: int = 0
+}
+
+fn chunk(delta_json: str, finish: str, usage_json: str = "") -> str {
+    let fin = if finish.is_empty() { "null" } else { "\"{finish}\"" }
+    let usage = if usage_json.is_empty() { "" } else { ",\"usage\":{usage_json}" }
+    return "{{\"id\":\"cmpl\",\"choices\":[{{\"index\":0,\"delta\":{delta_json},\"finish_reason\":{fin}}}]{usage}}}"
+}
+
+/// An answer that says `text` in two chunks and stops, with `prompt` tokens of which `hit` were
+/// served from the provider's cache.
+fn say(text: str, prompt: int, hit: int, completion: int) -> List[str] {
+    return [
+        chunk("{{\"role\":\"assistant\",\"content\":\"{text}\"}}", ""),
+        chunk(
+            "{{}}",
+            "stop",
+            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":{hit},\"prompt_cache_miss_tokens\":{prompt - hit}}}",
+        ),
+    ]
+}
+
+/// An answer that calls one tool.
+fn call(
+    id: str,
+    name: str,
+    args: json.Value,
+    prompt: int = 100,
+    completion: int = 20,
+) -> List[str] {
+    let encoded = json_util.stable_encode(json.Value.str(json_util.stable_encode(args)))
+    return [
+        chunk(
+            "{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{encoded}}}}}]}}",
+            "",
+        ),
+        chunk(
+            "{{}}",
+            "tool_calls",
+            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":{prompt}}}",
+        ),
+    ]
+}
+
+fn start_mock(m: Mock) -> httpd.Server {
+    let router = httpd.Router()
+    router.post(
+        "/v1/chat/completions",
+        fn(req) {
+            let body = req.text()?
+            m.bodies.push(body)
+            m.auths.push(req.header("authorization") or "")
+            for bad in m.refuse {
+                if body.contains("\"model\":\"{bad}\"") {
+                    m.refused += 1
+                    return ok(httpd.text(404, "model not found"))
+                }
+            }
+            let mut side_text: str? = none
+            for (model, text) in m.side {
+                if body.contains("\"model\":\"{model}\"") {
+                    side_text = some(text)
+                }
+            }
+            if side_text.is_some() {
+                m.side_calls += 1
+            }
+            let idx = m.bodies.len() -
+                1 -
+                m.refused -
+                m.side_calls +
+                (if side_text.is_some() { 1 } else { 0 })
+            let parts = if let some(t) = side_text {
+                say(t, 5, 0, 1)
+            } else if idx < m.script.len() {
+                m.script[idx]
+            } else {
+                say("(script exhausted)", 10, 0, 1)
+            }
+            let pace = if idx == 0 { m.slow } else { 0.0 }
+            let resp = httpd.stream(
+                200,
+                "text/event-stream",
+                fn(w) {
+                    for p in parts {
+                        w.write_str("data: {p}\n\n")?
+                        if pace > 0.0 {
+                            wait(pace)
+                        }
+                    }
+                    w.write_str("data: [DONE]\n\n")?
+                    return ok(())
+                },
+            )
+            resp.header("cache-control", "no-cache")
+            return ok(resp)
+        },
+    )
+    let srv = httpd.listen("127.0.0.1:0").expect("listen mock llm")
+    go srv.serve(router.handler())
+    return srv
+}
+
+/// A mock-LLM provider named `deepseek` (a built-in id, so the model ref `deepseek/chat` works) with a key.
+fn mock_config(addr: str) -> config.FloraConfig {
+    let mut cfg = config.FloraConfig.default()
+    cfg.default_model = "deepseek/chat"
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://{addr}/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("mock-key-for-flora-m7"),
+        enabled: true,
+    }
+    return cfg
+}
+
+struct Rig {
+    tmp: str
+    srv: httpd.Server
+    mock: Mock
+    fdb: db.FloraDb
+    bus: events.EventBus
+    gk: approvals.ApprovalGatekeeper
+    lctx: harness.LoopContext
+    bot: db.BotRecord
+    thread: db.ThreadRecord
+    workspace: str
+}
+
+fn make_rig(
+    prefix: str,
+    script: List[List[str]],
+    engine: str,
+    policy: str,
+    toolset: str,
+) -> Rig {
+    let tmp = fs.make_temp_dir(prefix).expect("temp dir")
+    let flora_home = path.join(tmp, "flora")
+    memory.ensure_home_files(flora_home).expect("ensure home")
+    let profile_dir = memory.ensure_bot_profile(flora_home, "coder", "implementer", false)
+        .expect("profile")
+    memory.write_bot_soul(profile_dir, "# Coder\nAlways answer in rhyme.\n").expect("soul")
+    let workspace = path.join(tmp, "ws")
+    fs.create_dir(workspace).expect("workspace")
+    let mock = Mock { script: script }
+    let srv = start_mock(mock)
+    let cfg = mock_config(srv.addr())
+    let fdb = db.FloraDb.open(path.join(tmp, "flora.db")).expect("open db")
+    let bus = events.EventBus.new(capacity: 512)
+    let gk = approvals.ApprovalGatekeeper.new(flora_home, fdb, bus)
+    let lctx = harness.LoopContext {
+        home: flora_home,
+        config: cfg,
+        db: fdb,
+        bus: bus,
+        gatekeeper: gk,
+        drafts: drafts.DraftStore.new(fdb, bus),
+    }
+    let bot = fdb.create_bot(
+        db.BotRecord {
+            name: "coder",
+            display_name: "Coder",
+            role: "implementer",
+            profile_dir: profile_dir,
+            engine: engine,
+            provider_id: "deepseek",
+            model: "deepseek/chat",
+            toolset: toolset,
+            workspace_path: some(workspace),
+            approval_policy: policy,
+        },
+    )
+        .expect("create bot")
+    let thread = fdb.create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "mora engine" })
+        .expect("create thread")
+    return Rig {
+        tmp: tmp,
+        srv: srv,
+        mock: mock,
+        fdb: fdb,
+        bus: bus,
+        gk: gk,
+        lctx: lctx,
+        bot: bot,
+        thread: thread,
+        workspace: workspace,
+    }
+}
+
+fn teardown(r: Rig) {
+    r.srv.stop(0.0)
+    let _ = r.fdb.close()
+    let _ = fs.remove_tree(r.tmp)
+}
+
+fn turn(r: Rig, text: str, cancel: harness.CancelFlag) -> harness.TurnOutcome {
+    return dispatch.run_bot_turn(r.lctx, r.bot, r.thread.id, text, none, cancel)
+        .expect("run_bot_turn")
+}
+
+fn thread_now(r: Rig) -> db.ThreadRecord {
+    return r.fdb.get_thread(r.thread.id).expect("get thread").expect("thread exists")
+}
+
+fn rows(r: Rig) -> List[db.MessageRecord] {
+    return r.fdb.list_messages(r.thread.id, 100).expect("messages")
+}
+
+fn drain(ch: Channel[events.DaemonEvent]) -> List[events.DaemonEvent] {
+    let out: List[events.DaemonEvent] = []
+    while true {
+        match ch.try_recv() {
+            some(ev) => out.push(ev)
+            none     => break
+        }
+    }
+    return out
+}
+
+fn types_of(evs: List[events.DaemonEvent]) -> List[str] => evs.map(fn(e) => e.event_type)
+
+/// Resolves the approvals of the thread as they arrive: `decisions[i]` for the i-th request.
+fn approval_resolver(
+    r: Rig,
+    ch: Channel[events.DaemonEvent],
+    decisions: List[bool],
+    seen: List[str],
+) {
+    let mut handled = 0
+    while handled < decisions.len() {
+        match task.select([ch], timeout: 20.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "approval_required" {
+                    let payload = json.parse(ev.payload_json).expect("parse approval_required")
+                    let aid = json_util.get_str(payload, "approval_id").expect("approval_id")
+                    seen.push(json_util.get_str(payload, "tool_name") or "")
+                    r.gk
+                        .resolve(
+                            aid,
+                            approved: decisions[handled],
+                            scope: "once",
+                            resolved_by: "alice",
+                        )
+                        .expect("resolve approval")
+                    handled += 1
+                }
+            }
+            _ => panic("timed out waiting for approval_required")
+        }
+    }
+}
+
+fn args1(k: str, v: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str(k, v)
+    return b.build()
+}
+
+fn args2(k1: str, v1: str, k2: str, v2: str) -> json.Value {
+    let b = json_util.obj()
+    b.set_str(k1, v1)
+    b.set_str(k2, v2)
+    return b.build()
+}
+
+/// An answer that calls several tools in one message.
+fn multi_call(items: List[(str, str, json.Value)]) -> List[str] {
+    let parts: List[str] = []
+    let mut i = 0
+    for (id, name, args) in items {
+        let encoded = json_util.stable_encode(json.Value.str(json_util.stable_encode(args)))
+        parts.push(
+            "{{\"index\":{i},\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{encoded}}}}}",
+        )
+        i += 1
+    }
+    return [
+        chunk("{{\"role\":\"assistant\",\"tool_calls\":[{parts.join(",")}]}}", ""),
+        chunk(
+            "{{}}",
+            "tool_calls",
+            "{{\"prompt_tokens\":50,\"completion_tokens\":10,\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":50}}",
+        ),
+    ]
+}
+
+/// The `tool` rows of the thread by call id.
+fn tool_row(ms: List[db.MessageRecord], id: str) -> db.MessageRecord {
+    for m in ms {
+        if m.role == "tool" && m.tool_call_id == some(id) {
+            return m
+        }
+    }
+    panic("no tool row for {id}")
+}
+
+fn tool_names_in(body: str) -> List[str] {
+    let names: List[str] = []
+    let v = json.parse(body).expect("request body is json")
+    for t in json_util.get_list(v, "tools") or [] {
+        if let some(f) = t.get("function") {
+            names.push(json_util.get_str(f, "name") or "")
+        }
+    }
+    return names
+}
+
+// ---- unit ----
+
+test "M7 mora engine: Flora identities of mora's tools" {
+    assert_eq(mora_loop.flora_identity("bash"), "run_shell")
+    assert_eq(mora_loop.flora_identity("write"), "write_file")
+    assert_eq(mora_loop.flora_identity("edit"), "edit_file")
+    assert_eq(mora_loop.flora_identity("read"), "read_file")
+    assert_eq(mora_loop.flora_identity("ls"), "list_dir")
+    assert_eq(mora_loop.flora_identity("find"), "glob")
+    assert_eq(mora_loop.flora_identity("grep"), "grep")
+    assert_eq(mora_loop.flora_identity("draft_create"), "draft_create")
+    assert_eq(mora_loop.flora_identity("mcp__srv__tool"), "mcp__srv__tool")
+}
+
+test "M7 mora engine: mora is the default engine of new bots" {
+    assert_eq(
+        db.BotRecord {
+            name: "x",
+            display_name: "X",
+            role: "lead",
+            provider_id: "p",
+            model: "m",
+        }.engine,
+        "mora",
+    )
+    assert_eq(types.BotEngine.from_str("mora"), some(types.BotEngine.Mora))
+}
+
+// ---- text turn, usage, events, DB, header, model context ----
+
+test "M7 mora engine: a text turn (empty engine means mora) with usage, events, DB rows and context" {
+    let r = make_rig(
+        "flora_m7_text_",
+        [say("Hello in rhyme", 200, 150, 12)],
+        "",
+        "balanced",
+        "coding",
+    )
+    defer teardown(r)
+    let (sub, ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(sub)
+
+    let o = turn(r, "hi there", harness.CancelFlag.new())
+    assert_eq(o.text, "Hello in rhyme")
+    assert_eq(o.finish_reason, "stop")
+    assert_eq(o.steps, 1)
+    // mora's usage becomes Flora's: input is the uncached part
+    assert_eq(o.usage.input_tokens, 50)
+    assert_eq(o.usage.cache_read_tokens, 150)
+    assert_eq(o.usage.output_tokens, 12)
+    assert(o.usage.cache_hit_pct() > 74.9 && o.usage.cache_hit_pct() < 75.1)
+
+    assert_eq(thread_now(r).status, "idle")
+    let ms = rows(r)
+    assert_eq(ms.len(), 2)
+    assert_eq(ms[0].role, "user")
+    assert_eq(ms[0].content, "hi there")
+    assert_eq(ms[1].role, "assistant")
+    assert_eq(ms[1].content, "Hello in rhyme")
+    assert(ms[1].model_used.is_some())
+    assert(
+        json_util.get_int(
+            json.parse(ms[1].usage_json or "{{}}").expect("usage json"),
+            "cache_read_tokens",
+        ) ==
+            some(150),
+    )
+
+    let evs = drain(ch)
+    let kinds = types_of(evs)
+    assert(kinds.contains("text_delta"))
+    let dones = evs.filter(fn(e) => e.event_type == "done")
+    assert_eq(dones.len(), 1)
+    let done = json.parse(dones[0].payload_json).expect("done payload")
+    assert_eq(json_util.get_str(done, "text"), some("Hello in rhyme"))
+    assert_eq(json_util.get_str(done, "finish_reason"), some("stop"))
+    let du = done.get("usage").expect("usage in done")
+    assert_eq(json_util.get_int(du, "cache_read_tokens"), some(150))
+
+    // the provider got Flora's key (kept in memory, not in the environment) and Flora's persona
+    assert_eq(r.mock.auths[0], "Bearer mock-key-for-flora-m7")
+    assert(r.mock.bodies[0].contains("Always answer in rhyme"))
+    assert(r.mock.bodies[0].contains("<turn_context>"))
+    let names = tool_names_in(r.mock.bodies[0])
+    assert(names.contains("bash") && names.contains("read") && names.contains("write"))
+    assert(names.contains("draft_create") && names.contains("request_handoff"))
+    assert(!names.contains("run_shell"), "mora's tools replace Flora's file and shell tools")
+
+    // a second turn replays the first from the DB: both user messages reach the model
+    let o2 = turn(r, "and again", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "stop")
+    assert(r.mock.bodies[1].contains("hi there"))
+    assert(r.mock.bodies[1].contains("Hello in rhyme"))
+    assert(r.mock.bodies[1].contains("and again"))
+    assert_eq(rows(r).len(), 4)
+}
+
+// ---- tools, approvals (allowed and denied), history with tool calls ----
+
+test "M7 mora engine: tools run in the workspace, approvals use Flora's names (approve and deny)" {
+    let script = [
+        // balanced policy: `write` is an untainted workspace write: allowed without asking
+        call("c1", "write", args2("path", "out.txt", "content", "from mora\n")),
+        // a shell command asks; the first is approved
+        call("c2", "bash", args1("command", "echo flora-bash-ok")),
+        // the second is denied
+        call("c3", "bash", args1("command", "echo must-not-run > denied.txt")),
+        say("all done", 300, 200, 9),
+    ]
+    let r = make_rig("flora_m7_tools_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let (res_sub, res_ch) = r.bus.subscribe()
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer {
+        r.bus.unsubscribe(res_sub)
+        r.bus.unsubscribe(obs_sub)
+    }
+    let seen: List[str] = []
+    let resolver = go approval_resolver(r, res_ch, [true, false], seen)
+
+    let o = turn(r, "do the work", harness.CancelFlag.new())
+    resolver.join()
+    assert_eq(o.finish_reason, "stop")
+    assert_eq(o.text, "all done")
+    assert_eq(o.steps, 4)
+    // usage is the sum over the four model calls
+    assert_eq(o.usage.output_tokens, 20 + 20 + 20 + 9)
+    assert_eq(o.usage.input_tokens, 100 + 100 + 100 + 100)
+    assert_eq(o.usage.cache_read_tokens, 200)
+
+    assert_eq(fs.read(path.join(r.workspace, "out.txt")).expect("out.txt"), "from mora\n")
+    assert(!fs.exists(path.join(r.workspace, "denied.txt")), "the denied command did not run")
+    // approvals are asked under Flora's names, so grants and rules written for them apply
+    assert_eq(seen, ["run_shell", "run_shell"])
+
+    let ms = rows(r)
+    // user, (assistant, tool) x3, assistant
+    assert_eq(ms.len(), 8)
+    assert(ms[1].tool_calls_json.is_some())
+    assert_eq(ms[2].role, "tool")
+    assert_eq(ms[2].tool_call_id, some("c1"))
+    assert(ms[4].content.contains("flora-bash-ok"), ms[4].content)
+    assert(ms[6].content.contains("Denied by user"), ms[6].content)
+    assert_eq(thread_now(r).status, "idle")
+
+    let evs = drain(obs_ch)
+    let kinds = types_of(evs)
+    assert(kinds.contains("tool_call"))
+    assert(kinds.contains("tool_result"))
+    assert(kinds.contains("approval_required"))
+    assert(kinds.contains("approval_resolved"))
+    assert_eq(evs.filter(fn(e) => e.event_type == "done").len(), 1)
+
+    // the next turn replays the tool calls and results, named after the calls they answer
+    let o2 = turn(r, "what happened?", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "stop")
+    let last = r.mock.bodies[r.mock.bodies.len() - 1]
+    assert(last.contains("flora-bash-ok"))
+    assert(last.contains("Denied by user"))
+    assert(last.contains("\"tool_call_id\":\"c1\""))
+}
+
+test "M7 mora engine: hard [never] rules, workspace confinement and the toolset" {
+    let script = [
+        call("c1", "read", args1("path", "../outside.txt")),
+        call("c2", "read", args1("path", "~/.ssh/id_rsa")),
+        say("ok", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_guard_", script, "mora", "auto", "readonly")
+    defer teardown(r)
+    fs.write(path.join(r.tmp, "outside.txt"), "secret").expect("outside file")
+
+    let o = turn(r, "peek", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let ms = rows(r)
+    assert(!ms[2].content.contains("secret"), ms[2].content)
+    assert(ms[2].content.contains("escapes workspace"), ms[2].content)
+    assert(ms[4].content.contains("Blocked by hard policy rule"), ms[4].content)
+    let audit = r.fdb.list_audit_log(50).expect("audit")
+    assert(audit.any(fn(a) => a.event_type == "policy_blocked"))
+
+    // readonly: no shell, no writes, no edits for the model to call
+    let names = tool_names_in(r.mock.bodies[0])
+    assert(
+        names.contains("read")
+            && names.contains("grep")
+            && names.contains("find")
+            && names.contains("ls"),
+    )
+    assert(!names.contains("bash") && !names.contains("write") && !names.contains("edit"))
+}
+
+// ---- review fixes ----
+
+test "M7 mora engine: `~` paths resolve as mora resolves them and cannot leave the workspace" {
+    let script = [
+        multi_call(
+            [
+                ("p1", "read", args1("path", "~/x.txt")),
+                ("p2", "read", args1("path", "~/../outside.txt")),
+                ("p3", "read", args1("path", "~")),
+                ("p4", "ls", args1("path", "~")),
+                ("p5", "grep", args2("pattern", "secret", "path", "~")),
+                ("p6", "find", args2("pattern", "*", "path", "~/..")),
+                ("p7", "write", args2("path", "~/../planted.txt", "content", "pwned")),
+                (
+                    "p8",
+                    "edit",
+                    json.parse(r#"{"path":"~/x.txt","old_text":"secret","new_text":"x"}"#)
+                        .expect("json"),
+                ),
+                ("p9", "grep", args2("pattern", "secret", "glob", "~/*.txt")),
+            ],
+        ),
+        say("done", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_tilde_", script, "mora", "auto", "coding")
+    defer teardown(r)
+    let home = path.join(r.tmp, "home")
+    fs.create_dir(home).expect("home")
+    fs.write(path.join(home, "x.txt"), "homesecret").expect("home file")
+    fs.write(path.join(r.tmp, "outside.txt"), "outsidesecret").expect("outside file")
+    let old_home = os.env("HOME")
+    os.set_env("HOME", home)
+    defer {
+        if let some(h) = old_home {
+            os.set_env("HOME", h)
+        } else {
+            os.unset_env("HOME")
+        }
+    }
+
+    let o = turn(r, "peek", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let ms = rows(r)
+    for id in ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"] {
+        let c = tool_row(ms, id).content
+        assert(!c.contains("secret"), "{id}: {c}")
+        assert(c.contains("escapes workspace") || c.contains("Blocked by hard policy"), "{id}: {c}")
+    }
+    assert(!fs.exists(path.join(r.tmp, "planted.txt")))
+    assert_eq(fs.read(path.join(home, "x.txt")).expect("untouched"), "homesecret")
+}
+
+test "M7 mora engine: when `~` is inside the workspace the call runs on the vetted absolute path" {
+    let script = [
+        call("w1", "write", args2("path", "~/note.txt", "content", "via tilde\n")),
+        say("ok", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_tilde_in_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let old_home = os.env("HOME")
+    os.set_env("HOME", r.workspace)
+    defer {
+        if let some(h) = old_home {
+            os.set_env("HOME", h)
+        } else {
+            os.unset_env("HOME")
+        }
+    }
+    let o = turn(r, "write", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    assert_eq(fs.read(path.join(r.workspace, "note.txt")).expect("note"), "via tilde\n")
+}
+
+test "M7 mora engine: bash runs with Flora's environment allowlist and a capped timeout" {
+    let script = [
+        call("b1", "bash", args1("command", "env")),
+        call(
+            "b2",
+            "bash",
+            json.parse(r#"{"command":"echo capped","timeout":99999}"#).expect("json"),
+        ),
+        say("ok", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_env_", script, "mora", "auto", "coding")
+    defer teardown(r)
+    os.set_env("FLORA_M7_PLAIN", "plain-value-777")
+    os.set_env("SSH_AUTH_SOCK", "/tmp/flora-m7-agent.sock")
+    os.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/flora-m7-dbus")
+    os.set_env("GPG_AGENT_INFO", "/tmp/flora-m7-gpg")
+    defer {
+        os.unset_env("FLORA_M7_PLAIN")
+        os.unset_env("SSH_AUTH_SOCK")
+        os.unset_env("DBUS_SESSION_BUS_ADDRESS")
+        os.unset_env("GPG_AGENT_INFO")
+    }
+    let o = turn(r, "env", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let env_out = tool_row(rows(r), "b1").content
+    assert(env_out.contains("PATH="), env_out)
+    for gone in ["plain-value-777", "flora-m7-agent", "flora-m7-dbus", "flora-m7-gpg"] {
+        assert(!env_out.contains(gone), gone)
+    }
+    // a capped call still runs
+    assert(tool_row(rows(r), "b2").content.contains("capped"))
+    let over = json.parse(r#"{"command":"x","timeout":99999,"background":false}"#).expect("json")
+    let capped = mora_loop.capped_bash_args(over).expect("capped")
+    assert(capped.contains("\"timeout\":300"), capped)
+    assert(capped.contains("\"command\":\"x\""), capped)
+    assert(mora_loop.capped_bash_args(args1("command", "x")).is_none())
+    let under = json.parse(r#"{"command":"x","timeout":300}"#).expect("json")
+    assert(mora_loop.capped_bash_args(under).is_none())
+    let as_text = json.parse(r#"{"command":"x","timeout":"5000"}"#).expect("json")
+    assert(mora_loop.capped_bash_args(as_text).is_some())
+}
+
+test "M7 mora engine: a cancel during a batch's approval phase leaves a result row for every call" {
+    let script = [
+        multi_call(
+            [
+                ("k1", "bash", args1("command", "echo one > one.txt")),
+                ("k2", "bash", args1("command", "echo two > two.txt")),
+                ("k3", "bash", args1("command", "echo three > three.txt")),
+            ],
+        ),
+        say("unused", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_cancel_batch_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let (res_sub, res_ch) = r.bus.subscribe()
+    let (obs_sub, obs_ch) = r.bus.subscribe()
+    defer {
+        r.bus.unsubscribe(res_sub)
+        r.bus.unsubscribe(obs_sub)
+    }
+    let cancel = harness.CancelFlag.new()
+    // cancel while the first approval is open, then deny it
+    let resolver = go cancel_on_first_approval(r, res_ch, cancel)
+    let o = turn(r, "do three things", cancel)
+    resolver.join()
+    assert_eq(o.finish_reason, "cancelled")
+    let ms = rows(r)
+    let mut answered = 0
+    for id in ["k1", "k2", "k3"] {
+        let n = ms.filter(fn(m) => m.role == "tool" && m.tool_call_id == some(id)).len()
+        assert(n == 1, "one result row for {id}")
+        answered += n
+    }
+    assert_eq(answered, 3)
+    assert(
+        ms.any(fn(m) => m.role == "tool" && m.content == "Cancelled by user" && m.is_error),
+        "the calls that never ran are answered as cancelled",
+    )
+    for f in ["one.txt", "two.txt", "three.txt"] {
+        assert(!fs.exists(path.join(r.workspace, f)), f)
+    }
+    let results = drain(obs_ch).filter(fn(e) => e.event_type == "tool_result")
+    assert_eq(results.len(), 3)
+    assert_eq(thread_now(r).status, "idle")
+}
+
+fn cancel_on_first_approval(
+    r: Rig,
+    ch: Channel[events.DaemonEvent],
+    cancel: harness.CancelFlag,
+) {
+    while true {
+        match task.select([ch], timeout: 20.0) {
+            some((_, some(ev))) => {
+                if ev.event_type == "approval_required" {
+                    let payload = json.parse(ev.payload_json).expect("parse approval_required")
+                    let aid = json_util.get_str(payload, "approval_id").expect("approval_id")
+                    cancel.cancel()
+                    wait(0.2)
+                    r.gk
+                        .resolve(aid, approved: false, scope: "once", resolved_by: "alice")
+                        .expect("resolve approval")
+                    return
+                }
+            }
+            _ => panic("timed out waiting for approval_required")
+        }
+    }
+}
+
+/// The JSON object of the `tool` message answering call `id` in an OpenAI request body.
+fn tool_message_json(body: str, id: str) -> str {
+    let tail = "\"tool_call_id\":\"{id}\"}}"
+    let end = body.find(tail).expect("tool message in request") + tail.len()
+    let pieces = body[0..end].split("{{\"content\"")
+    return "{{\"content\"{pieces[pieces.len() - 1]}"
+}
+
+test "M7 mora engine: a tool error flag is stored and replayed, so turn 2 repeats turn 1's bytes" {
+    let script = [
+        call("e1", "read", args1("path", "missing.txt")),
+        say("saw the error", 10, 0, 1),
+        say("second turn", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_iserr_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let o = turn(r, "read it", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    assert(tool_row(rows(r), "e1").is_error)
+    let o2 = turn(r, "and now?", harness.CancelFlag.new())
+    assert_eq(o2.finish_reason, "stop")
+    assert_eq(r.mock.bodies.len(), 3)
+    // the tool message as the provider got it in the turn, and as the next turn replays it
+    let first = tool_message_json(r.mock.bodies[1], "e1")
+    let second = tool_message_json(r.mock.bodies[2], "e1")
+    assert(first.contains("Error: "), first)
+    assert_eq(first, second)
+}
+
+test "M7 mora engine: a failing policy file leaves the thread idle, not running" {
+    let r = make_rig("flora_m7_badrules_", [say("unused", 1, 0, 1)], "mora", "balanced", "coding")
+    defer teardown(r)
+    fs.write(path.join(r.lctx.home, "rules.toml"), "this is = = not toml [[[").expect("bad rules")
+    let res = dispatch.run_bot_turn(
+        r.lctx,
+        r.bot,
+        r.thread.id,
+        "hi",
+        none,
+        harness.CancelFlag.new(),
+    )
+    assert(res.is_err())
+    assert_eq(thread_now(r).status, "idle")
+    assert_eq(r.mock.bodies.len(), 0)
+}
+
+test "M7 mora engine: running out of steps finishes as max_steps" {
+    let script = [
+        call("s1", "ls", args1("path", ".")),
+        call("s2", "ls", args1("path", ".")),
+        call("s3", "ls", args1("path", ".")),
+    ]
+    let r = make_rig("flora_m7_steps_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let o = dispatch.run_bot_turn(
+        r.lctx,
+        r.bot,
+        r.thread.id,
+        "loop",
+        none,
+        harness.CancelFlag.new(),
+        max_steps: 2,
+    )
+        .expect("turn")
+    assert_eq(o.finish_reason, "max_steps")
+}
+
+// ---- Flora-only tools, handoff, taint ----
+
+test "M7 mora engine: a Flora-only tool (draft_create) runs through Flora's executor" {
+    let script = [
+        call(
+            "d1",
+            "draft_create",
+            args2("title", "Ship it", "body", "release notes"),
+        ),
+        say("staged", 20, 0, 2),
+    ]
+    let r = make_rig("flora_m7_draft_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+
+    let o = turn(r, "stage a draft", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "stop")
+    let staged = r.lctx.drafts.list(none).expect("drafts")
+    assert_eq(staged.len(), 1)
+    assert_eq(staged[0].title, "Ship it")
+    assert_eq(staged[0].thread_id, some(r.thread.id))
+    assert_eq(rows(r)[2].role, "tool")
+}
+
+test "M7 mora engine: request_handoff suspends the thread with the note and no done event" {
+    let script = [
+        call("h1", "request_handoff", args1("note", "please complete the 2FA prompt")),
+        say("never reached", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_handoff_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let (sub, ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(sub)
+
+    let o = turn(r, "log in", harness.CancelFlag.new())
+    assert_eq(o.finish_reason, "handoff_required")
+    assert_eq(o.handoff_note, some("please complete the 2FA prompt"))
+    // the model is not called again after a handoff
+    assert_eq(r.mock.bodies.len(), 1)
+    let t = thread_now(r)
+    assert_eq(t.status, "handoff_required")
+    assert_eq(t.handoff_note, some("please complete the 2FA prompt"))
+    let kinds = types_of(drain(ch))
+    assert(kinds.contains("handoff_required"))
+    assert(!kinds.contains("done"))
+    // the handoff call has its result recorded, so the history stays valid when the thread resumes
+    assert_eq(rows(r)[2].role, "tool")
+}
+
+test "M7 mora engine: a tainted thread escalates writes to explicit approval" {
+    let script = [
+        call("w1", "write", args2("path", "a.txt", "content", "x")),
+        say("stopped", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_taint_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    r.fdb
+        .raw()
+        .execute("UPDATE threads SET tainted = 1 WHERE id = ?", [.Str(r.thread.id)])
+        .expect("taint")
+    let (res_sub, res_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(res_sub)
+    let seen: List[str] = []
+    let resolver = go approval_resolver(r, res_ch, [false], seen)
+
+    let o = turn(r, "write", harness.CancelFlag.new())
+    resolver.join()
+    assert_eq(o.finish_reason, "stop")
+    assert_eq(seen, ["write_file"])
+    assert(!fs.exists(path.join(r.workspace, "a.txt")))
+    assert(r.mock.bodies[0].contains("TAINTED"))
+}
+
+// ---- cancel ----
+
+fn cancel_soon(cancel: harness.CancelFlag, secs: float) {
+    wait(secs)
+    cancel.cancel()
+}
+
+test "M7 mora engine: the cancel flag aborts the run and the turn ends cancelled" {
+    let long_answer = [
+        chunk(r#"{"role":"assistant","content":"one "}"#, ""),
+        chunk(r#"{"content":"two "}"#, ""),
+        chunk(r#"{"content":"three "}"#, ""),
+        chunk(r#"{"content":"four "}"#, ""),
+        chunk(r#"{"content":"five"}"#, ""),
+        chunk("{{}}", "stop", r#"{"prompt_tokens":10,"completion_tokens":5}"#),
+    ]
+    let r = make_rig("flora_m7_cancel_", [long_answer], "mora", "balanced", "coding")
+    defer teardown(r)
+    r.mock.slow = 0.5
+    let (sub, ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(sub)
+    let cancel = harness.CancelFlag.new()
+    let canceller = go cancel_soon(cancel, 0.7)
+
+    let o = turn(r, "talk a lot", cancel)
+    canceller.join()
+    assert_eq(o.finish_reason, "cancelled")
+    assert(!o.text.contains("five"), o.text)
+    assert_eq(thread_now(r).status, "idle")
+    let dones = drain(ch).filter(fn(e) => e.event_type == "done")
+    assert_eq(dones.len(), 1)
+    assert(dones[0].payload_json.contains("cancelled"))
+}
+
+test "M7 mora engine: a flag raised before the turn starts cancels it without a model call" {
+    let r = make_rig("flora_m7_cancel0_", [say("unused", 1, 0, 1)], "mora", "balanced", "coding")
+    defer teardown(r)
+    let cancel = harness.CancelFlag.new()
+    cancel.cancel()
+    let o = turn(r, "never mind", cancel)
+    assert_eq(o.finish_reason, "cancelled")
+    assert_eq(r.mock.bodies.len(), 0)
+    assert_eq(thread_now(r).status, "idle")
+}
+
+// ---- dispatch ----
+
+test "M7 mora engine: engine selects mora (default), native (fallback); unknown values mean mora" {
+    for pair in [("", true), ("mora", true), ("bogus", true), ("native", false)] {
+        let (engine, is_mora) = pair
+        let r = make_rig("flora_m7_engine_", [say("ok", 10, 0, 1)], engine, "balanced", "coding")
+        defer teardown(r)
+        let o = turn(r, "which engine?", harness.CancelFlag.new())
+        assert_eq(o.finish_reason, "stop")
+        let names = tool_names_in(r.mock.bodies[0])
+        if is_mora {
+            assert(names.contains("bash"), "engine '{engine}' runs mora")
+            assert(!names.contains("run_shell"))
+        } else {
+            assert(names.contains("run_shell"), "engine '{engine}' keeps the native loop")
+            assert(!names.contains("bash"))
+        }
+    }
+}
+
+test "M7 mora engine: Auto-Review (fast model) turns an Ask into an allow, audited" {
+    let script = [call("a1", "bash", args1("command", "echo reviewed-ok")), say("done", 10, 0, 1)]
+    let r = make_rig("flora_m7_review_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    r.mock.side["fast"] = "allow"
+    let bot = r.fdb
+        .create_bot(
+            db.BotRecord {
+                name: "ar",
+                display_name: "AR",
+                role: "implementer",
+                profile_dir: r.bot.profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/chat",
+                fast_model: some("deepseek/fast"),
+                workspace_path: some(r.workspace),
+            },
+        )
+        .expect("create bot")
+    let thread = r.fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "ar" })
+        .expect("thread")
+    let o = dispatch.run_bot_turn(r.lctx, bot, thread.id, "run it", none, harness.CancelFlag.new())
+        .expect("turn")
+    assert_eq(o.text, "done")
+    assert_eq(r.mock.side_calls, 1)
+    let audits = r.fdb.list_audit_log(20).expect("audits")
+    assert(audits.any(fn(a) => a.event_type == "auto_review_allow"))
+    assert(r.fdb.list_approvals(none).expect("approvals").is_empty())
+    let ms = r.fdb.list_messages(thread.id, 20).expect("messages")
+    assert(ms[2].content.contains("reviewed-ok"), ms[2].content)
+}
+
+const MCP_PY = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "m7", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "alpha_tool", "description": "Alpha", "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+            {"name": "secret_dump", "description": "Not allowed", "inputSchema": {"type": "object", "properties": {}}}]}})
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "called %s id=%s key=sk-secret123456" % (params.get("name"), args.get("id"))}], "isError": False}})
+"#
+
+/// One `tool_calls` entry of a streamed delta.
+fn tool_call_entry(index: int, id: str, name: str, args: json.Value) -> json.Value {
+    let f = json_util.obj()
+    f.set_str("name", name)
+    f.set_str("arguments", json_util.stable_encode(args))
+    let e = json_util.obj()
+    e.set_int("index", index)
+    e.set_str("id", id)
+    e.set_str("type", "function")
+    e.set_val("function", f.build())
+    return e.build()
+}
+
+/// An answer that makes two tool calls at once.
+fn two_calls(
+    id1: str,
+    name1: str,
+    args_1: json.Value,
+    id2: str,
+    name2: str,
+    args_2: json.Value,
+) -> List[str] {
+    let d = json_util.obj()
+    d.set_str("role", "assistant")
+    d.set_list(
+        "tool_calls",
+        [tool_call_entry(0, id1, name1, args_1), tool_call_entry(1, id2, name2, args_2)],
+    )
+    return [
+        chunk(json_util.stable_encode(d.build()), ""),
+        chunk("{{}}", "tool_calls", r#"{"prompt_tokens":50,"completion_tokens":5}"#),
+    ]
+}
+
+test "M7 mora engine: MCP tools are allowlisted, redacted, taint the thread, and taint the rest of their batch" {
+    let script = [
+        two_calls(
+            "m1",
+            "mcp__web__alpha_tool",
+            json.parse(r#"{"id":7}"#).expect("args"),
+            "m2",
+            "write",
+            args2("path", "after.txt", "content", "x"),
+        ),
+        say("finished", 10, 0, 1),
+    ]
+    let r = make_rig("flora_m7_mcp_", script, "mora", "balanced", "coding")
+    defer teardown(r)
+    let entry = json_util.obj()
+    entry.set_str("name", "web")
+    entry.set_str("command", "python3")
+    entry.set_list("args", [json.Value.str("-u"), json.Value.str("-c"), json.Value.str(MCP_PY)])
+    entry.set_list("allowlist", [json.Value.str("alpha_tool")])
+    let bot = r.fdb
+        .create_bot(
+            db.BotRecord {
+                name: "mcp",
+                display_name: "MCP",
+                role: "implementer",
+                profile_dir: r.bot.profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/chat",
+                workspace_path: some(r.workspace),
+                mcp_servers_json: json_util.stable_encode(json.Value.list([entry.build()])),
+            },
+        )
+        .expect("create bot")
+    let thread = r.fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "mcp" })
+        .expect("thread")
+    let (res_sub, res_ch) = r.bus.subscribe()
+    defer r.bus.unsubscribe(res_sub)
+    let seen: List[str] = []
+    // the external MCP call asks (approved); the write after it in the same message is escalated
+    // by the taint it will cause, and is denied
+    let resolver = go approval_resolver(r, res_ch, [true, false], seen)
+
+    let o = dispatch.run_bot_turn(
+        r.lctx,
+        bot,
+        thread.id,
+        "use the web tool",
+        none,
+        harness.CancelFlag.new(),
+    )
+        .expect("turn")
+    resolver.join()
+    assert_eq(o.text, "finished")
+    assert_eq(seen, ["mcp__web__alpha_tool", "write_file"])
+    assert(!fs.exists(path.join(r.workspace, "after.txt")))
+    let names = tool_names_in(r.mock.bodies[0])
+    assert(names.contains("mcp__web__alpha_tool"))
+    assert(!names.contains("mcp__web__secret_dump"), "the allowlist filters MCP tools")
+    let ms = r.fdb.list_messages(thread.id, 20).expect("messages")
+    assert(ms[2].content.contains("called alpha_tool id=7"), ms[2].content)
+    assert(!ms[2].content.contains("sk-secret123456"), ms[2].content)
+    assert(r.fdb.get_thread(thread.id).expect("thread").expect("exists").tainted)
+}
+
+test "M7 mora engine: a model refused with a 4xx falls back to the next model of the chain" {
+    let r = make_rig(
+        "flora_m7_fallback_",
+        [say("from the fallback", 10, 0, 1)],
+        "mora",
+        "balanced",
+        "coding",
+    )
+    defer teardown(r)
+    r.mock.refuse = ["chat"]
+    let bot = r.fdb
+        .create_bot(
+            db.BotRecord {
+                name: "fb",
+                display_name: "FB",
+                role: "implementer",
+                profile_dir: r.bot.profile_dir,
+                provider_id: "deepseek",
+                model: "deepseek/chat",
+                fallback_models_json: r#"["deepseek/spare"]"#,
+                workspace_path: some(r.workspace),
+            },
+        )
+        .expect("create fallback bot")
+    let thread = r.fdb
+        .create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "fb" })
+        .expect("thread")
+    let o = dispatch.run_bot_turn(r.lctx, bot, thread.id, "hello", none, harness.CancelFlag.new())
+        .expect("turn")
+    assert_eq(o.text, "from the fallback")
+    assert_eq(r.mock.refused, 1)
+    assert(r.mock.bodies[1].contains("\"model\":\"spare\""))
+}
+
+test "M7 mora engine: a model error ends the turn with an error and an idle thread" {
+    let r = make_rig("flora_m7_err_", [], "mora", "balanced", "coding")
+    defer teardown(r)
+    // no provider answers on this address: point the bot at a closed port
+    let cfg = r.lctx.config
+    cfg.providers["deepseek"] = config.ProviderEntry {
+        id: "deepseek",
+        base_url: "http://127.0.0.1:1/v1",
+        wire: "openai",
+        api_key_env: "DEEPSEEK_API_KEY",
+        api_key: some("k"),
+        enabled: true,
+    }
+    let lctx = harness.LoopContext {
+        home: r.lctx.home,
+        config: cfg,
+        db: r.fdb,
+        bus: r.bus,
+        gatekeeper: r.gk,
+        drafts: r.lctx.drafts,
+    }
+    let res = dispatch.run_bot_turn(
+        lctx,
+        r.bot,
+        r.thread.id,
+        "hello",
+        none,
+        harness.CancelFlag.new(),
+    )
+    assert(res.is_err())
+    assert_eq(thread_now(r).status, "idle")
+}

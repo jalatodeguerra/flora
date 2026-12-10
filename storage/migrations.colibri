@@ -240,12 +240,28 @@ CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at);
 """
 
+/// v2: tool results remember whether they were errors (`messages.is_error`, 0 for older rows), so
+/// a replayed history is what the model saw in the turn; bots that ran on the `native` engine move
+/// to `mora`, Flora's default engine. `acp` bots are untouched, and `engine = 'native'` set later
+/// stays the explicit fallback (this runs once).
+///
+/// SQLite cannot change a column default in place and `bots` is the target of foreign keys with
+/// `ON DELETE CASCADE`, so the `DEFAULT 'native'` of the v1 column stays. It never applies: every
+/// insert (`FloraDb.create_bot`) writes `engine` from `BotRecord`, whose default is `mora`.
+const V2_SQL = """
+ALTER TABLE messages ADD COLUMN is_error INTEGER NOT NULL DEFAULT 0;
+UPDATE bots SET engine = 'mora' WHERE engine = 'native' OR TRIM(engine) = '';
+"""
+
 fn migrations_list() -> List[(int, str)] {
-    return [(1, V1_SQL)]
+    return [(1, V1_SQL), (2, V2_SQL)]
 }
 
 /// Applies all pending schema migrations idempotently and returns the count applied.
-pub fn migrate(db: sqlite.Database) -> Result[int] {
+pub fn migrate(db: sqlite.Database) -> Result[int] => migrate_up_to(db, 1000000)
+
+/// `migrate`, stopping after schema version `limit` (a database as an older Flora left it).
+pub fn migrate_up_to(db: sqlite.Database, limit: int) -> Result[int] {
     db.exec_batch("PRAGMA foreign_keys = ON;")?
     db.exec_batch(
         """
@@ -264,7 +280,7 @@ pub fn migrate(db: sqlite.Database) -> Result[int] {
 
     let mut newly_applied = 0
     for (version, sql) in migrations_list() {
-        if applied.contains(version) {
+        if applied.contains(version) || version > limit {
             continue
         }
         let now = datetime.to_iso(datetime.now())
