@@ -408,7 +408,7 @@ pub fn capped_bash_args(args: json.Value) -> str? {
     return none
 }
 
-/// The longest foreground command Flora lets a bot run (seconds),.
+/// The longest foreground command Flora lets a bot run (seconds).
 const MAX_BASH_TIMEOUT_SECS = 300
 
 impl mhooks.Hooks for FloraHooks {
@@ -737,7 +737,7 @@ fn watch_cancel(cancel: harness.CancelFlag, agent: mloop.Agent) {
 }
 
 /// Gives every call of the last model message that has no result a "Cancelled by user" row and
-/// `tool_result` event,: mora vets a whole batch before running it, and a
+/// `tool_result` event: mora vets a whole batch before running it, and a
 /// cancel during an approval (or between two calls) ends the run without a `ToolEnd` for the rest.
 /// A history with a call and no answer would be repaired differently each turn.
 fn close_unanswered_calls(st: TurnState) {
@@ -955,7 +955,7 @@ pub fn run_mora_turn(
         "{base}\n\n# Flora bot profile\nYou run inside Flora as the bot described below. The persona, rules and memory below take precedence over the defaults above.\n\n{frozen}"
     }
 
-    // 4. Static prefix hash stability check (tools + system),.
+    // 4. Static prefix hash stability check (tools + system).
     let hash_defs: List[provider.ToolDef] = []
     for t in tool_list {
         hash_defs.push(
