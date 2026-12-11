@@ -1,5 +1,4 @@
-/// Unified bot turn dispatcher: embedded mora (the default), Flora's native loop (`engine = "native"`,
-/// kept as a fallback) and external ACP harnesses (`engine = "acp"`).
+/// Unified bot turn dispatcher: embedded mora (the default) and external ACP harnesses (`engine = "acp"`).
 import datetime
 import fs
 import json
@@ -11,7 +10,7 @@ import core.types
 import harness.acp_client
 import harness.harness
 import harness.mora_loop
-import harness.native_loop
+import harness.bot_support
 import storage.db
 
 /// `[{name, value}, ...]` from a JSON map of strings (the ACP shape of `env` and `headers`).
@@ -60,7 +59,7 @@ fn str_list_of_json(raw: str) -> List[str] {
     }
 }
 
-/// Whether the bot may use MCP server `name` at all, by the rules of the native loop: a
+/// Whether the bot may use MCP server `name` at all, by Flora's MCP rules: a
 /// server's own non-empty `allowlist` decides its tools (the server stays); otherwise the bot's
 /// `mcp_allowlist` applies, where an empty list allows everything and a bare entry equal to a
 /// server name means `server/*`. The server is kept if any entry can match one of its tools: `*`,
@@ -242,8 +241,8 @@ pub fn resolve_acp_config(
 }
 
 /// Executes a single turn for `bot` on `thread_id`, dispatching on `bot.engine`: `acp` runs an
-/// external ACP harness subprocess, `native` Flora's own loop (a fallback for one release), and
-/// anything else (`mora`, empty, unknown) the embedded mora agent.
+/// external ACP harness subprocess and anything else (`mora`, empty, unknown, the retired `native`)
+/// the embedded mora agent.
 pub fn run_bot_turn(
     lctx: harness.LoopContext,
     bot: db.BotRecord,
@@ -254,17 +253,6 @@ pub fn run_bot_turn(
     max_steps: int = 12,
 ) -> Result[harness.TurnOutcome] {
     let engine = bot.engine.trim().to_lower()
-    if engine == "native" {
-        return native_loop.run_native_turn(
-            lctx,
-            bot,
-            thread_id,
-            user_text,
-            turn_model_override,
-            cancel,
-            max_steps,
-        )
-    }
     if engine != "acp" {
         return mora_loop.run_mora_turn(
             lctx,
@@ -328,7 +316,7 @@ pub fn run_bot_turn(
         return err(e.message())
     }
 
-    let effective_model = native_loop.resolve_effective_model(
+    let effective_model = bot_support.resolve_effective_model(
         lctx.config,
         bot,
         initial_thread,

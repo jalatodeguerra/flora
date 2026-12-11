@@ -1,4 +1,4 @@
-/// Main Coordinator orchestration engine and extra_tool_executor bridge for the native loop.
+/// Main Coordinator orchestration engine and extra_tool_executor bridge for the bot turn loop.
 import json
 import core.config
 import core.events

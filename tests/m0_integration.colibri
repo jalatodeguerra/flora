@@ -304,7 +304,7 @@ test "M0 pillar 4: deterministic JSON prefix stability with SHA-256 and core typ
 
     let meta_a = json_util.obj()
     meta_a.set_str("role", types.BotRole.Coordinator.to_str())
-    meta_a.set_str("engine", types.BotEngine.Native.to_str())
+    meta_a.set_str("engine", types.BotEngine.Mora.to_str())
 
     let req_a = json_util.obj()
     req_a.set_str("system", "You are Flora Chief.")
@@ -319,7 +319,7 @@ test "M0 pillar 4: deterministic JSON prefix stability with SHA-256 and core typ
     )
 
     let meta_b = json_util.obj()
-    meta_b.set_str("engine", types.BotEngine.Native.to_str())
+    meta_b.set_str("engine", types.BotEngine.Mora.to_str())
     meta_b.set_str("role", types.BotRole.Coordinator.to_str())
 
     let req_b = json_util.obj()

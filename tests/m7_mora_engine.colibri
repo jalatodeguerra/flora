@@ -904,21 +904,15 @@ test "M7 mora engine: a flag raised before the turn starts cancels it without a 
 
 // ---- dispatch ----
 
-test "M7 mora engine: engine selects mora (default), native (fallback); unknown values mean mora" {
-    for pair in [("", true), ("mora", true), ("bogus", true), ("native", false)] {
-        let (engine, is_mora) = pair
+test "M7 mora engine: every engine but acp runs mora (the retired native too)" {
+    for engine in ["", "mora", "bogus", "native"] {
         let r = make_rig("flora_m7_engine_", [say("ok", 10, 0, 1)], engine, "balanced", "coding")
         defer teardown(r)
         let o = turn(r, "which engine?", harness.CancelFlag.new())
         assert_eq(o.finish_reason, "stop")
         let names = tool_names_in(r.mock.bodies[0])
-        if is_mora {
-            assert(names.contains("bash"), "engine '{engine}' runs mora")
-            assert(!names.contains("run_shell"))
-        } else {
-            assert(names.contains("run_shell"), "engine '{engine}' keeps the native loop")
-            assert(!names.contains("bash"))
-        }
+        assert(names.contains("bash"), "engine '{engine}' runs mora")
+        assert(!names.contains("run_shell"))
     }
 }
 

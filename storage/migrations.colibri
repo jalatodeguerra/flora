@@ -314,8 +314,14 @@ CREATE INDEX IF NOT EXISTS idx_review_outcomes_decision ON review_outcomes(decis
 CREATE INDEX IF NOT EXISTS idx_review_outcomes_group ON review_outcomes(group_id);
 """
 
+/// v4: the `native` engine is retired (mora runs every non-ACP bot). Bots that were explicitly set
+/// to `native` after v2 move to `mora`, so stored engines match what actually runs.
+const V4_SQL = """
+UPDATE bots SET engine = 'mora' WHERE engine = 'native';
+"""
+
 fn migrations_list() -> List[(int, str)] {
-    return [(1, V1_SQL), (2, V2_SQL), (3, V3_SQL)]
+    return [(1, V1_SQL), (2, V2_SQL), (3, V3_SQL), (4, V4_SQL)]
 }
 
 /// Applies all pending schema migrations idempotently and returns the count applied.

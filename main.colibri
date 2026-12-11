@@ -13,6 +13,6 @@ fn main() {
 
 test "main imports core and cli modules cleanly" {
     let b = json_util.obj()
-    b.set_str("engine", types.BotEngine.Native.to_str())
-    assert_eq(b.to_stable_json(), r#"{"engine":"native"}"#)
+    b.set_str("engine", types.BotEngine.Mora.to_str())
+    assert_eq(b.to_stable_json(), r#"{"engine":"mora"}"#)
 }

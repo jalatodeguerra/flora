@@ -1,6 +1,6 @@
 /// Milestone 5 Integration tests:
-/// 1. Mixed-Engine Room (`native` + `acp` bots) over HTTP + SSE via `harness.dispatch` and `[harnesses.<name>]` config.
-/// 2. Native bot with live Streamable HTTP MCP server (`mcp_servers_json` + `mcp_allowlist_json` fallback,
+/// 1. Mixed-Engine Room (`mora` + `acp` bots) over HTTP + SSE via `harness.dispatch` and `[harnesses.<name>]` config.
+/// 2. Mora bot with live Streamable HTTP MCP server (`mcp_servers_json` + `mcp_allowlist_json` fallback,
 ///    `ApprovalGatekeeper` `external` risk check, secret redaction, and thread tainting).
 /// 3. `[harnesses.<name>]` TOML config roundtrip & `resolve_acp_config` override/preset resolution.
 import flora_native
@@ -93,16 +93,16 @@ fn client_test1_mixed_engine_room(
 
     let hdrs = auth_headers(token)
 
-    // 1. Create native-lead and acp-coder bots
+    // 1. Create mora-lead and acp-coder bots
     let b_lead = json_util.obj()
-    b_lead.set_str("name", "native-lead")
+    b_lead.set_str("name", "mora-lead")
     b_lead.set_str("role", "lead")
-    b_lead.set_str("engine", "native")
+    b_lead.set_str("engine", "mora")
     b_lead.set_str("model", "deepseek/deepseek-chat")
     b_lead.set_str("approval_policy", "auto")
     let r_lead = http
         .request("POST", "{base}/v1/bots", hdrs, b_lead.to_stable_json())
-        .expect("create native-lead")
+        .expect("create mora-lead")
     assert_eq(r_lead.status, 201)
     let lead_id = json_util
         .get_str(json.parse(r_lead.body).expect("parse lead"), "id")
@@ -136,7 +136,7 @@ fn client_test1_mixed_engine_room(
     let rm_b = json_util.obj()
     rm_b.set_str("name", "dev")
     rm_b.set_str("group", "mixed")
-    rm_b.set_str("lead_bot", "native-lead")
+    rm_b.set_str("lead_bot", "mora-lead")
     let rm_resp = http
         .request("POST", "{base}/v1/rooms", hdrs, rm_b.to_stable_json())
         .expect("create room dev")
@@ -183,7 +183,7 @@ fn client_test1_mixed_engine_room(
                             let post_b = json_util.obj()
                             post_b.set_str(
                                 "content",
-                                "@native-lead coordinate with @acp-coder to patch login",
+                                "@mora-lead coordinate with @acp-coder to patch login",
                             )
                             let post_resp = http
                                 .request(
@@ -235,7 +235,7 @@ fn client_test1_mixed_engine_room(
         }
     }
 
-    assert(seen_lead_reply, "expected native-lead reply in #dev SSE")
+    assert(seen_lead_reply, "expected mora-lead reply in #dev SSE")
     assert(seen_acp_reply, "expected acp-coder reply in #dev SSE")
     assert(seen_acp_delta, "expected acp-coder text_delta streamed to #dev SSE")
 
@@ -255,7 +255,7 @@ fn client_test1_mixed_engine_room(
                     "@acp-coder please implement the login patch",
                 ),
         ),
-        "expected native-lead message in GET /v1/rooms/:id/messages",
+        "expected mora-lead message in GET /v1/rooms/:id/messages",
     )
     assert(
         msgs.any(
@@ -294,7 +294,7 @@ fn client_test1_mixed_engine_room(
     assert_eq(saved_sid, some("acp-mixed-sess-7"))
 }
 
-test "M5 Integration Test 1: Mixed-Engine Room (Native + ACP) over HTTP + SSE" {
+test "M5 Integration Test 1: Mixed-Engine Room (Mora + ACP) over HTTP + SSE" {
     let tmp = fs.make_temp_dir("flora_m5_mixed1_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -397,7 +397,7 @@ while True:
     g.join_all()
 }
 
-fn client_test2_native_mcp_live(
+fn client_test2_mora_mcp_live(
     base: str,
     token: str,
     mcp_url: str,
@@ -416,7 +416,7 @@ fn client_test2_native_mcp_live(
 
     let hdrs = auth_headers(token)
 
-    // 1. Create a native bot with mcp_servers + mcp_allowlist fallback
+    // 1. Create a mora bot with mcp_servers + mcp_allowlist fallback
     let mcp_srv_entry = json_util.obj()
     mcp_srv_entry.set_str("name", "tracker")
     mcp_srv_entry.set_str("transport", "http")
@@ -425,7 +425,7 @@ fn client_test2_native_mcp_live(
     let bot_b = json_util.obj()
     bot_b.set_str("name", "mcp-agent")
     bot_b.set_str("role", "implementer")
-    bot_b.set_str("engine", "native")
+    bot_b.set_str("engine", "mora")
     bot_b.set_str("model", "deepseek/deepseek-chat")
     bot_b.set_str("approval_policy", "balanced")
     bot_b.set_list("mcp_allowlist", [json.Value.str("lookup_ticket")])
@@ -598,7 +598,7 @@ fn client_test2_native_mcp_live(
     )
 }
 
-test "M5 Integration Test 2: Native bot with live Streamable HTTP MCP server, redaction, and tainting" {
+test "M5 Integration Test 2: Mora bot with live Streamable HTTP MCP server, redaction, and tainting" {
     let tmp = fs.make_temp_dir("flora_m5_mcp_live_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -761,7 +761,7 @@ test "M5 Integration Test 2: Native bot with live Streamable HTTP MCP server, re
     g.go(mock_server_guard(mock_llm_srv, 12.0))
     g.go(mock_server_guard(mock_mcp_srv, 12.0))
     g.go(
-        client_test2_native_mcp_live(
+        client_test2_mora_mcp_live(
             base,
             token,
             mcp_url,

@@ -1,4 +1,4 @@
-/// Milestone 2 — Wave 2B-1 end-to-end tests for native agent loop, Auto-Review,
+/// Milestone 2 — Wave 2B-1 end-to-end tests for the agent loop, Auto-Review,
 /// 3-tier guardrails, scoped approvals, Draft-First queue, human handoffs, and daemon chat/SSE routes.
 import flora_native
 import fs
@@ -15,7 +15,8 @@ import daemon.context
 import daemon.runtime
 import daemon.server
 import harness.harness
-import harness.native_loop
+import harness.bot_support
+import harness.mora_loop
 import storage.db
 import tools.tool
 import tools.toolsets
@@ -92,7 +93,7 @@ test "M2 harness: resolve_provider_spec, resolve_effective_model, and determinis
         .expect("write a")
 
     let cfg = make_deepseek_mock_config("127.0.0.1:19999")
-    let (spec, key) = native_loop.resolve_provider_spec(cfg, "deepseek")
+    let (spec, key) = bot_support.resolve_provider_spec(cfg, "deepseek")
     assert_eq(spec.id, "deepseek")
     assert_eq(spec.openai_base_url, "http://127.0.0.1:19999/v1")
     assert_eq(key, some("mock-deepseek-key"))
@@ -114,21 +115,21 @@ test "M2 harness: resolve_provider_spec, resolve_effective_model, and determinis
     let thr_plain = db.ThreadRecord { id: "thr_2", bot_id: some("bot_1") }
 
     assert_eq(
-        native_loop.resolve_effective_model(cfg, bot, thr_override, some("@fast")),
+        bot_support.resolve_effective_model(cfg, bot, thr_override, some("@fast")),
         "deepseek/deepseek-chat",
     )
     assert_eq(
-        native_loop.resolve_effective_model(cfg, bot, thr_override, none),
+        bot_support.resolve_effective_model(cfg, bot, thr_override, none),
         "deepseek/deepseek-reasoner",
     )
     assert_eq(
-        native_loop.resolve_effective_model(cfg, bot, thr_plain, none),
+        bot_support.resolve_effective_model(cfg, bot, thr_plain, none),
         "deepseek/deepseek-chat",
     )
 
     let rules = approvals.load_policy_rules(tmp).expect("load rules")
-    let sys1 = native_loop.build_frozen_system_prompt(tmp, bot, rules)
-    let sys2 = native_loop.build_frozen_system_prompt(tmp, bot, rules)
+    let sys1 = bot_support.build_frozen_system_prompt(tmp, bot, rules)
+    let sys2 = bot_support.build_frozen_system_prompt(tmp, bot, rules)
     assert_eq(sys1, sys2)
     assert(sys1.contains("Use strict type checking."))
     assert(sys1.contains("Write clean Colibri."))
@@ -168,8 +169,6 @@ fn client_test1_approval_and_cache(
     create_b.set_str("role", "implementer")
     create_b.set_str("model", "deepseek/deepseek-chat")
     create_b.set_str("approval_policy", "strict")
-    // this test drives Flora's own loop (its tool names are `write_file` / `run_shell`); mora is the default
-    create_b.set_str("engine", "native")
     let bot_resp = http
         .request("POST", "{base}/v1/bots", hdrs, create_b.to_stable_json())
         .expect("POST /v1/bots")
@@ -362,7 +361,7 @@ test "M2 agent+daemon: end-to-end tool loop, strict approval suspend/resolve, SS
                     if idx == 0 {
                         w.write_str(
                             sse_chunk(
-                                r#"{"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_write_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"hello flora\"}"}}]},"finish_reason":null}]}"#,
+                                r#"{"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_write_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hello flora\"}"}}]},"finish_reason":null}]}"#,
                             ),
                         )?
                         w.write_str(
@@ -796,7 +795,7 @@ test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stop
                         if c == 0 {
                             w.write_str(
                                 sse_chunk(
-                                    r#"{"id":"m-0","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_sh_1","type":"function","function":{"name":"run_shell","arguments":"{\"command\":\"echo auto-reviewed-ok\"}"}}]},"finish_reason":null}]}"#,
+                                    r#"{"id":"m-0","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_sh_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo auto-reviewed-ok\"}"}}]},"finish_reason":null}]}"#,
                                 ),
                             )?
                             w.write_str(
@@ -860,8 +859,8 @@ test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stop
     group.go(mock_srv.serve(mock_router.handler()))
 
     // Turn 1: Balanced policy sees run_shell -> Ask -> fast_model returns "allow" -> executes without pause!
-    let outcome = native_loop
-        .run_native_turn(
+    let outcome = mora_loop
+        .run_mora_turn(
             ctx.loop_context(),
             bot,
             thr.id,
@@ -869,7 +868,7 @@ test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stop
             none,
             harness.CancelFlag.new(),
         )
-        .expect("run_native_turn")
+        .expect("run_mora_turn")
     assert_eq(outcome.text, "Shell output verified.")
     assert_eq(outcome.steps, 2)
     assert_eq(state.fast_calls, 1)
@@ -900,8 +899,8 @@ test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stop
     // Mutate SOUL.md between turns -> Turn 2 detects cache_prefix_mutation!
     memory.write_bot_soul(profile_dir, "# Mutated Soul\nChanged prompt.\n").expect("mutate soul")
     state.main_calls = 1
-    let _ = native_loop
-        .run_native_turn(
+    let _ = mora_loop
+        .run_mora_turn(
             ctx.loop_context(),
             bot,
             thr.id,
@@ -927,8 +926,8 @@ test "M2 agent+daemon: Auto-Review fast_model allows safe shell, CancelFlag stop
     // Pre-cancelled CancelFlag returns immediately with finish_reason="cancelled"
     let cflag = harness.CancelFlag.new()
     cflag.cancel()
-    let cancel_out = native_loop
-        .run_native_turn(ctx.loop_context(), bot, thr.id, "Cancelled turn", none, cflag)
+    let cancel_out = mora_loop
+        .run_mora_turn(ctx.loop_context(), bot, thr.id, "Cancelled turn", none, cflag)
         .expect("cancelled turn")
     assert_eq(cancel_out.finish_reason, "cancelled")
 
@@ -1030,8 +1029,8 @@ test "M2 agent+daemon: fallback model retry, batched compaction (>60 msgs), HTTP
     let group = CoGroup()
     group.go(mock_srv.serve(mock_router.handler()))
 
-    let outcome = native_loop
-        .run_native_turn(
+    let outcome = mora_loop
+        .run_mora_turn(
             ctx.loop_context(),
             bot,
             thr.id,

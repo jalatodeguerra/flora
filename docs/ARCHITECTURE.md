@@ -10,7 +10,7 @@
 2. **One Chief of Staff, Many Specialist Rooms:** Talk to a single **Main Coordinator** bot by default, or drop into any **Room** (`#backend`, `#frontend`, `#qa`) to watch bots collaborate, pause, or steer them live.
 3. **Colibri-First, Minimal Shrinking Native Bridge:** Write 90%+ of Flora in idiomatic Colibri (`httpd`, `json`, `toml`, `fs`, `args`, `log`, `packages/sqlite`, coroutines). Isolate only the two primitives Colibri's stdlib lacks today into a tiny `[rust-dependencies]` crate (`native/flora-native`), and file upstream issues on `jalatodeguerra/Colibri` so `flora-native` shrinks over time.
 4. **Prompt-Cache-First Economics:** Enforce strict append-only prefix stability, provider-exact caching, Blackboard-by-reference specs, and role-based model tiers so multi-bot rooms stay fast and cheap.
-5. **Dual-Engine Rooms (Native + ACP):** Any bot in any room can run either **Flora's built-in agent loop** or an **external ACP harness** (OpenCode, Claude Code, Command Code, Codex, Gemini CLI, etc.) under the same threads, task board, and approval queue.
+5. **Dual-Engine Rooms (Mora + ACP):** Any bot in any room can run either **Flora's embedded mora agent** or an **external ACP harness** (OpenCode, Claude Code, Command Code, Codex, Gemini CLI, etc.) under the same threads, task board, and approval queue.
 6. **Defense-in-Depth Security (Muse-Inspired):** Keep raw secrets and policy decisions inside `florad`, scrubbed from tool shells; enforce scoped approval grants, taint escalation, audit logs, and anti-loop/cost circuit breakers.
 
 ---
@@ -62,7 +62,7 @@ flowchart TD
 
     subgraph Execution["Unified Harness Layer (Mixed-Engine Rooms)"]
         HARNESS{"Bot Engine Router"}
-        NATIVE["Built-in Agent Loop + Cache Policy"]
+        NATIVE["Embedded mora Agent + Cache Policy"]
         ACP["ACP Client Bridge (JSON-RPC 2.0 stdio)"]
         HARNESS --> NATIVE
         HARNESS --> ACP
@@ -114,7 +114,7 @@ flowchart TD
 - A **Room** (e.g. `#backend`, `#frontend`, `#qa`, `#research`) is a multi-bot channel belonging to a Room Group (or global).
 - Each bot joins a room with an explicit **Role**:
   - `coordinator` · `lead` (routes incoming room requests, breaks down work) · `implementer` · `reviewer` · `tester` · `researcher` · `observer`
-- **Mixed-Engine Rooms:** A single room can pair a Flora Native bot (e.g. `@architect` on DeepSeek Reasoner) with an external ACP harness (e.g. `@coder` on OpenCode or Claude Code) and another Native bot (`@reviewer` on Command Code).
+- **Mixed-Engine Rooms:** A single room can pair a Flora mora bot (e.g. `@architect` on DeepSeek Reasoner) with an external ACP harness (e.g. `@coder` on OpenCode or Claude Code) and another mora bot (`@reviewer` on Command Code).
 - **Live Drop-In & Steering:** You can join any room live (`flora room join payments/#backend`), watch streaming turns from every bot, `/pause` or `/resume` the room, inject a message, or reassign a bot's model mid-flight.
 
 ### 4.3 Room Groups, Cross-Room Messaging & Shared Blackboard
@@ -275,7 +275,7 @@ flora/
 ├── harness/
 │   ├── harness.colibri          # Unified Harness interface (run_turn, cancel, resume, status)
 │   ├── mora_loop.colibri        # Default engine: the `mora` coding agent embedded in-process (library)
-│   ├── native_loop.colibri      # Fallback tool-calling agent loop + batched compaction + learning nudge
+│   ├── bot_support.colibri      # Shared turn helpers: provider/model resolution, frozen prompt, history + compaction, Auto-Review
 │   └── acp_client.colibri       # ACP v1/v2 JSON-RPC 2.0 client over stdio pipes
 ├── tools/
 │   ├── tool.colibri             # Tool interface, JSON Schema defs, risk level & untrusted-output tags
@@ -380,7 +380,7 @@ In multi-bot rooms and long coding loops, **prompt caching saves 70–95% of inp
 
 ### Embedded mora engine (default)
 
-`harness/mora_loop.colibri` (`run_mora_turn`) runs a bot turn with the [mora](https://github.com/jalatodeguerra/mora) coding agent used as a Colibri library (`[dependencies] mora = { git = ..., rev = ... }`), in-process, with the same observable behaviour as `native_loop` (DB rows, thread status, EventBus events, `done` / `handoff_required`, taint, cancel, approvals, Auto-Review, redaction, usage). `run_bot_turn` picks it for every engine that is not `acp` or `native` (`mora`, empty, unknown); `engine = "native"` keeps Flora's own loop as a fallback for one release.
+`harness/mora_loop.colibri` (`run_mora_turn`) runs a bot turn with the [mora](https://github.com/jalatodeguerra/mora) coding agent used as a Colibri library (`[dependencies] mora = { git = ..., rev = ... }`), in-process, (DB rows, thread status, EventBus events, `done` / `handoff_required`, taint, cancel, approvals, Auto-Review, redaction, usage). `run_bot_turn` picks it for every engine that is not `acp` (`mora`, empty, unknown). The former `native` engine is retired: `engine = "native"` still parses (as `mora`) and a storage migration (v4) moved stored `native` bots to `mora`. Shared per-turn helpers live in `harness/bot_support.colibri`; the provider routing key is the bot id, so a new thread's first call shares the prompt-cache prefix of the bot's other threads.
 
 - **Providers:** Flora's provider config stays the source of truth. `resolve_provider_spec` results become mora `ProviderSpec`s (same endpoints, headers, wire choice, caching) and the API key is handed to mora's `Registry.set_keys` in memory. The fallback models become mora's model chain (any error moves on to the next model: `AgentConfig.fallback_on_error`). `routing_id` is the thread id, so the OpenCode Go `x-opencode-session` header keeps its per-thread semantics.
 - **Tools:** the toolset decides which of mora's coding tools exist (`read`, `write`, `edit`, `bash` + `bash_output` / `bash_kill`, `grep`, `find`, `ls`; `readonly` has no `bash` / `write` / `edit`); Flora-only tools (memory, skills, drafts, handoff, room, blackboard, task and coordinator tools) and MCP tools are wrapped as mora tools over Flora's existing executors, keeping `marks_tainted` and `handoff_requested`. mora's `todo` (a per-turn plan) is offered; its web tools are not.
@@ -416,8 +416,8 @@ MORA_HOME = "/srv/flora/mora"
 - **Lifecycle:** `initialize` → optional `authenticate` → `session/new` (with bot workspace/worktree `cwd` & `mcpServers`) or `session/load`/`session/resume` → optional `session/set_config_option` (model) → `session/prompt` → streaming `session/update` notifications → `session/cancel`.
 - **mora (`mora acp`):** providers, keys and the default model come from mora's own `$MORA_HOME/config.json` and environment; Flora picks the model per turn with `session/set_config_option {configId: "model", value: "provider/model"}` (the id format of Flora's model ids, e.g. `opencode-go/deepseek-v4.1-flash`) and keeps one ACP session per thread (`session/resume`, mora advertises `sessionCapabilities.resume`). mora asks `session/request_permission` before `write`, `edit` and `bash`; Flora's gatekeeper answers (a user's "no" is sent as a `reject` option, not as `cancelled`). The bot's `mcp_servers` are converted to the ACP `mcpServers` shape (`env`/`headers` as `[{name, value}]`, HTTP entries with `type: "http"`).
 - **ACP tool identity:** grants, policy and audit match on a stable tool name, never on the toolCall `title` (that is display text such as "Run: echo hi"). The name is the agent's own, from `_meta.toolName` or `_meta["mora/tool"]` (mora sends `_meta.toolName`), aliased to Flora's native names (`bash` -> `run_shell`, `write` -> `write_file`, `edit`/`hashline_edit` -> `edit_file`, `read` -> `read_file`; anything else, such as `mcp__srv__tool`, is kept as is). Without a name it is derived from the ACP `kind`: `execute` -> `run_shell`, `edit` -> `edit_file`, `read` -> `read_file`, `search` -> `grep`, `fetch` -> `web_fetch`, `think` -> `think`, `delete` -> `acp_delete`, `move` -> `acp_move`, `other` -> `acp_other`. A grant stored under the agent's own spelling (`bash`) also matches. Risk comes from the `kind` as before.
-- **MCP allowlists for ACP bots:** the `mcpServers` of `session/new` are filtered per server, with the native loop's rules: disabled servers are dropped; a server with its own `allowlist` is kept; otherwise the bot's `mcp_allowlist` applies (empty = all servers; a bare server name, `server/*`, `mcp__server__*` or any `server/...` / `mcp__server__...` entry keeps that server; entries scoped to other servers do not; a bare entry that is not a configured server's name may be a raw tool name and keeps every server). **Limitation:** a per-tool allowlist inside a server (a server's `allowlist`, or `server/tool` / `mcp__server__tool` entries) cannot be enforced by passing config to an external agent, which connects to the server itself and sees all of its tools. It could only be enforced at permission time, and only if the agent asks `session/request_permission` for MCP tools; mora asks for `write`, `edit` and `bash` only, so for ACP bots such entries narrow the set of servers but not the tools of a kept server.
-- **Unified Approvals & Rooms:** `session/request_permission` routes into Flora's **Approval Gatekeeper**, and ACP bot replies stream straight into the shared Room feed & Task Board just like Native bots.
+- **MCP allowlists for ACP bots:** the `mcpServers` of `session/new` are filtered per server, with Flora's MCP rules: disabled servers are dropped; a server with its own `allowlist` is kept; otherwise the bot's `mcp_allowlist` applies (empty = all servers; a bare server name, `server/*`, `mcp__server__*` or any `server/...` / `mcp__server__...` entry keeps that server; entries scoped to other servers do not; a bare entry that is not a configured server's name may be a raw tool name and keeps every server). **Limitation:** a per-tool allowlist inside a server (a server's `allowlist`, or `server/tool` / `mcp__server__tool` entries) cannot be enforced by passing config to an external agent, which connects to the server itself and sees all of its tools. It could only be enforced at permission time, and only if the agent asks `session/request_permission` for MCP tools; mora asks for `write`, `edit` and `bash` only, so for ACP bots such entries narrow the set of servers but not the tools of a kept server.
+- **Unified Approvals & Rooms:** `session/request_permission` routes into Flora's **Approval Gatekeeper**, and ACP bot replies stream straight into the shared Room feed & Task Board just like mora bots.
 
 ---
 
@@ -425,7 +425,7 @@ MORA_HOME = "/srv/flora/mora"
 
 Stored at `~/.flora/flora.db` (local) or `/var/lib/flora/flora.db` (remote):
 
-- **`bots`**: `id`, `name` (unique slug), `display_name`, `role`, `is_coordinator` (bool), `profile_dir`, `engine` (`mora` (default) | `native` | `acp`; empty or unknown means `mora`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
+- **`bots`**: `id`, `name` (unique slug), `display_name`, `role`, `is_coordinator` (bool), `profile_dir`, `engine` (`mora` (default) | `acp`; empty, unknown or the retired `native` means `mora`), `provider_id`, `model`, `fast_model`, `fallback_models_json`, `acp_harness`, `toolset`, `mcp_allowlist_json`, `workspace_path`, `approval_policy` (`strict` | `balanced` | `auto`), `learning_enabled`, `mcp_servers_json`, `created_at`, `updated_at`
 - **`room_groups`**: `id`, `name` (unique slug), `description`, `repo_path`, `blueprint`, `budget_usd_limit`, `budget_token_limit`, `created_at`
 - **`rooms`**: `id`, `group_id` (nullable for global rooms), `name`, `purpose`, `lead_bot_id`, `paused` (bool), `max_hops`, `budget_usd_limit`, `created_at`
 - **`room_members`**: `room_id`, `bot_id`, `role`, `joined_at`
