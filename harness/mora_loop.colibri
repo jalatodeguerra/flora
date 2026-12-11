@@ -630,13 +630,14 @@ fn to_mora_history(chat: List[provider.ChatMsg]) -> List[mtypes.Message] {
 // Events -> DB rows and EventBus
 // ---------------------------------------------------------------------------------------------
 
-// TODO(cost): carry mora's provider-reported `Usage.cost` (USD) into the Flora usage once it exists
+/// mora's usage as Flora's; `estimated_usd` is the cost the provider reported (0 when it reports none).
 fn flora_usage(u: mtypes.Usage) -> types.Usage {
     return types.Usage {
         input_tokens: u.input,
         cache_read_tokens: u.cache_read,
         cache_write_tokens: u.cache_write,
         output_tokens: u.output,
+        estimated_usd: u.cost,
     }
 }
 

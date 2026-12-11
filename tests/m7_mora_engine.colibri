@@ -50,7 +50,7 @@ fn say(text: str, prompt: int, hit: int, completion: int) -> List[str] {
         chunk(
             "{{}}",
             "stop",
-            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":{hit},\"prompt_cache_miss_tokens\":{prompt - hit}}}",
+            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":{hit},\"prompt_cache_miss_tokens\":{prompt - hit},\"cost\":0.0025}}",
         ),
     ]
 }
@@ -390,6 +390,8 @@ test "M7 mora engine: a text turn (empty engine means mora) with usage, events, 
     assert_eq(o.steps, 1)
     // mora's usage becomes Flora's: input is the uncached part
     assert_eq(o.usage.input_tokens, 50)
+    // the provider-reported cost becomes estimated_usd
+    assert_eq(o.usage.estimated_usd, 0.0025)
     assert_eq(o.usage.cache_read_tokens, 150)
     assert_eq(o.usage.output_tokens, 12)
     assert(o.usage.cache_hit_pct() > 74.9 && o.usage.cache_hit_pct() < 75.1)
