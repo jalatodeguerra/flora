@@ -40,7 +40,7 @@ pub struct LoopContext {
     ]?)? = none
 }
 
-/// Summary outcome returned when a native (or ACP) agent turn finishes or suspends for handoff.
+/// Summary outcome returned when a mora (or ACP) agent turn finishes or suspends for handoff.
 pub struct TurnOutcome {
     pub text: str = ""
     pub reasoning: str = ""

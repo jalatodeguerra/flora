@@ -1,9 +1,9 @@
 /// Mora agent turn: runs a bot turn with the `mora` coding agent embedded in-process as a library.
 ///
-/// `run_mora_turn` has the signature and the observable behaviour of `native_loop.run_native_turn`
-/// (DB messages, thread status, EventBus events, done / handoff, taint, cancel, approvals,
-/// Auto-Review, redaction, usage), but the model loop, the streaming, the retries, the model
-/// fallback and the coding tools are mora's.
+/// `run_mora_turn` runs a complete multi-step tool-calling bot turn (DB messages, thread status,
+/// EventBus events, done / handoff, taint, cancel, approvals, Auto-Review, redaction, usage). The
+/// model loop, the streaming, the retries, the model fallback and the coding tools are mora's;
+/// provider/model resolution, prompt building and history helpers are in `harness.bot_support`.
 ///
 /// What is Flora's and what is mora's:
 /// - Provider config, API keys, model resolution and the frozen system prompt stay Flora's (keys
@@ -21,7 +21,7 @@
 /// store; the rows are deterministic, so the prefix the provider sees stays byte-stable between
 /// turns (prompt cache), and everything else that writes to a thread (rooms, handoff resume,
 /// drafts, other bots) is seen without a second store that could diverge. mora's automatic
-/// compaction is off (Flora's `compact_history` keeps the tail), like the native loop.
+/// compaction is off (Flora's `compact_history` keeps the tail).
 import fs
 import json
 import path
@@ -31,7 +31,7 @@ import core.json_util
 import core.redaction
 import core.types
 import harness.harness
-import harness.native_loop
+import harness.bot_support
 import providers.cache_policy
 import providers.provider
 import providers.registry
@@ -127,7 +127,7 @@ pub fn to_mora_spec(spec: provider.ProviderSpec, has_key: bool) -> mproviders.Pr
         default_wire: wire,
         claude_on_anthropic: gateway,
         explicit_cache: spec.explicit_cache_control,
-        requires_key: !has_key && native_loop.is_default_remote_url(spec),
+        requires_key: !has_key && bot_support.is_default_remote_url(spec),
     }
 }
 
@@ -144,7 +144,7 @@ fn mora_models(
     for candidate in candidates {
         let (parsed_pid, model_id) = registry.parse_model_ref(candidate)
         let pid = if parsed_pid.is_empty() { bot.provider_id } else { parsed_pid }
-        let (spec, api_key) = native_loop.resolve_provider_spec(cfg, pid)
+        let (spec, api_key) = bot_support.resolve_provider_spec(cfg, pid)
         reg.add(to_mora_spec(spec, api_key.is_some()))
         if let some(k) = api_key {
             reg.set_keys(spec.id, [k])
@@ -235,7 +235,7 @@ impl TurnState {
 
 /// A Flora tool (built-in memory / draft / handoff tools, the room and coordinator tools of
 /// `extra_tool_executor`, or an MCP tool) exposed to mora. It runs Flora's executor exactly as
-/// the native loop does and keeps the taint and handoff signals of `ToolOutput`.
+/// Flora's executors do and keeps the taint and handoff signals of `ToolOutput`.
 class FloraTool {
     spec: tool.ToolSpec
     st: TurnState
@@ -281,7 +281,7 @@ impl mtool.Tool for FloraTool {
             }
         }
         if out.marks_tainted {
-            native_loop.mark_thread_tainted(st.ctx.db, st.thread_id)?
+            bot_support.mark_thread_tainted(st.ctx.db, st.thread_id)?
         }
         if let some(note) = out.handoff_requested {
             st.handoffs[mctx.call_id] = note
@@ -317,7 +317,7 @@ class FloraHooks {
 impl FloraHooks {
     /// A tool call earlier in the same model message may taint the thread (MCP content) before
     /// this call runs, but mora vets the whole batch before running any call: treat the later
-    /// calls as tainted, as the native loop (which runs one call at a time) would find them.
+    /// calls as tainted.
     fn taint_ahead(self, call: mtypes.ToolCall) -> bool {
         for c in self.st.batch {
             if c.id == call.id {
@@ -408,7 +408,7 @@ pub fn capped_bash_args(args: json.Value) -> str? {
     return none
 }
 
-/// The longest foreground command Flora lets a bot run (seconds), as the native shell tool.
+/// The longest foreground command Flora lets a bot run (seconds).
 const MAX_BASH_TIMEOUT_SECS = 300
 
 impl mhooks.Hooks for FloraHooks {
@@ -474,7 +474,7 @@ impl mhooks.Hooks for FloraHooks {
                 reason: "policy evaluation failed: {e.message()}",
             )
         }
-        let dec = native_loop.maybe_auto_review(
+        let dec = bot_support.maybe_auto_review(
             st.ctx,
             st.bot,
             st.thread_id,
@@ -509,7 +509,7 @@ impl mhooks.Hooks for FloraHooks {
         }
 
         if dec.tier == types.ActionTier.Ask {
-            let summary = "{flora_name}({native_loop.summarize_args(run_args)})"
+            let summary = "{flora_name}({bot_support.summarize_args(run_args)})"
             let approved = match st.ctx.gatekeeper.request_and_wait(
                 st.bot.id,
                 st.thread_id,
@@ -559,7 +559,7 @@ impl mhooks.Hooks for FloraHooks {
     /// sees, merged into the last user message or as a message of its own, and never into the
     /// stored history: the prefix stays cache-stable (Flora's "Layer 4").
     fn transform_context(self, messages: List[mtypes.Message]) -> List[mtypes.Message] {
-        let tail = native_loop.build_tail_context(self.st.workspace_dir, self.st.tainted())
+        let tail = bot_support.build_tail_context(self.st.workspace_dir, self.st.tainted())
         let out = messages.clone()
         let n = out.len()
         if n > 0 {
@@ -630,12 +630,14 @@ fn to_mora_history(chat: List[provider.ChatMsg]) -> List[mtypes.Message] {
 // Events -> DB rows and EventBus
 // ---------------------------------------------------------------------------------------------
 
+/// mora's usage as Flora's; `estimated_usd` is the cost the provider reported (0 when it reports none).
 fn flora_usage(u: mtypes.Usage) -> types.Usage {
     return types.Usage {
         input_tokens: u.input,
         cache_read_tokens: u.cache_read,
         cache_write_tokens: u.cache_write,
         output_tokens: u.output,
+        estimated_usd: u.cost,
     }
 }
 
@@ -645,7 +647,7 @@ fn calls_to_flora(calls: List[mtypes.ToolCall]) -> List[types.ToolCall] {
     )
 }
 
-/// What mora reports while it runs, as the rows and events the native loop writes.
+/// What mora reports while it runs.
 fn handle_event(st: TurnState, ev: mevents.Event) {
     match ev {
         TextDelta(text) => {
@@ -671,7 +673,7 @@ fn handle_event(st: TurnState, ev: mevents.Event) {
             let tc_json: str? = if calls.is_empty() {
                 none
             } else {
-                some(native_loop.encode_tool_calls_json(calls_to_flora(calls)))
+                some(bot_support.encode_tool_calls_json(calls_to_flora(calls)))
             }
             st.append(
                 db.MessageRecord {
@@ -688,7 +690,7 @@ fn handle_event(st: TurnState, ev: mevents.Event) {
                     },
                     tool_calls_json: tc_json,
                     model_used: if msg.model.is_empty() { none } else { some(msg.model) },
-                    usage_json: some(native_loop.encode_usage_json(flora_usage(usage))),
+                    usage_json: some(bot_support.encode_usage_json(flora_usage(usage))),
                 },
             )
         }
@@ -735,7 +737,7 @@ fn watch_cancel(cancel: harness.CancelFlag, agent: mloop.Agent) {
 }
 
 /// Gives every call of the last model message that has no result a "Cancelled by user" row and
-/// `tool_result` event, as the native loop does: mora vets a whole batch before running it, and a
+/// `tool_result` event: mora vets a whole batch before running it, and a
 /// cancel during an approval (or between two calls) ends the run without a `ToolEnd` for the rest.
 /// A history with a call and no answer would be repaired differently each turn.
 fn close_unanswered_calls(st: TurnState) {
@@ -808,7 +810,7 @@ pub fn run_mora_turn(
         ok(r)  => r
         err(e) => return fail(ctx, thread_id, e.message())
     }
-    let mcp_allowlist = native_loop.parse_str_list_json(bot.mcp_allowlist_json)
+    let mcp_allowlist = bot_support.parse_str_list_json(bot.mcp_allowlist_json)
     let all_specs = if ctx.extra_tool_executor.is_some() {
         toolsets.all_tool_specs(true)
     } else {
@@ -858,7 +860,7 @@ pub fn run_mora_turn(
         }
     }
 
-    let mcp_configs = match native_loop.parse_mcp_server_configs(
+    let mcp_configs = match bot_support.parse_mcp_server_configs(
         bot.mcp_servers_json,
         mcp_allowlist,
     ) {
@@ -945,7 +947,7 @@ pub fn run_mora_turn(
     let tool_list = picked.sorted_by(fn(a, b) => a.name().cmp(b.name()))
 
     // 3. System prompt: mora's guidelines, then Flora's frozen persona / rules / skills / memory.
-    let frozen = native_loop.build_frozen_system_prompt(ctx.home, bot, rules)
+    let frozen = bot_support.build_frozen_system_prompt(ctx.home, bot, rules)
     let base = mprompt.build(tool_list, workspace_dir, [])
     let system = if frozen.is_empty() {
         base
@@ -953,7 +955,7 @@ pub fn run_mora_turn(
         "{base}\n\n# Flora bot profile\nYou run inside Flora as the bot described below. The persona, rules and memory below take precedence over the defaults above.\n\n{frozen}"
     }
 
-    // 4. Static prefix hash stability check (tools + system), as the native loop does.
+    // 4. Static prefix hash stability check (tools + system).
     let hash_defs: List[provider.ToolDef] = []
     for t in tool_list {
         hash_defs.push(
@@ -976,13 +978,13 @@ pub fn run_mora_turn(
     }
 
     // 5. Models: effective model plus fallbacks, each on its provider.
-    let effective_model = native_loop.resolve_effective_model(
+    let effective_model = bot_support.resolve_effective_model(
         ctx.config,
         bot,
         initial_thread,
         turn_model_override,
     )
-    let candidates = native_loop.build_candidate_models(
+    let candidates = bot_support.build_candidate_models(
         ctx.config,
         effective_model,
         bot.fallback_models_json,
@@ -998,7 +1000,7 @@ pub fn run_mora_turn(
     let store = mstore.MemoryStore.new()
     let mut last_id: str? = none
     for m in to_mora_history(
-        native_loop.compact_history(native_loop.db_messages_to_chat_history(prior_rows)),
+        bot_support.compact_history(bot_support.db_messages_to_chat_history(prior_rows)),
     ) {
         last_id = some(
             store.append(mstore.Entry { id: "", parent_id: last_id, message: m }) or |e| {
@@ -1019,11 +1021,12 @@ pub fn run_mora_turn(
             on_event: fn(ev: mevents.Event) { handle_event(st, ev) },
             cwd: workspace_dir,
             session_id: thread_id,
-            // one routing key per thread: the same sticky-session semantics (OpenCode Go
-            // `x-opencode-session`) as the native loop, which sent the thread id
-            routing_id: thread_id,
+            // one routing key per bot, not per thread: the shared prefix (system prompt + tools)
+            // is identical across a bot's threads, so a per-bot key lets a new thread's first
+            // call hit the provider's prompt cache (a per-thread key always missed it)
+            routing_id: bot.id,
             max_retries: 1,
-            // like the native loop, the next model of the fallback chain is tried after any error
+            // the next model of the fallback chain is tried after any error
             fallback_on_error: true,
             // Flora compacts the history it replays (`compact_history`); mora must not add
             // hidden summarisation calls whose result would not persist in Flora's DB
@@ -1089,7 +1092,7 @@ pub fn run_mora_turn(
     }
     let usage = flora_usage(o.usage)
     let _ = ctx.db.update_thread_status(thread_id, "idle", none)?
-    native_loop.emit_done_event(ctx, bot.id, thread_id, room_id, o.text, finish, usage)
+    bot_support.emit_done_event(ctx, bot.id, thread_id, room_id, o.text, finish, usage)
     return ok(
         harness.TurnOutcome {
             text: o.text,

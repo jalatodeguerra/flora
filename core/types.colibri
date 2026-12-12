@@ -2,8 +2,6 @@
 
 /// Execution engine backing a bot.
 pub enum BotEngine {
-    /// Flora's own agent loop; kept as a fallback for one release.
-    Native
     Acp
     /// The `mora` coding agent embedded in-process (the default).
     Mora
@@ -12,7 +10,6 @@ pub enum BotEngine {
 impl BotEngine {
     pub fn to_str(self) -> str {
         return match self {
-            Native => "native"
             Acp    => "acp"
             Mora   => "mora"
         }
@@ -20,7 +17,8 @@ impl BotEngine {
 
     pub fn from_str(s: str) -> BotEngine? {
         return match s {
-            "native" => some(.Native)
+            // the retired native engine: old configs and CLI input still parse, and run on mora
+            "native" => some(.Mora)
             "acp"    => some(.Acp)
             "mora"   => some(.Mora)
             _        => none
@@ -314,7 +312,7 @@ test "Usage.cache_hit_pct handles zero and cached totals" {
 }
 
 test "enum string conversions roundtrip cleanly" {
-    assert_eq(BotEngine.from_str(BotEngine.Native.to_str()), some(BotEngine.Native))
+    assert_eq(BotEngine.from_str("native"), some(BotEngine.Mora))
     assert_eq(BotEngine.from_str(BotEngine.Acp.to_str()), some(BotEngine.Acp))
     assert_eq(BotEngine.from_str(BotEngine.Mora.to_str()), some(BotEngine.Mora))
     assert_eq(BotEngine.from_str("unknown"), none)

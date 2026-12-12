@@ -1,6 +1,6 @@
 /// Wires the risk-based review classifier (`orchestrator.review`) to the configured providers.
 import core.config
-import harness.native_loop
+import harness.bot_support
 import providers.provider
 import providers.registry
 
@@ -26,8 +26,8 @@ pub fn provider_classifier(cfg: config.FloraConfig) -> fn(str, str, str) -> Resu
         if pid.is_empty() {
             return err("cannot tell which provider serves '{model}'")
         }
-        let (spec, api_key) = native_loop.resolve_provider_spec(cfg, pid)
-        if api_key.is_none() && native_loop.is_default_remote_url(spec) {
+        let (spec, api_key) = bot_support.resolve_provider_spec(cfg, pid)
+        if api_key.is_none() && bot_support.is_default_remote_url(spec) {
             return err("no API key for provider '{pid}'")
         }
         let req = provider.TurnRequest {

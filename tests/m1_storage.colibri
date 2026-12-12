@@ -21,8 +21,8 @@ test "M1 migrations create full v1 schema and are idempotent" {
     assert_eq(migrations.current_version(raw_db).expect("initial version"), 0)
 
     let first = migrations.migrate(raw_db).expect("first migrate")
-    assert_eq(first, 3)
-    assert_eq(migrations.current_version(raw_db).expect("latest version"), 3)
+    assert_eq(first, 4)
+    assert_eq(migrations.current_version(raw_db).expect("latest version"), 4)
 
     let second = migrations.migrate(raw_db).expect("second migrate")
     assert_eq(second, 0)
@@ -729,7 +729,7 @@ test "M1 migration v2 moves native (and empty-engine) bots to mora, leaves acp, 
         .expect("row")
     assert_eq(old_msg.get_int("is_error").expect("is_error"), 0)
 
-    // an explicit `native` afterwards (the fallback engine) is not touched by a re-run
+    // an explicit `native` afterwards is not touched by a v2 re-run (v4 moves it later)
     insert_bot_row(raw_db, "new_native", some("native"))
     assert_eq(migrations.migrate_up_to(raw_db, 2).expect("again"), 0)
     assert_eq(engine_of(raw_db, "new_native"), "native")
@@ -760,11 +760,11 @@ test "M1 messages remember the tool error flag; FloraDb creates bots with their 
             profile_dir: "/p",
             provider_id: "deepseek",
             model: "m",
-            engine: "native",
+            engine: "acp",
         },
     )
         .expect("bot")
-    assert_eq(nat.engine, "native")
+    assert_eq(nat.engine, "acp")
     let t = fdb.create_thread(db.ThreadRecord { bot_id: some(bot.id), title: "t" }).expect("thread")
     let _ = fdb.append_message(
         db.MessageRecord {
@@ -806,7 +806,7 @@ test "M1 migration v3 adds the review decision log on top of an existing v2 data
         "INSERT INTO tasks (id, group_id, title, created_at, updated_at) VALUES ('t1', 'g1', 'x', 't', 't')",
     )
         .expect("task")
-    assert_eq(migrations.migrate(raw_db).expect("v3"), 1)
+    assert_eq(migrations.migrate_up_to(raw_db, 3).expect("v3"), 1)
     assert_eq(migrations.current_version(raw_db).expect("version"), 3)
     raw_db.execute(
         "INSERT INTO review_decisions (id, task_id, group_id, tier, created_at) VALUES ('d1', 't1', 'g1', 'low', 't')",
@@ -823,5 +823,25 @@ test "M1 migration v3 adds the review decision log on top of an existing v2 data
         "INSERT INTO review_outcomes (decision_id, task_id, outcome, created_at) VALUES ('d1', 't1', 'ok', 't')",
     )
         .expect("outcome")
+    assert_eq(migrations.migrate_up_to(raw_db, 3).expect("again"), 0)
+}
+
+test "M1 migration v4 moves explicit native bots to mora, leaves acp and mora" {
+    let raw_db = sqlite.open_memory().expect("open memory sqlite")
+    defer {
+        let _ = raw_db.close()
+    }
+    assert_eq(migrations.migrate_up_to(raw_db, 3).expect("v3"), 3)
+    // `native` set explicitly after v2 (the old fallback engine) survived v2 but not v4
+    insert_bot_row(raw_db, "set_native", some("native"))
+    insert_bot_row(raw_db, "set_acp", some("acp"))
+    insert_bot_row(raw_db, "set_mora", some("mora"))
+    assert_eq(engine_of(raw_db, "set_native"), "native")
+
+    assert_eq(migrations.migrate(raw_db).expect("v4"), 1)
+    assert_eq(migrations.current_version(raw_db).expect("version"), 4)
+    assert_eq(engine_of(raw_db, "set_native"), "mora")
+    assert_eq(engine_of(raw_db, "set_acp"), "acp")
+    assert_eq(engine_of(raw_db, "set_mora"), "mora")
     assert_eq(migrations.migrate(raw_db).expect("again"), 0)
 }

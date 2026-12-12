@@ -50,7 +50,7 @@ fn say(text: str, prompt: int, hit: int, completion: int) -> List[str] {
         chunk(
             "{{}}",
             "stop",
-            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":{hit},\"prompt_cache_miss_tokens\":{prompt - hit}}}",
+            "{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_cache_hit_tokens\":{hit},\"prompt_cache_miss_tokens\":{prompt - hit},\"cost\":0.0025}}",
         ),
     ]
 }
@@ -390,6 +390,8 @@ test "M7 mora engine: a text turn (empty engine means mora) with usage, events, 
     assert_eq(o.steps, 1)
     // mora's usage becomes Flora's: input is the uncached part
     assert_eq(o.usage.input_tokens, 50)
+    // the provider-reported cost becomes estimated_usd
+    assert_eq(o.usage.estimated_usd, 0.0025)
     assert_eq(o.usage.cache_read_tokens, 150)
     assert_eq(o.usage.output_tokens, 12)
     assert(o.usage.cache_hit_pct() > 74.9 && o.usage.cache_hit_pct() < 75.1)
@@ -904,21 +906,15 @@ test "M7 mora engine: a flag raised before the turn starts cancels it without a 
 
 // ---- dispatch ----
 
-test "M7 mora engine: engine selects mora (default), native (fallback); unknown values mean mora" {
-    for pair in [("", true), ("mora", true), ("bogus", true), ("native", false)] {
-        let (engine, is_mora) = pair
+test "M7 mora engine: every engine but acp runs mora (the retired native too)" {
+    for engine in ["", "mora", "bogus", "native"] {
         let r = make_rig("flora_m7_engine_", [say("ok", 10, 0, 1)], engine, "balanced", "coding")
         defer teardown(r)
         let o = turn(r, "which engine?", harness.CancelFlag.new())
         assert_eq(o.finish_reason, "stop")
         let names = tool_names_in(r.mock.bodies[0])
-        if is_mora {
-            assert(names.contains("bash"), "engine '{engine}' runs mora")
-            assert(!names.contains("run_shell"))
-        } else {
-            assert(names.contains("run_shell"), "engine '{engine}' keeps the native loop")
-            assert(!names.contains("bash"))
-        }
+        assert(names.contains("bash"), "engine '{engine}' runs mora")
+        assert(!names.contains("run_shell"))
     }
 }
 

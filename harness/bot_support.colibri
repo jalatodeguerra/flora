@@ -1,0 +1,659 @@
+/// Shared bot-turn support used by every engine runner (`mora_loop`, `dispatch`, `review_classifier`):
+/// provider/model resolution, frozen system prompt, MCP config parsing, history encode/decode and
+/// compaction, Auto-Review, `done` events, and thread taint. 4-layer prompt-cache discipline,
+/// 3-tier guardrails, and out-of-band Auto-Review live here; the turn loop itself is in `mora_loop`.
+import datetime
+import json
+import core.approvals
+import core.config
+import core.json_util
+import core.memory
+import core.types
+import harness.harness
+import providers.provider
+import providers.registry
+import storage.db
+import tools.mcp_client
+
+const COMPACT_TRIGGER_COUNT = 60
+const COMPACT_KEEP_TAIL = 20
+
+pub fn parse_str_list_json(raw: str) -> List[str] {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let parsed = match json.parse(trimmed) {
+        ok(v)  => v
+        err(_) => return []
+    }
+    let items = match parsed.as_list() {
+        some(xs) => xs
+        none     => return []
+    }
+    let out: List[str] = []
+    for item in items {
+        if let some(s) = item.as_str() {
+            let t = s.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+fn parse_str_map_json(val: json.Value?) -> Map[str, str] {
+    let out = Map[str, str]()
+    let m = match val {
+        some(v) => match v.as_map() {
+            some(mp) => mp
+            none     => return out
+        }
+        none => return out
+    }
+    for (k, v) in m {
+        if let some(s) = v.as_str() {
+            out[k] = s
+        }
+    }
+    return out
+}
+
+fn parse_str_list_val(val: json.Value?) -> List[str] {
+    let out: List[str] = []
+    let items = match val {
+        some(v) => match v.as_list() {
+            some(xs) => xs
+            none     => return out
+        }
+        none => return out
+    }
+    for item in items {
+        if let some(s) = item.as_str() {
+            let t = s.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+fn expand_bot_allowlist_for_server(server_name: str, bot_allowlist: List[str]) -> List[str] {
+    let out: List[str] = []
+    for entry in bot_allowlist {
+        let t = entry.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == server_name {
+            out.push("{server_name}/*")
+        } else {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+pub fn parse_mcp_server_configs(
+    raw_json: str,
+    bot_allowlist: List[str],
+) -> Result[List[mcp_client.McpServerConfig]] {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" {
+        return ok([])
+    }
+    let parsed = match json.parse(trimmed) {
+        ok(v)  => v
+        err(e) => return err("invalid bot mcp_servers_json: {e.message()}")
+    }
+    let items = match parsed.as_list() {
+        some(xs) => xs
+        none     => return err("bot mcp_servers_json must be a JSON array")
+    }
+
+    let configs: List[mcp_client.McpServerConfig] = []
+    for item in items {
+        if json_util.get_bool(item, "enabled") == some(false) {
+            continue
+        }
+        let name = (json_util.get_str(item, "name") or "").trim()
+        if name.is_empty() {
+            return err("MCP server entry is missing required 'name'")
+        }
+
+        let explicit_transport = (json_util.get_str(item, "transport") or "").trim().to_lower()
+        let transport_kind = if !explicit_transport.is_empty() {
+            explicit_transport
+        } else if item.get("url").is_some() {
+            "http"
+        } else {
+            "stdio"
+        }
+
+        let transport = match transport_kind {
+            "stdio" => {
+                let cmd = (json_util.get_str(item, "command") or "").trim()
+                if cmd.is_empty() {
+                    return err("MCP stdio server '{name}' is missing 'command'")
+                }
+                let args = parse_str_list_val(item.get("args"))
+                let env = parse_str_map_json(item.get("env"))
+                mcp_client.McpTransport.Stdio(command: cmd, args: args, env: env)
+            }
+            "http" | "streamable_http" | "sse" => {
+                let url = (json_util.get_str(item, "url") or "").trim()
+                if url.is_empty() {
+                    return err("MCP http server '{name}' is missing 'url'")
+                }
+                let headers = parse_str_map_json(item.get("headers"))
+                mcp_client.McpTransport.Http(url: url, headers: headers)
+            }
+            _ => return err("unsupported MCP transport '{transport_kind}' for server '{name}'")
+        }
+
+        let server_allowlist = parse_str_list_val(item.get("allowlist"))
+        let effective_allowlist = if server_allowlist.is_empty() {
+            expand_bot_allowlist_for_server(name, bot_allowlist)
+        } else {
+            server_allowlist
+        }
+
+        configs.push(
+            mcp_client.McpServerConfig {
+                name: name,
+                transport: transport,
+                allowlist: effective_allowlist,
+            },
+        )
+    }
+
+    return ok(configs)
+}
+
+fn find_provider_entry(cfg: config.FloraConfig, provider_id: str) -> config.ProviderEntry? {
+    let target = provider_id.trim()
+    if target.is_empty() {
+        return none
+    }
+    if let some(exact) = cfg.providers.get(target) {
+        return some(exact)
+    }
+    let low = target.to_lower()
+    for (pid, entry) in cfg.providers {
+        if pid.to_lower() == low || entry.id.to_lower() == low {
+            return some(entry)
+        }
+    }
+    return none
+}
+
+fn entry_to_spec(entry: config.ProviderEntry) -> provider.ProviderSpec {
+    if let some(builtin) = registry.get_builtin_provider(entry.id) {
+        let trimmed_base = entry.base_url.trim()
+        let is_default_oc_root = entry.id == "opencode-go"
+            && trimmed_base == "https://opencode.ai/inference/go"
+        let is_default_base = trimmed_base.is_empty()
+            || trimmed_base == builtin.openai_base_url
+            || is_default_oc_root
+
+        let openai_url = if is_default_base { builtin.openai_base_url } else { trimmed_base }
+        let anth_url = if is_default_base || builtin.anthropic_base_url.is_empty() {
+            builtin.anthropic_base_url
+        } else {
+            trimmed_base
+        }
+        let models_url = if is_default_base {
+            builtin.models_url
+        } else {
+            let clean = if trimmed_base.ends_with("/") && trimmed_base.len() > 1 {
+                trimmed_base[0..(trimmed_base.len() - 1)]
+            } else {
+                trimmed_base
+            }
+            "{clean}/models"
+        }
+        let env_name = if entry.api_key_env.trim().is_empty() {
+            builtin.api_key_env
+        } else {
+            entry.api_key_env
+        }
+        return provider.ProviderSpec {
+            id: builtin.id,
+            wire: builtin.wire,
+            openai_base_url: openai_url,
+            anthropic_base_url: anth_url,
+            models_url: models_url,
+            api_key_env: env_name,
+            default_headers: builtin.default_headers,
+            sticky_routing: builtin.sticky_routing,
+            send_opencode_session: builtin.send_opencode_session,
+            explicit_cache_control: builtin.explicit_cache_control,
+        }
+    }
+
+    let wire = if entry.wire.to_lower() == "anthropic"
+        || entry.wire.to_lower() == "anthropic_messages" {
+        provider.WireProtocol.AnthropicMessages
+    } else {
+        provider.WireProtocol.OpenAiChat
+    }
+    return registry.custom_provider_spec(entry.id, wire, entry.base_url, entry.api_key_env)
+}
+
+/// Builds a `ProviderSpec` and resolves its API key from `cfg.providers` + built-in presets,
+/// applying any custom `base_url` (supporting mock LLM endpoints and BYOK overrides).
+pub fn resolve_provider_spec(
+    cfg: config.FloraConfig,
+    provider_id: str,
+) -> (provider.ProviderSpec, str?) {
+    let pid = provider_id.trim()
+    if let some(entry) = find_provider_entry(cfg, pid) {
+        let spec = entry_to_spec(entry)
+        let key = registry.resolve_api_key(spec, entry.api_key)
+        return (spec, key)
+    }
+    if let some(builtin) = registry.get_builtin_provider(pid) {
+        let key = registry.resolve_api_key(builtin, none)
+        return (builtin, key)
+    }
+    let custom = registry.custom_provider_spec(pid, provider.WireProtocol.OpenAiChat, "", "")
+    return (custom, none)
+}
+
+/// Resolves the effective model reference (`turn_override` -> `thread.model_override` ->
+/// `bot.model` -> `cfg.role_models[bot.role]` -> `cfg.default_model`), expanding `@aliases`.
+pub fn resolve_effective_model(
+    cfg: config.FloraConfig,
+    bot: db.BotRecord,
+    thread: db.ThreadRecord,
+    turn_override: str?,
+) -> str {
+    let mut chosen = ""
+    if let some(to) = turn_override {
+        let t = to.trim()
+        if !t.is_empty() {
+            chosen = t
+        }
+    }
+    if chosen.is_empty() {
+        if let some(mo) = thread.model_override {
+            let t = mo.trim()
+            if !t.is_empty() {
+                chosen = t
+            }
+        }
+    }
+    if chosen.is_empty() {
+        let bm = bot.model.trim()
+        if !bm.is_empty() {
+            chosen = bm
+        }
+    }
+    if chosen.is_empty() {
+        if let some(rm) = cfg.role_models.get(bot.role) {
+            let t = rm.trim()
+            if !t.is_empty() {
+                chosen = t
+            }
+        }
+    }
+    if chosen.is_empty() {
+        chosen = cfg.default_model.trim()
+    }
+    return config.resolve_alias(cfg, chosen)
+}
+
+/// Deterministically assembles Layer 2 frozen system prompt from `USER.md`, `SOUL.md`,
+/// read-only policy rules summary, sorted skill index, and `MEMORY.md` snapshot.
+/// Contains zero timestamps or volatile runtime fields for optimal KV-cache hit rates.
+pub fn build_frozen_system_prompt(
+    home: str,
+    bot: db.BotRecord,
+    rules: approvals.PolicyRules,
+) -> str {
+    let sections: List[str] = []
+
+    let user_md = (memory.read_user_md(home) or "").trim()
+    if !user_md.is_empty() {
+        sections.push("## Shared User Profile (Read-Only)\n{user_md}")
+    }
+
+    let soul_md = (memory.read_bot_soul(bot.profile_dir) or "").trim()
+    if !soul_md.is_empty() {
+        sections.push("## Bot Persona (SOUL.md)\n{soul_md}")
+    }
+
+    let rules_summary = approvals.format_rules_readonly_summary(rules).trim()
+    if !rules_summary.is_empty() {
+        sections.push(rules_summary)
+    }
+
+    let skills = memory.list_bot_skill_summaries(bot.profile_dir) or []
+    if !skills.is_empty() {
+        let sorted_skills = skills.clone()
+        sorted_skills.sort_by(
+            fn(a, b) {
+                let c = a.name.cmp(b.name)
+                if c != 0 {
+                    return c
+                }
+                return a.path.cmp(b.path)
+            },
+        )
+        let sk_sb = StrBuilder()
+        sk_sb.push("## Available Skills\n")
+        for s in sorted_skills {
+            if s.description.trim().is_empty() {
+                sk_sb.push("- {s.name} ({s.path})\n")
+            } else {
+                sk_sb.push("- {s.name}: {s.description} ({s.path})\n")
+            }
+        }
+        sections.push(sk_sb.to_str().trim_end())
+    }
+
+    let memory_md = (memory.read_bot_memory(bot.profile_dir) or "").trim()
+    if !memory_md.is_empty() {
+        sections.push("## Curated Memory (MEMORY.md)\n{memory_md}")
+    }
+
+    return sections.join("\n\n")
+}
+
+pub fn encode_tool_calls_json(calls: List[types.ToolCall]) -> str {
+    let items: List[json.Value] = []
+    for tc in calls {
+        let b = json_util.obj()
+        b.set_str("id", tc.id)
+        b.set_str("name", tc.name)
+        b.set_str("arguments_json", tc.arguments_json)
+        items.push(b.build())
+    }
+    return json_util.stable_encode(json.Value.list(items))
+}
+
+pub fn decode_tool_calls_json(raw_opt: str?) -> List[types.ToolCall] {
+    let raw = match raw_opt {
+        some(s) => s.trim()
+        none    => return []
+    }
+    if raw.is_empty() {
+        return []
+    }
+    let parsed = match json.parse(raw) {
+        ok(v)  => v
+        err(_) => return []
+    }
+    let list = match parsed.as_list() {
+        some(xs) => xs
+        none     => return []
+    }
+    let out: List[types.ToolCall] = []
+    for item in list {
+        let id = json_util.get_str(item, "id") or ""
+        let direct_name = json_util.get_str(item, "name")
+        if let some(name) = direct_name {
+            let args_json = json_util.get_str(item, "arguments_json") or r"{}"
+            out.push(types.ToolCall { id: id, name: name, arguments_json: args_json })
+        } else if let some(fn_obj) = item.get("function") {
+            let fn_name = json_util.get_str(fn_obj, "name") or ""
+            let fn_args = json_util.get_str(fn_obj, "arguments") or r"{}"
+            if !fn_name.is_empty() {
+                out.push(types.ToolCall { id: id, name: fn_name, arguments_json: fn_args })
+            }
+        }
+    }
+    return out
+}
+
+pub fn usage_to_json_value(u: types.Usage) -> json.Value {
+    let b = json_util.obj()
+    b.set_int("input_tokens", u.input_tokens)
+    b.set_int("cache_read_tokens", u.cache_read_tokens)
+    b.set_int("cache_write_tokens", u.cache_write_tokens)
+    b.set_int("output_tokens", u.output_tokens)
+    b.set_float("cache_hit_pct", u.cache_hit_pct())
+    b.set_float("estimated_usd", u.estimated_usd)
+    return b.build()
+}
+
+pub fn encode_usage_json(u: types.Usage) -> str => json_util.stable_encode(usage_to_json_value(u))
+
+pub fn db_messages_to_chat_history(rows: List[db.MessageRecord]) -> List[provider.ChatMsg] {
+    let out: List[provider.ChatMsg] = []
+    for m in rows {
+        let tcs = decode_tool_calls_json(m.tool_calls_json)
+        out.push(
+            provider.ChatMsg {
+                role: m.role,
+                content: m.content,
+                reasoning_content: m.reasoning_content,
+                tool_calls: tcs,
+                tool_call_id: m.tool_call_id,
+                is_error: m.is_error,
+            },
+        )
+    }
+    return out
+}
+
+pub fn compact_history(msgs: List[provider.ChatMsg]) -> List[provider.ChatMsg] {
+    if msgs.len() <= COMPACT_TRIGGER_COUNT {
+        return msgs
+    }
+    let mut start = msgs.len() - COMPACT_KEEP_TAIL
+    while start > 0 && msgs[start].role == "tool" {
+        start -= 1
+    }
+    if start <= 0 {
+        return msgs
+    }
+    let out: List[provider.ChatMsg] = [
+        provider.ChatMsg.user(
+            "[Earlier conversation compacted: {start} earlier messages omitted from active context. Use recall_history if needed.]",
+        ),
+    ]
+    for i in start..msgs.len() {
+        out.push(msgs[i])
+    }
+    return out
+}
+
+pub fn build_tail_context(workspace_dir: str, tainted: bool) -> str {
+    let iso = datetime.to_iso(datetime.now())
+    let date_only = if iso.len() >= 10 { iso[0..10] } else { iso }
+    let sb = StrBuilder()
+    sb.push("<turn_context>\n")
+    sb.push("date: {date_only}\n")
+    sb.push("workspace: {workspace_dir}\n")
+    if tainted {
+        sb.push(
+            "warning: This thread is TAINTED by untrusted content; elevated approval rules apply.\n",
+        )
+    }
+    sb.push("</turn_context>")
+    return sb.to_str()
+}
+
+pub fn build_candidate_models(
+    cfg: config.FloraConfig,
+    primary_model: str,
+    fallback_models_json: str,
+) -> List[str] {
+    let candidates: List[str] = []
+    let seen = Set[str]()
+    let p = primary_model.trim()
+    if !p.is_empty() {
+        candidates.push(p)
+        seen.add(p)
+    }
+    for raw_fb in parse_str_list_json(fallback_models_json) {
+        let resolved = config.resolve_alias(cfg, raw_fb).trim()
+        if !resolved.is_empty() && !seen.contains(resolved) {
+            seen.add(resolved)
+            candidates.push(resolved)
+        }
+    }
+    return candidates
+}
+
+pub fn is_default_remote_url(spec: provider.ProviderSpec) -> bool {
+    let base = match spec.wire {
+        OpenAiChat        => spec.openai_base_url
+        AnthropicMessages => spec.anthropic_base_url
+    }
+    return base.starts_with("https://")
+}
+
+pub fn maybe_auto_review(
+    ctx: harness.LoopContext,
+    bot: db.BotRecord,
+    thread_id: str,
+    room_id: str?,
+    bot_policy: types.ApprovalPolicy,
+    rules: approvals.PolicyRules,
+    tainted: bool,
+    tool_name: str,
+    args_json: str,
+    initial: approvals.ApprovalDecision,
+) -> approvals.ApprovalDecision {
+    if initial.tier != types.ActionTier.Ask {
+        return initial
+    }
+    // Strict policy and tainted turns always require explicit human approval.
+    if bot_policy == types.ApprovalPolicy.Strict || tainted {
+        return initial
+    }
+    if rules.auto_review_rules.is_empty() {
+        return initial
+    }
+    let raw_fm = match bot.fast_model {
+        some(fm) => fm.trim()
+        none     => return initial
+    }
+    if raw_fm.is_empty() {
+        return initial
+    }
+
+    let resolved_fm = config.resolve_alias(ctx.config, raw_fm)
+    let (parsed_pid, fm_model_id) = registry.parse_model_ref(resolved_fm)
+    let pid = if parsed_pid.is_empty() { bot.provider_id } else { parsed_pid }
+    let (spec, api_key) = resolve_provider_spec(ctx.config, pid)
+    if api_key.is_none() && is_default_remote_url(spec) {
+        return initial
+    }
+
+    let rule_sb = StrBuilder()
+    for ar in rules.auto_review_rules {
+        let label = if ar.name.is_empty() { "rule" } else { ar.name }
+        rule_sb.push("- [{ar.action}] {label}: {ar.rule}\n")
+    }
+
+    let prompt = """You are an out-of-band security Auto-Review classifier.
+Evaluate whether the proposed tool call should be allowed, denied, or escalated to the human user according to these rules:
+{rule_sb.to_str()}
+Tool: {tool_name}
+Arguments: {args_json}
+
+Reply with a single word on the first line: allow, ask, or deny."""
+
+    let req = provider.TurnRequest {
+        provider_id: spec.id,
+        model_id: fm_model_id,
+        thread_id: "{thread_id}:autoreview",
+        system_frozen: "You are a strict security policy classifier. Respond with one word: allow, ask, or deny.",
+        tools: [],
+        history: [provider.ChatMsg.user(prompt)],
+        max_tokens: some(32),
+        temperature: some(0.0),
+    }
+
+    let res = match registry.execute_turn(spec, api_key, req, 15.0, fn(_ev) {}) {
+        ok(r)  => r
+        err(_) => return initial
+    }
+
+    let verdict = approvals.parse_auto_review_verdict(res.text)
+    return match verdict {
+        Allow => {
+            let d = json_util.obj()
+            d.set_str("tool_name", tool_name)
+            d.set_str("fast_model", resolved_fm)
+            d.set_str("verdict", "allow")
+            let _ = ctx.gatekeeper.log_audit(
+                some(bot.id),
+                some(thread_id),
+                room_id,
+                "auto_review_allow",
+                "fast_model:{resolved_fm}",
+                d.to_stable_json(),
+            )
+            approvals.ApprovalDecision {
+                tier: types.ActionTier.Allow,
+                reason: "Auto-Review ({resolved_fm}) approved action",
+            }
+        }
+        Never => {
+            let d = json_util.obj()
+            d.set_str("tool_name", tool_name)
+            d.set_str("fast_model", resolved_fm)
+            d.set_str("verdict", "never")
+            let _ = ctx.gatekeeper.log_audit(
+                some(bot.id),
+                some(thread_id),
+                room_id,
+                "auto_review_deny",
+                "fast_model:{resolved_fm}",
+                d.to_stable_json(),
+            )
+            approvals.ApprovalDecision {
+                tier: types.ActionTier.Never,
+                reason: "Auto-Review ({resolved_fm}) denied action",
+            }
+        }
+        Ask => initial
+    }
+}
+
+pub fn emit_done_event(
+    ctx: harness.LoopContext,
+    bot_id: str,
+    thread_id: str,
+    room_id: str?,
+    text: str,
+    finish_reason: str,
+    usage: types.Usage,
+) {
+    let p = json_util.obj()
+    p.set_str("text", text)
+    p.set_str("finish_reason", finish_reason)
+    p.set_val("usage", usage_to_json_value(usage))
+    let _ = ctx.bus.publish("done", some(bot_id), some(thread_id), room_id, p.to_stable_json())
+}
+
+
+pub fn summarize_args(args_json: str) -> str {
+    let trimmed = args_json.trim()
+    if trimmed.len() <= 120 {
+        return trimmed
+    }
+    let sb = StrBuilder()
+    for c in trimmed.chars() {
+        if sb.len() + c.to_str().len() > 117 {
+            break
+        }
+        sb.push_char(c)
+    }
+    return "{sb.to_str()}..."
+}
+
+pub fn mark_thread_tainted(fdb: db.FloraDb, thread_id: str) -> Result[()] {
+    let now = datetime.to_iso(datetime.now())
+    let _ = fdb.raw().execute(
+        "UPDATE threads SET tainted = 1, updated_at = ? WHERE id = ?",
+        [.Str(now), .Str(thread_id)],
+    )?
+    return ok(())
+}

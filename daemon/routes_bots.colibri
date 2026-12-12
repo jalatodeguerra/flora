@@ -178,10 +178,11 @@ fn handle_create_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[h
     let engine = match json_util.get_str(body, "engine") {
         some(e) => {
             let et = e.trim()
-            if types.BotEngine.from_str(et).is_none() {
-                return err(httpd.fail(400, "invalid bot engine '{et}'"))
+            // canonical name: the retired `native` is stored as `mora`
+            match types.BotEngine.from_str(et) {
+                some(be) => be.to_str()
+                none     => return err(httpd.fail(400, "invalid bot engine '{et}'"))
             }
-            et
         }
         none => "mora"
     }
@@ -411,10 +412,11 @@ fn handle_patch_bot(ctx: context.DaemonContext, req: httpd.Request) -> Result[ht
     let engine = match json_util.get_str(body, "engine") {
         some(e) => {
             let et = e.trim()
-            if types.BotEngine.from_str(et).is_none() {
-                return err(httpd.fail(400, "invalid bot engine '{et}'"))
+            // canonical name: the retired `native` is stored as `mora`
+            match types.BotEngine.from_str(et) {
+                some(be) => be.to_str()
+                none     => return err(httpd.fail(400, "invalid bot engine '{et}'"))
             }
-            et
         }
         none => existing.engine
     }

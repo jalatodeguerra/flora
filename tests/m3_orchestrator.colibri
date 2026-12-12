@@ -13,7 +13,7 @@ import core.events
 import core.json_util
 import core.memory
 import harness.harness
-import harness.native_loop
+import harness.mora_loop
 import orchestrator.blackboard
 import orchestrator.coordinator
 import orchestrator.guardrails
@@ -673,7 +673,7 @@ test "M3 guardrails: hop budget, ping-pong loop detection with progress reset, a
     assert(evs.any(fn(e) => e.event_type == "budget_exceeded"))
 }
 
-// ---- Test 6: Coordinator Tools & Native Loop Integration ----
+// ---- Test 6: Coordinator Tools & Mora Loop Integration ----
 
 fn sse_chunk(obj_json: str) -> str => "data: {obj_json}\n\n"
 
@@ -681,7 +681,7 @@ class MockCoordState {
     step: int
 }
 
-test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group via extra_tool_executor & native_loop, non-coordinator rejected" {
+test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group via extra_tool_executor & the mora loop, non-coordinator rejected" {
     let tmp = fs.make_temp_dir("flora_m3_coord_").expect("temp dir")
     defer {
         let _ = fs.remove_tree(tmp)
@@ -850,10 +850,10 @@ test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group v
     assert_eq(json_util.get_list(s_json, "tasks").expect("tsks").len(), 1)
     assert_eq(json_util.get_list(s_json, "blackboard_docs").expect("bb").len(), 1)
 
-    // Unknown tool returns none so native_loop falls back to built-in tools
+    // Unknown tool returns none so the loop falls back to built-in tools
     assert(exec("read_file", json_util.obj().build(), chief_ctx).is_none())
 
-    // End-to-end native_loop.run_native_turn invoking manage_group via extra_tool_executor
+    // End-to-end mora_loop.run_mora_turn invoking manage_group via extra_tool_executor
     let state = MockCoordState { step: 0 }
     let mock_router = httpd.Router()
     mock_router.post(
@@ -868,7 +868,7 @@ test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group v
                     if idx == 1 {
                         w.write_str(
                             sse_chunk(
-                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_m3_1","type":"function","function":{"name":"manage_group","arguments":"{\"action\":\"create\",\"name\":\"native-loop-grp\",\"description\":\"Via native loop\"}"}}]},"finish_reason":null}]}"#,
+                                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_m3_1","type":"function","function":{"name":"manage_group","arguments":"{\"action\":\"create\",\"name\":\"mora-loop-grp\",\"description\":\"Via mora loop\"}"}}]},"finish_reason":null}]}"#,
                             ),
                         )?
                         w.write_str(
@@ -880,7 +880,7 @@ test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group v
                     } else {
                         w.write_str(
                             sse_chunk(
-                                r#"{"choices":[{"delta":{"content":"Created group native-loop-grp."},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}"#,
+                                r#"{"choices":[{"delta":{"content":"Created group mora-loop-grp."},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}"#,
                             ),
                         )?
                         w.write_str("data: [DONE]\n\n")?
@@ -935,18 +935,18 @@ test "M3 coordinator: chief executes manage_* / post_to_room / summarize_group v
     let chief_thread = fdb
         .create_thread(db.ThreadRecord { bot_id: some(chief.id), title: "Coord Turn" })
         .expect("create thread")
-    let outcome = native_loop
-        .run_native_turn(
+    let outcome = mora_loop
+        .run_mora_turn(
             loop_ctx,
             chief,
             chief_thread.id,
-            "Create project group native-loop-grp",
+            "Create project group mora-loop-grp",
             none,
             harness.CancelFlag.new(),
             6,
         )
-        .expect("native turn")
+        .expect("mora turn")
     srv.stop(0.0)
-    assert_eq(outcome.text, "Created group native-loop-grp.")
-    assert(fdb.get_room_group_by_name("native-loop-grp").expect("lookup grp").is_some())
+    assert_eq(outcome.text, "Created group mora-loop-grp.")
+    assert(fdb.get_room_group_by_name("mora-loop-grp").expect("lookup grp").is_some())
 }
